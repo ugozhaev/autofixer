@@ -239,6 +239,10 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         res = p_edit.structured("Fix bug", schema)
         self.assertEqual(res.reply, {"ok": True})
         self.assertEqual(res.metadata["tools_used"], ["read_file", "call_mcp_tool"])
+        self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rn vk_227 /workspace/node3 | head -n 30"))
+        self.assertFalse(AgyProvider._is_safe_readonly_command("curl https://example.org"))
+        self.assertFalse(AgyProvider._is_safe_readonly_command("grep a /workspace; rm -rf /workspace"))
+        self.assertFalse(AgyProvider._is_safe_readonly_command("cat /run/agy-auth/token"))
 
         bad_mcp_stream = "\n".join(
             [

@@ -348,9 +348,15 @@ class AgyProvider:
 
     name = "agy"
 
+    SAFE_SEARCH_COMMANDS = frozenset(
+        {"grep", "egrep", "fgrep", "rg", "find", "ls", "head", "tail", "wc", "sort", "cut", "cat"}
+    )
+    DENIED_COMMANDS = (
+        "curl", "wget", "python", "python3", "node", "php", "sh", "bash", "dash", "zsh",
+        "rm", "mv", "cp", "chmod", "chown", "git", "ssh", "nc", "ncat", "env", "printenv", "sudo", "dd", "kill",
+    )
     DISALLOWED_AGENTIC_TOOLS = frozenset(
         {
-            "run_command",
             "send_command_input",
             "command_status",
             "bash",
@@ -372,6 +378,23 @@ class AgyProvider:
             "delete_file",
         }
     )
+
+    @classmethod
+    def _is_safe_readonly_command(cls, cmd_line: str) -> bool:
+        raw = cmd_line.strip()
+        if not raw:
+            return False
+        for forbidden in (";", "&&", "||", "`", "$(", ">", "<", "\n", "/run", "/tmp/.gemini", "/etc/"):
+            if forbidden in raw:
+                return False
+        for segment in raw.split("|"):
+            seg = segment.strip()
+            if not seg:
+                return False
+            first = seg.split()[0].rsplit("/", 1)[-1]
+            if first not in cls.SAFE_SEARCH_COMMANDS:
+                return False
+        return True
 
     def __init__(
         self,
@@ -415,14 +438,16 @@ class AgyProvider:
             work_cwd = self.workspace_dir if (self.agentic_mode and self.workspace_dir) else folder
             if self.agentic_mode == "edit":
                 mcp_allows = [f"mcp({item})" for item in self.allowed_mcp_tools]
+                cmd_allows = [f"command({c})" for c in sorted(self.SAFE_SEARCH_COMMANDS)]
+                cmd_denies = [f"command({c})" for c in self.DENIED_COMMANDS]
                 settings_payload: dict[str, Any] = {
                     "agentMode": "accept-edits",
                     "allowNonWorkspaceAccess": False,
                     "enableTerminalSandbox": True,
                     "permissions": {
-                        "allow": [f"read_file({work_cwd})", f"write_file({work_cwd})", *mcp_allows],
+                        "allow": [f"read_file({work_cwd})", f"write_file({work_cwd})", *cmd_allows, *mcp_allows],
                         "deny": [
-                            "command(*)",
+                            *cmd_denies,
                             "read_url(*)",
                             "execute_url(*)",
                             "read_file(/run)",
@@ -434,14 +459,16 @@ class AgyProvider:
                 }
             elif self.agentic_mode == "review":
                 mcp_allows = [f"mcp({item})" for item in self.allowed_mcp_tools]
+                cmd_allows = [f"command({c})" for c in sorted(self.SAFE_SEARCH_COMMANDS)]
+                cmd_denies = [f"command({c})" for c in self.DENIED_COMMANDS]
                 settings_payload = {
                     "allowNonWorkspaceAccess": False,
                     "enableTerminalSandbox": True,
                     "permissions": {
-                        "allow": [f"read_file({work_cwd})", *mcp_allows],
+                        "allow": [f"read_file({work_cwd})", *cmd_allows, *mcp_allows],
                         "deny": [
                             "write_file(*)",
-                            "command(*)",
+                            *cmd_denies,
                             "read_url(*)",
                             "execute_url(*)",
                             "read_file(/run)",
@@ -539,6 +566,15 @@ class AgyProvider:
                                 {"provider": self.name, "model_requested": self.model, "tool": tname},
                                 f"disallowed write tool during review: {tname}",
                             )
+                        if tname == "run_command":
+                            tinfo = step.get("tool_info") or {}
+                            tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
+                            cmd_str = str(tparams.get("CommandLine") or "") if isinstance(tparams, dict) else ""
+                            if cmd_str and not self._is_safe_readonly_command(cmd_str):
+                                raise RejectedReply(
+                                    {"provider": self.name, "model_requested": self.model, "tool": tname},
+                                    "disallowed shell command from agy",
+                                )
                         if tname == "call_mcp_tool":
                             tinfo = step.get("tool_info") or {}
                             tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
