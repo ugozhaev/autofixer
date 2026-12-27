@@ -616,13 +616,15 @@ class AgyProvider:
                 "stream-json",
                 "--model",
                 self.model,
-                "--effort",
-                self.effort,
+            ]
+            if self.effort and "orchestrator" not in self.model.lower():
+                cmd.extend(["--effort", self.effort])
+            cmd.extend([
                 "--json-schema",
                 str(schema_file),
                 "--settings",
                 json.dumps(settings_payload, separators=(",", ":")),
-            ]
+            ])
             stdin_payload = (
                 json.dumps(
                     {"event": "user", "message": {"content": prompt}},
