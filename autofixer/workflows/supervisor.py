@@ -359,6 +359,7 @@ class SupervisorEngine:
                 sig_text: str,
                 evs: list[dict[str, Any]],
                 stale_list: list[dict[str, Any]] | None = None,
+                already_taken: list[str] | None = None,
             ) -> IncidentDiagnosis | None:
                 if self.investigator is None:
                     return None
@@ -370,6 +371,7 @@ class SupervisorEngine:
                         signature=sig_text,
                         events=evs,
                         stale_runs=stale_list,
+                        already_taken_actions=already_taken,
                         report_language=self_prof.autonomy.report_language or "ru",
                     )
                 except Exception as exc:
@@ -413,8 +415,11 @@ class SupervisorEngine:
                                 ticket_key="",
                             )
                             alert_msg = (
-                                f"[Autofixer · Диагностика инцидента] {sig}\n"
-                                f"{diag.format_for_operator()}"
+                                f"[Autofixer · Сбой внешней среды/конфига]\n"
+                                f"Что случилось: {diag.format_for_operator()}\n"
+                                f"Что сделано: тикет на правку кода не создавался (проблема не в коде движка); повторные алерты по этой ошибке приглушены на 24ч.\n"
+                                f"Что будет дальше: автоматика сама эту проблему не исправит, задачи могут снова упираться в неё.\n"
+                                f"Что делать тебе: {diag.recommended_action or 'проверить квоты, доступы или настройки профиля.'}"
                             )
                             if self._notify_once(f"supervisor:notified:diag:{fp}", alert_msg, apply=True):
                                 report["notifications"].append({"type": "diagnosis", "fingerprint": fp})
@@ -459,9 +464,13 @@ class SupervisorEngine:
                                 task_key=ticket_key,
                             )
                             if diag is not None:
+                                ticket_label = ticket_key or self_prof.id
                                 alert_msg = (
-                                    f"[Autofixer · Сбой движка → {ticket_key or self_prof.id}]\n"
-                                    f"{diag.format_for_operator()}"
+                                    f"[Autofixer · Сбой движка · создан тикет {ticket_label}]\n"
+                                    f"Что случилось: {diag.format_for_operator()}\n"
+                                    f"Что сделано: супервизор создал задачу {ticket_label} в {self_prof.id} с диагнозом.\n"
+                                    f"Что будет дальше: воркер сам возьмёт {ticket_label} в работу, соберёт правку на изолированной копии и пришлёт ветку на ревью.\n"
+                                    f"Что делать тебе: сейчас ничего не нужно — просто для сведения."
                                 )
                                 if self._notify_once(f"supervisor:notified:diag:{fp}", alert_msg, apply=True):
                                     report["notifications"].append({"type": "diagnosis", "fingerprint": fp, "ticket_key": ticket_key})
@@ -475,7 +484,14 @@ class SupervisorEngine:
                 stale_fp = "supervisor:stale:" + hashlib.sha256(stale_sig.encode("utf-8")).hexdigest()[:16]
                 existing_stale_fp = self.store.get_fingerprint(stale_fp)
                 if existing_stale_fp is None or float(existing_stale_fp.get("cooldown_until", 0.0)) <= time.time():
-                    diag = _diagnose_incident("stale_worker_run", stale_sig, recent_events[:12], stale_list=report["stale_runs"])
+                    stale_tasks = ", ".join(f"{r['project_id']}/{r['task_key']}" for r in report["stale_runs"][:4])
+                    diag = _diagnose_incident(
+                        "stale_worker_run",
+                        stale_sig,
+                        recent_events[:12],
+                        stale_list=report["stale_runs"],
+                        already_taken=[f"Supervisor already marked stale running run(s) as failed in state.db: {stale_tasks}"],
+                    )
                     if diag is not None:
                         report["diagnoses"].append({
                             "summary": diag.summary,
@@ -487,29 +503,33 @@ class SupervisorEngine:
                         })
                         ticket_key = ""
                         status_val = "alerted"
-                        if diag.is_engine_bug and self.intake_handler is not None and recent_sr_count < max_self_repair_per_day:
-                            try:
-                                created = self._invoke_intake(
-                                    project_id=self_prof.id,
-                                    text=(
-                                        f"Worker stale/crashed runs recovered by supervisor ({len(report['stale_runs'])} run(s))\n\n"
-                                        f"{diag.format_for_operator()}\n\n"
-                                        "Fix the root cause in autofixer with a regression unit test and verify with Docker checks."
-                                    ),
-                                    task_type="Bug",
-                                    idempotency_key=f"supervisor-sr-{stale_fp}",
-                                )
-                                ticket_key = str(created.get("ticket_key") or "")
-                                status_val = "ticketed"
-                                recent_sr_count += 1
-                                report["self_repair_tickets"].append({
-                                    "signature": stale_sig,
-                                    "occurrences": len(report["stale_runs"]),
-                                    "fingerprint": stale_fp,
-                                    "ticket_key": ticket_key,
-                                })
-                            except Exception as exc:
-                                report["errors"].append(f"self_repair:{stale_fp}: {redact_text(str(exc))}")
+                        quota_hit = False
+                        if diag.is_engine_bug and self.intake_handler is not None:
+                            if recent_sr_count < max_self_repair_per_day:
+                                try:
+                                    created = self._invoke_intake(
+                                        project_id=self_prof.id,
+                                        text=(
+                                            f"Worker stale/crashed runs recovered by supervisor ({len(report['stale_runs'])} run(s))\n\n"
+                                            f"{diag.format_for_operator()}\n\n"
+                                            "Fix the root cause in autofixer with a regression unit test and verify with Docker checks."
+                                        ),
+                                        task_type="Bug",
+                                        idempotency_key=f"supervisor-sr-{stale_fp}",
+                                    )
+                                    ticket_key = str(created.get("ticket_key") or "")
+                                    status_val = "ticketed"
+                                    recent_sr_count += 1
+                                    report["self_repair_tickets"].append({
+                                        "signature": stale_sig,
+                                        "occurrences": len(report["stale_runs"]),
+                                        "fingerprint": stale_fp,
+                                        "ticket_key": ticket_key,
+                                    })
+                                except Exception as exc:
+                                    report["errors"].append(f"self_repair:{stale_fp}: {redact_text(str(exc))}")
+                            else:
+                                quota_hit = True
                         self.store.upsert_fingerprint(
                             fingerprint=stale_fp,
                             project_id=self_prof.id,
@@ -519,8 +539,29 @@ class SupervisorEngine:
                             status=status_val,
                             ticket_key=ticket_key,
                         )
-                        hdr = f"[Autofixer · Зависший воркер → {ticket_key}]" if ticket_key else "[Autofixer · Диагностика зависания воркера]"
-                        if self._notify_once(f"supervisor:notified:diag:{stale_fp}", f"{hdr}\n{diag.format_for_operator()}", apply=True):
+                        if ticket_key:
+                            done_line = f"сбросил зависший прогон ({stale_tasks}) в failed и создал тикет самопочинки {ticket_key} в {self_prof.id}."
+                            next_line = f"воркер сам возьмёт {ticket_key} в работу и соберёт ветку с фиксом."
+                            you_line = "сейчас ничего не нужно — просто для сведения."
+                            hdr = f"[Autofixer · Завис прогон ({stale_tasks}) · создан тикет {ticket_key}]"
+                        elif quota_hit:
+                            done_line = f"сбросил зависший прогон ({stale_tasks}) в failed; новый тикет в {self_prof.id} не создан (достигнут суточный лимит {recent_sr_count}/{max_self_repair_per_day})."
+                            next_line = "задача освобождена от зависшей блокировки; если ошибка повторится после сброса лимита, супервизор заведёт тикет сам."
+                            you_line = "ничего срочного не требуется (если хочешь починить раньше — посмотри задачу/ветку вручную)."
+                            hdr = f"[Autofixer · Завис прогон ({stale_tasks}) · сброшен]"
+                        else:
+                            done_line = f"сбросил зависший прогон ({stale_tasks}) в failed; тикет на код не создавался (похоже на внешний/конфиг сбой)."
+                            next_line = "воркер попробует продолжить очередь по расписанию, но внешний сбой может повториться."
+                            you_line = diag.recommended_action or "проверить внешние лимиты или настройки профиля."
+                            hdr = f"[Autofixer · Завис прогон ({stale_tasks}) · сброшен]"
+                        msg = (
+                            f"{hdr}\n"
+                            f"Что случилось: {diag.format_for_operator()}\n"
+                            f"Что сделано: {done_line}\n"
+                            f"Что будет дальше: {next_line}\n"
+                            f"Что делать тебе: {you_line}"
+                        )
+                        if self._notify_once(f"supervisor:notified:diag:{stale_fp}", msg, apply=True):
                             report["notifications"].append({"type": "diagnosis", "fingerprint": stale_fp, "ticket_key": ticket_key})
 
         # 5. Deduplicated Level-2 escalations & ready-branch alerts (never spam).
@@ -531,9 +572,11 @@ class SupervisorEngine:
             tk = str(payload.get("task_key") or ap.get("run_id", "")[:8])
             human = format_approval_summary(ap)
             msg = (
-                f"[Autofixer · Нужен аппрув] {ap['project_id']} · {tk}\n"
+                f"[Autofixer · Нужно твоё решение] {ap['project_id']} · {tk}\n"
                 f"{human}\n"
-                f"Команды: /approve {ap_id} | /reject {ap_id}"
+                f"Что сделано: задача поставлена на паузу до подтверждения.\n"
+                f"Что будет дальше: после «Одобрить» задача автоматически вернётся в работу; после «Отклонить» останется остановленной.\n"
+                f"Что делать тебе: нажми кнопку ниже (или /approve {ap_id} / /reject {ap_id})."
             )
             if self._notify_once(flag, msg, apply=apply, approval_id=ap_id):
                 report["notifications"].append({"type": "approval", "id": ap_id, "project_id": ap["project_id"], "task_key": tk})
@@ -547,7 +590,9 @@ class SupervisorEngine:
             msg = (
                 f"[Autofixer · Готова ветка] {run['project_id']} · {run['task_key']}\n"
                 f"{human}\n"
-                f"Ветка: {run['branch']}"
+                f"Что сделано: правка собрана в локальной ветке {run['branch']}, офлайн-тесты и ревью пройдены (в прод ничего не выкатывалось).\n"
+                f"Что будет дальше: ветка ждёт ручного ревью и мержа.\n"
+                f"Что делать тебе: проверь ветку {run['branch']} и при необходимости смержи вручную."
             )
             if self._notify_once(flag, msg, apply=apply):
                 report["notifications"].append({"type": "published", "run_id": rid, "project_id": run["project_id"], "task_key": run["task_key"], "branch": run["branch"]})
