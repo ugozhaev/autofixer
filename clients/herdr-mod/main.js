@@ -14,8 +14,15 @@ export default class AutofixerPanel extends View {
     this.approvals = [];
     this.error = null;
     this.loading = false;
+    this._copiedKey = "";
     this._loopTask = null;
     this._actionTask = null;
+  }
+
+  stripPrBlock(text) {
+    return String(text || "")
+      .replace(/\n?PR:\n(?:- [^\n]+\n?)*/g, "")
+      .trim();
   }
 
   baseUrl() {
@@ -359,8 +366,11 @@ export default class AutofixerPanel extends View {
                           .child(r.branch)
                       )
                     )
-                    .when(Boolean(r.human_summary), (el) =>
-                      el.child(
+                    .when(Boolean(r.human_summary), (el) => {
+                      const hasPrs = Boolean(r.pr_urls && Object.keys(r.pr_urls).length);
+                      const cleanSummary = hasPrs ? this.stripPrBlock(r.human_summary) : r.human_summary;
+                      if (!cleanSummary) return el;
+                      return el.child(
                         div()
                           .w_full()
                           .min_w(0)
@@ -368,24 +378,70 @@ export default class AutofixerPanel extends View {
                           .whitespace_normal()
                           .text_size(10.5)
                           .text_color(t.muted)
-                          .child(r.human_summary)
-                      )
-                    )
+                          .child(cleanSummary)
+                      );
+                    })
                     .when(Boolean(r.pr_urls && Object.keys(r.pr_urls).length), (el) =>
                       el.children(
                         Object.entries(r.pr_urls)
                           .sort()
-                          .map(([alias, url]) =>
-                            div()
+                          .map(([alias, rawUrl]) => {
+                            const url = String(rawUrl || "");
+                            const key = `${r.run_id}:${alias}`;
+                            const copied = this._copiedKey === key;
+                            return h_flex()
                               .w_full()
                               .min_w(0)
                               .pl(12)
-                              .truncate()
-                              .text_size(10.5)
-                              .text_color(t.accent || t.working)
-                              .tooltip(String(url))
-                              .child(`PR ${alias}: ${url}`)
-                          )
+                              .items_center()
+                              .gap(6)
+                              .child(
+                                div()
+                                  .id(`af-pr-open-${key}`)
+                                  .flex_1()
+                                  .min_w(0)
+                                  .px(6)
+                                  .py(2)
+                                  .rounded(4)
+                                  .bg(t.background)
+                                  .border_1()
+                                  .border_color(t.border)
+                                  .truncate()
+                                  .text_size(10.5)
+                                  .text_color(t.accent || t.working)
+                                  .hover((s) => s.bg(t.hover).border_color(t.accent || t.working))
+                                  .cursor_pointer()
+                                  .tooltip(`Open: ${url}`)
+                                  .on_click((_ev, clickCx) => {
+                                    if (url.startsWith("https://") || url.startsWith("http://")) {
+                                      clickCx.open_url(url);
+                                    }
+                                  })
+                                  .child(`PR ${alias} ↗`)
+                              )
+                              .child(
+                                div()
+                                  .id(`af-pr-copy-${key}`)
+                                  .flex_none()
+                                  .px(6)
+                                  .py(2)
+                                  .rounded(4)
+                                  .bg(t.background)
+                                  .border_1()
+                                  .border_color(copied ? t.done : t.border)
+                                  .text_size(10)
+                                  .text_color(copied ? t.done : t.muted)
+                                  .hover((s) => s.bg(t.hover))
+                                  .cursor_pointer()
+                                  .tooltip(`Copy: ${url}`)
+                                  .on_click((_ev, clickCx) => {
+                                    clickCx.write_to_clipboard(url);
+                                    this._copiedKey = key;
+                                    clickCx.notify();
+                                  })
+                                  .child(copied ? "Copied" : "Copy")
+                              );
+                          })
                       )
                     );
                 })

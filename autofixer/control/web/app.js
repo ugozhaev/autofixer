@@ -61,23 +61,44 @@
       };
       header.append(title, btn);
       div.appendChild(header);
+      const hasPrs = Boolean(run.pr_urls && Object.keys(run.pr_urls).length);
       if (run.human_summary) {
-        const summary = document.createElement("div");
-        summary.className = "summary";
-        summary.textContent = run.human_summary;
-        div.appendChild(summary);
+        const cleanSummary = hasPrs
+          ? String(run.human_summary).replace(/\n?PR:\n(?:- [^\n]+\n?)*/g, "").trim()
+          : run.human_summary;
+        if (cleanSummary) {
+          const summary = document.createElement("div");
+          summary.className = "summary";
+          summary.textContent = cleanSummary;
+          div.appendChild(summary);
+        }
       }
-      if (run.pr_urls && Object.keys(run.pr_urls).length) {
+      if (hasPrs) {
         const prRow = document.createElement("div");
         prRow.className = "pr-links";
         for (const [alias, url] of Object.entries(run.pr_urls).sort()) {
           if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
+            const chip = document.createElement("span");
+            chip.className = "pr-chip";
             const a = document.createElement("a");
             a.href = url;
             a.target = "_blank";
             a.rel = "noopener noreferrer";
-            a.textContent = `PR: ${alias}`;
-            prRow.appendChild(a);
+            a.title = url;
+            a.textContent = `PR: ${alias} ↗`;
+            const cp = document.createElement("button");
+            cp.type = "button";
+            cp.className = "copy-btn";
+            cp.textContent = "Copy";
+            cp.onclick = async () => {
+              try {
+                await navigator.clipboard.writeText(url);
+                cp.textContent = "Copied";
+                setTimeout(() => { cp.textContent = "Copy"; }, 1500);
+              } catch (_) {}
+            };
+            chip.append(a, cp);
+            prRow.appendChild(chip);
           }
         }
         if (prRow.childNodes.length) div.appendChild(prRow);
