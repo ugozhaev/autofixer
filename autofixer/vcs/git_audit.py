@@ -1,5 +1,6 @@
 """Zero-token read-only Git history and branch evidence collector for ticket staleness audits."""
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 from typing import Any
@@ -27,6 +28,19 @@ class GitAuditEvidence:
             "recent_commits": list(self.recent_commits),
             "touched_paths": list(self.touched_paths),
         }
+
+
+def _parse_iso_dt(raw: str) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _safe_git_lines(repo_root: Path, *args: str) -> list[str]:
@@ -79,15 +93,28 @@ def collect_git_evidence(
     recent_commits: list[dict[str, Any]] = []
     touched_paths: set[str] = set()
 
+    task_created_dt = _parse_iso_dt(task.created_at)
+
     for alias in sorted(profile.repos):
         repo_cfg = profile.repos[alias]
         repo_root = repo_cfg.path.resolve()
         rev = bases.get(alias) or f"refs/heads/{repo_cfg.base}"
 
-        # 1. Inspect branches referencing task key
-        refs = _safe_git_lines(repo_root, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes")
-        for ref in refs:
+        # 1. Inspect branches referencing task key (ignore stale historical branches older than task creation by >7d)
+        refs = _safe_git_lines(
+            repo_root,
+            "for-each-ref",
+            "--format=%(refname:short)\t%(committerdate:iso-strict)",
+            "refs/heads",
+            "refs/remotes",
+        )
+        for line in refs:
+            ref, _, ref_date = line.partition("\t")
             if key_lower and key_lower in ref.lower():
+                if task_created_dt is not None:
+                    ref_dt = _parse_iso_dt(ref_date)
+                    if ref_dt is not None and ref_dt < task_created_dt - timedelta(days=7):
+                        continue
                 qref = f"{alias}:{ref}"
                 if "repair/" in ref.lower():
                     autofixer_branches.append(qref)
