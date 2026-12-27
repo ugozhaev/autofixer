@@ -13,6 +13,7 @@ The core contains zero project-specific domain logic, internal URLs, credentials
 4. Run all verification checks inside Docker (`bash check.sh all`), never relying on host Python packages.
 5. Keep all project profiles, credentials, VPN configs, and custom oracle plugins strictly outside this repository.
 6. Update `STATE.md` (<= 100 lines) after each milestone.
+7. After a completed OpenSpec change passes verification (`bash check.sh all` green, all tasks checked), archive it automatically via `openspec archive <name> --yes` without asking for separate confirmation.
 
 ## Mandatory Security Invariants
 

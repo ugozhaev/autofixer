@@ -20,4 +20,4 @@
 ### Следующий шаг
 
 1. Наблюдать прохождение задач в пошаговом режиме через `autofixer-worker.timer` и диагностику через `autofixer-supervisor.timer`.
-2. По команде архивировать завершённые OpenSpec-изменения (`openspec archive`).
+2. Все 5 завершённых OpenSpec-изменений синхронизированы в `openspec/specs/` и архивированы в `openspec/changes/archive/`.
