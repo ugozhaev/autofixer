@@ -1,10 +1,30 @@
 (() => {
   const $ = (id) => document.getElementById(id);
+  const STORAGE_KEY = "autofixer_bearer_token";
   const token = () => $("token").value.trim();
   let sseAbort = null;
+  let pollTimer = null;
+
+  function loadInitialToken() {
+    const hash = window.location.hash || "";
+    const match = hash.match(/(?:^|[#&])token=([^&]+)/);
+    if (match) {
+      const parsed = decodeURIComponent(match[1]).trim();
+      if (parsed) {
+        localStorage.setItem(STORAGE_KEY, parsed);
+        $("token").value = parsed;
+      }
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+      return;
+    }
+    const saved = localStorage.getItem(STORAGE_KEY) || "";
+    if (saved) $("token").value = saved;
+  }
 
   async function api(path, method = "GET", body = null) {
-    const headers = { Authorization: "Bearer " + token() };
+    const t = token();
+    if (!t) throw new Error("Enter Bearer token and click Connect");
+    const headers = { Authorization: "Bearer " + t };
     if (body !== null) headers["Content-Type"] = "application/json";
     if (method === "POST") headers["Idempotency-Key"] = "web-" + Date.now() + "-" + Math.random().toString(36).slice(2);
     const resp = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
@@ -26,7 +46,8 @@
     for (const run of runsData.runs) {
       const div = document.createElement("div");
       div.className = "item";
-      div.innerHTML = `<span><strong>${run.project_id}/${run.task_key}</strong> [${run.status}] ${run.branch || ""}</span>`;
+      const cost = typeof run.cost_usd === "number" ? ` $${run.cost_usd.toFixed(3)}` : "";
+      div.innerHTML = `<span><strong>${run.project_id}/${run.task_key}</strong> [${run.status}]${cost} ${run.branch || ""}</span>`;
       const btn = document.createElement("button");
       btn.textContent = "Diff";
       btn.onclick = async () => {
@@ -55,8 +76,15 @@
     }
 
     $("eventsBox").textContent = (eventsData.events || [])
-      .map((e) => `${e.occurred_at} [${e.project_id || "-"}] ${e.stage}:${e.state} ${JSON.stringify(e.details)}`)
+      .map((e) => `${e.occurred_at} [${e.project_id || "-"}] ${e.task_key || ""} ${e.stage}:${e.state} ${JSON.stringify(e.details)}`)
       .join("\n");
+  }
+
+  function startAutoRefresh() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      if (token()) refresh().catch(() => {});
+    }, 5000);
   }
 
   async function startSse() {
@@ -82,7 +110,7 @@
             const dataLine = chunk.split("\n").find((l) => l.startsWith("data:"));
             if (dataLine) {
               const ev = JSON.parse(dataLine.slice(5));
-              const line = `${ev.occurred_at} [${ev.project_id || "-"}] ${ev.stage}:${ev.state} ${JSON.stringify(ev.details)}`;
+              const line = `${ev.occurred_at} [${ev.project_id || "-"}] ${ev.task_key || ""} ${ev.stage}:${ev.state} ${JSON.stringify(ev.details)}`;
               $("eventsBox").textContent = line + "\n" + $("eventsBox").textContent;
               refresh().catch(() => {});
             }
@@ -92,12 +120,21 @@
     } catch (_) {}
   }
 
-  $("connectBtn").onclick = () => {
-    refresh().then(() => startSse()).catch((e) => ($("statusBox").textContent = String(e)));
-  };
+  function connect() {
+    const t = token();
+    if (t) localStorage.setItem(STORAGE_KEY, t);
+    refresh()
+      .then(() => {
+        startAutoRefresh();
+        startSse();
+      })
+      .catch((e) => ($("statusBox").textContent = String(e)));
+  }
+
+  $("connectBtn").onclick = connect;
   $("pollBtn").onclick = () => api("/api/v1/control/poll", "POST", {}).then(refresh).catch((e) => ($("statusBox").textContent = String(e)));
-  $("pauseBtn").onclick = () => api("/api/v1/control/pause", "POST", { reason: "web-ui" }).then(refresh);
-  $("resumeBtn").onclick = () => api("/api/v1/control/resume", "POST", {}).then(refresh);
+  $("pauseBtn").onclick = () => api("/api/v1/control/pause", "POST", { reason: "web-ui" }).then(refresh).catch((e) => ($("statusBox").textContent = String(e)));
+  $("resumeBtn").onclick = () => api("/api/v1/control/resume", "POST", {}).then(refresh).catch((e) => ($("statusBox").textContent = String(e)));
   $("sendIdeaBtn").onclick = () => {
     const text = $("ideaText").value.trim();
     const project_id = $("ideaProject").value.trim();
@@ -105,6 +142,9 @@
     api("/api/v1/intake", "POST", { source: "web-ui", text, project_id }).then(() => {
       $("ideaText").value = "";
       refresh();
-    });
+    }).catch((e) => ($("statusBox").textContent = String(e)));
   };
+
+  loadInitialToken();
+  if (token()) connect();
 })();

@@ -7,26 +7,30 @@ const DEFAULT_URL = "http://127.0.0.1:8420";
 
 function parseControlToken(text) {
   if (!text) return "";
+  let control = "";
+  let read = "";
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (line.startsWith("AUTOFIXER_CONTROL_TOKEN=")) {
-      return line.slice("AUTOFIXER_CONTROL_TOKEN=".length).trim();
-    }
-    if (line.startsWith("AUTOFIXER_READ_TOKEN=")) {
-      return line.slice("AUTOFIXER_READ_TOKEN=".length).trim();
+      control = line.slice("AUTOFIXER_CONTROL_TOKEN=".length).trim();
+    } else if (line.startsWith("AUTOFIXER_READ_TOKEN=")) {
+      read = line.slice("AUTOFIXER_READ_TOKEN=".length).trim();
     }
   }
-  return "";
+  return control || read;
 }
 
 export default class AutofixerPanel extends View {
   constructor() {
     super();
     this.status = null;
+    this.runs = [];
+    this.events = [];
     this.approvals = [];
     this.error = null;
     this.token = "";
     this.loading = false;
+    this._timer = null;
     if (!checking()) {
       this.bootstrap();
     }
@@ -47,6 +51,9 @@ export default class AutofixerPanel extends View {
       } catch (_) {}
     }
     await this.refresh();
+    this._timer = setInterval(() => {
+      this.refresh();
+    }, 10000);
   }
 
   async api(path, method = "GET", body = null) {
@@ -66,12 +73,16 @@ export default class AutofixerPanel extends View {
     this.loading = true;
     this.notify();
     try {
-      const [status, ap] = await Promise.all([
+      const [status, runsData, ap, ev] = await Promise.all([
         this.api("/api/v1/status"),
+        this.api("/api/v1/runs?limit=8"),
         this.api("/api/v1/approvals?status=pending"),
+        this.api("/api/v1/events/recent?limit=10"),
       ]);
       this.status = status;
+      this.runs = runsData.runs || [];
       this.approvals = ap.approvals || [];
+      this.events = ev.events || [];
       this.error = null;
     } catch (err) {
       this.error = String(err);
@@ -94,7 +105,7 @@ export default class AutofixerPanel extends View {
   render() {
     const t = theme();
     const paused = Boolean(this.status?.budgets?.global_paused);
-    const cost = this.status?.budgets?.global_daily_cost_usd ?? 0;
+    const cost = Number(this.status?.budgets?.global_daily_cost_usd ?? 0).toFixed(3);
     const projects = this.status?.projects || [];
 
     const btn = (id, label, onClick, danger = false) =>
@@ -153,6 +164,42 @@ export default class AutofixerPanel extends View {
                 .child(div().text_size(11).text_color(t.muted).child(p.repos.join(", ")))
                 .child(div().flex_1())
                 .child(div().text_size(11).text_color(p.paused ? t.blocked : t.muted).child(p.paused ? "paused" : "ok"))
+            )
+          )
+      )
+      .child(
+        v_flex()
+          .gap(4)
+          .child(div().text_size(11).text_color(t.muted).child(`Recent Runs (${this.runs.length})`))
+          .children(
+            this.runs.map((r) =>
+              h_flex()
+                .gap(8)
+                .px(8)
+                .py(4)
+                .rounded(5)
+                .bg(t.raised)
+                .child(div().text_size(11.5).child(`${r.project_id}/${r.task_key}`))
+                .child(div().text_size(11).text_color(t.muted).child(`[${r.status}]`))
+                .child(div().flex_1())
+                .child(div().text_size(11).text_color(t.muted).child(r.branch || ""))
+            )
+          )
+      )
+      .child(
+        v_flex()
+          .gap(4)
+          .child(div().text_size(11).text_color(t.muted).child(`Recent Events (${this.events.length})`))
+          .children(
+            this.events.slice(0, 6).map((e) =>
+              div()
+                .px(8)
+                .py(3)
+                .rounded(4)
+                .bg(t.raised)
+                .text_size(10.5)
+                .text_color(t.muted)
+                .child(`${(e.occurred_at || "").slice(11, 19)} [${e.task_key || e.project_id || "-"}] ${e.stage}:${e.state}`)
             )
           )
       )
