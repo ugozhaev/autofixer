@@ -14,6 +14,7 @@ from ..core.summary import format_approval_summary, format_run_summary
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
+from .investigator import IncidentDiagnosis, IncidentInvestigator
 
 DONE_STATUSES = frozenset({"done", "closed", "resolved", "completed", "merged", "готово", "выполнено", "закрыто"})
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
@@ -68,6 +69,7 @@ class SupervisorEngine:
         intake_handler: Callable[..., dict[str, Any]] | None = None,
         notify_fn: Callable[[str], None] | None = None,
         notify_approval_fn: Callable[[str, str], None] | None = None,
+        investigator: IncidentInvestigator | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -77,6 +79,7 @@ class SupervisorEngine:
         self.intake_handler = intake_handler
         self.notify_fn = notify_fn
         self.notify_approval_fn = notify_approval_fn
+        self.investigator = investigator
 
     def _invoke_intake(
         self,
@@ -330,7 +333,7 @@ class SupervisorEngine:
                     continue
             report["unblocked_tasks"].append(entry)
 
-        # 4. Self-repair intake for recurring internal engine failures.
+        # 4. Self-repair intake & out-of-band incident diagnostics for recurring engine failures and stale runs.
         self_prof = next((p for p in self.profiles.values() if p.mode == "self_repair"), None)
         if self_prof is not None and not self.budgets.is_paused(None) and not self.budgets.is_paused(self_prof.id):
             since_iso = (now - timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -348,7 +351,31 @@ class SupervisorEngine:
                 sig = normalize_failure_signature(str(ev["stage"]), err)
                 grouped.setdefault(sig, []).append(ev)
 
-            recent_sr_count = self.store.count_recent_fingerprints(self_prof.id, since_iso)
+            recent_sr_count = self.store.count_recent_fingerprints(self_prof.id, since_iso, status="ticketed")
+            report["diagnoses"] = []
+
+            def _diagnose_incident(
+                kind: str,
+                sig_text: str,
+                evs: list[dict[str, Any]],
+                stale_list: list[dict[str, Any]] | None = None,
+            ) -> IncidentDiagnosis | None:
+                if self.investigator is None:
+                    return None
+                try:
+                    return self.investigator.diagnose(
+                        project_id=self_prof.id,
+                        budget_policy=self_prof.budgets,
+                        incident_kind=kind,
+                        signature=sig_text,
+                        events=evs,
+                        stale_runs=stale_list,
+                        report_language=self_prof.autonomy.report_language or "ru",
+                    )
+                except Exception as exc:
+                    report["errors"].append(f"investigator:{kind}: {redact_text(str(exc))}")
+                    return None
+
             for sig, evs in sorted(grouped.items(), key=lambda kv: -len(kv[1])):
                 if len(evs) < failure_threshold:
                     continue
@@ -363,41 +390,138 @@ class SupervisorEngine:
                     "occurrences": len(evs),
                     "fingerprint": fp,
                 }
-                if apply and self.intake_handler is not None:
-                    try:
-                        text = (
-                            f"Recurring autofixer engine failure ({len(evs)} occurrences in {lookback_hours}h): {sig}\n\n"
-                            "Fix the root cause in autofixer with a regression unit test and verify with Docker checks."
-                        )
-                        created = self._invoke_intake(
-                            project_id=self_prof.id,
-                            text=text,
-                            task_type="Bug",
-                            idempotency_key=f"supervisor-sr-{fp}",
-                        )
-                        ticket_key = str(created.get("ticket_key") or "")
-                        sr_entry["ticket_key"] = ticket_key
+                if apply:
+                    diag = _diagnose_incident("recurring_failure", sig, evs)
+                    if diag is not None:
+                        sr_entry["diagnosis"] = {
+                            "summary": diag.summary,
+                            "root_cause": diag.root_cause,
+                            "suspected_file": diag.suspected_file,
+                            "recommended_action": diag.recommended_action,
+                            "is_engine_bug": diag.is_engine_bug,
+                            "model": diag.model,
+                        }
+                        report["diagnoses"].append(sr_entry["diagnosis"])
+                        if not diag.is_engine_bug:
+                            self.store.upsert_fingerprint(
+                                fingerprint=fp,
+                                project_id=self_prof.id,
+                                monitor_name="supervisor",
+                                count_delta=len(evs),
+                                cooldown_until=time.time() + 24 * 3600,
+                                status="alerted",
+                                ticket_key="",
+                            )
+                            alert_msg = (
+                                f"[Autofixer · Диагностика инцидента] {sig}\n"
+                                f"{diag.format_for_operator()}"
+                            )
+                            if self._notify_once(f"supervisor:notified:diag:{fp}", alert_msg, apply=True):
+                                report["notifications"].append({"type": "diagnosis", "fingerprint": fp})
+                            continue
+                    if self.intake_handler is not None:
+                        try:
+                            if diag is not None:
+                                text = (
+                                    f"Recurring autofixer engine failure ({len(evs)} occurrences in {lookback_hours}h): {sig}\n\n"
+                                    f"{diag.format_for_operator()}\n\n"
+                                    "Fix the root cause in autofixer with a regression unit test and verify with Docker checks."
+                                )
+                            else:
+                                text = (
+                                    f"Recurring autofixer engine failure ({len(evs)} occurrences in {lookback_hours}h): {sig}\n\n"
+                                    "Fix the root cause in autofixer with a regression unit test and verify with Docker checks."
+                                )
+                            created = self._invoke_intake(
+                                project_id=self_prof.id,
+                                text=text,
+                                task_type="Bug",
+                                idempotency_key=f"supervisor-sr-{fp}",
+                            )
+                            ticket_key = str(created.get("ticket_key") or "")
+                            sr_entry["ticket_key"] = ticket_key
+                            self.store.upsert_fingerprint(
+                                fingerprint=fp,
+                                project_id=self_prof.id,
+                                monitor_name="supervisor",
+                                count_delta=len(evs),
+                                cooldown_until=time.time() + 24 * 3600,
+                                status="ticketed",
+                                ticket_key=ticket_key,
+                            )
+                            recent_sr_count += 1
+                            self.journal.emit(
+                                str(uuid4()),
+                                "supervisor_self_repair",
+                                "confirmed",
+                                sr_entry,
+                                project_id=self_prof.id,
+                                task_key=ticket_key,
+                            )
+                            if diag is not None:
+                                alert_msg = (
+                                    f"[Autofixer · Сбой движка → {ticket_key or self_prof.id}]\n"
+                                    f"{diag.format_for_operator()}"
+                                )
+                                if self._notify_once(f"supervisor:notified:diag:{fp}", alert_msg, apply=True):
+                                    report["notifications"].append({"type": "diagnosis", "fingerprint": fp, "ticket_key": ticket_key})
+                        except Exception as exc:
+                            report["errors"].append(f"self_repair:{fp}: {redact_text(str(exc))}")
+                report["self_repair_tickets"].append(sr_entry)
+
+            # Also diagnose newly recovered stale runs (e.g., uncaught worker crashes) out-of-band.
+            if apply and report["stale_runs"] and self.investigator is not None:
+                stale_sig = "stale_worker_runs:" + ",".join(sorted({str(r["project_id"]) for r in report["stale_runs"]}))
+                stale_fp = "supervisor:stale:" + hashlib.sha256(stale_sig.encode("utf-8")).hexdigest()[:16]
+                existing_stale_fp = self.store.get_fingerprint(stale_fp)
+                if existing_stale_fp is None or float(existing_stale_fp.get("cooldown_until", 0.0)) <= time.time():
+                    diag = _diagnose_incident("stale_worker_run", stale_sig, recent_events[:12], stale_list=report["stale_runs"])
+                    if diag is not None:
+                        report["diagnoses"].append({
+                            "summary": diag.summary,
+                            "root_cause": diag.root_cause,
+                            "suspected_file": diag.suspected_file,
+                            "recommended_action": diag.recommended_action,
+                            "is_engine_bug": diag.is_engine_bug,
+                            "model": diag.model,
+                        })
+                        ticket_key = ""
+                        status_val = "alerted"
+                        if diag.is_engine_bug and self.intake_handler is not None and recent_sr_count < max_self_repair_per_day:
+                            try:
+                                created = self._invoke_intake(
+                                    project_id=self_prof.id,
+                                    text=(
+                                        f"Worker stale/crashed runs recovered by supervisor ({len(report['stale_runs'])} run(s))\n\n"
+                                        f"{diag.format_for_operator()}\n\n"
+                                        "Fix the root cause in autofixer with a regression unit test and verify with Docker checks."
+                                    ),
+                                    task_type="Bug",
+                                    idempotency_key=f"supervisor-sr-{stale_fp}",
+                                )
+                                ticket_key = str(created.get("ticket_key") or "")
+                                status_val = "ticketed"
+                                recent_sr_count += 1
+                                report["self_repair_tickets"].append({
+                                    "signature": stale_sig,
+                                    "occurrences": len(report["stale_runs"]),
+                                    "fingerprint": stale_fp,
+                                    "ticket_key": ticket_key,
+                                })
+                            except Exception as exc:
+                                report["errors"].append(f"self_repair:{stale_fp}: {redact_text(str(exc))}")
                         self.store.upsert_fingerprint(
-                            fingerprint=fp,
+                            fingerprint=stale_fp,
                             project_id=self_prof.id,
                             monitor_name="supervisor",
-                            count_delta=len(evs),
+                            count_delta=len(report["stale_runs"]),
                             cooldown_until=time.time() + 24 * 3600,
-                            status="ticketed",
+                            status=status_val,
                             ticket_key=ticket_key,
                         )
-                        recent_sr_count += 1
-                        self.journal.emit(
-                            str(uuid4()),
-                            "supervisor_self_repair",
-                            "confirmed",
-                            sr_entry,
-                            project_id=self_prof.id,
-                            task_key=ticket_key,
-                        )
-                    except Exception as exc:
-                        report["errors"].append(f"self_repair:{fp}: {redact_text(str(exc))}")
-                report["self_repair_tickets"].append(sr_entry)
+                        hdr = f"[Autofixer · Зависший воркер → {ticket_key}]" if ticket_key else "[Autofixer · Диагностика зависания воркера]"
+                        if self._notify_once(f"supervisor:notified:diag:{stale_fp}", f"{hdr}\n{diag.format_for_operator()}", apply=True):
+                            report["notifications"].append({"type": "diagnosis", "fingerprint": stale_fp, "ticket_key": ticket_key})
 
         # 5. Deduplicated Level-2 escalations & ready-branch alerts (never spam).
         for ap in self.store.list_approvals(status="pending"):

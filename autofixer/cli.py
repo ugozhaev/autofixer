@@ -912,6 +912,25 @@ def main(argv: list[str] | None = None) -> int:
 
                 notify_fn = _notify
                 notify_approval_fn = _notify_approval
+            investigator = None
+            if optional_router is not None:
+                from .workflows.investigator import IncidentInvestigator, read_systemd_worker_log_tail
+
+                self_prof = next((p for p in profiles if p.mode == "self_repair"), None)
+                diag_tier = ""
+                if self_prof is not None:
+                    for cand in (self_prof.models.triage, self_prof.models.low):
+                        if cand and cand in optional_router.catalog.tiers:
+                            diag_tier = cand
+                            break
+                if not diag_tier and optional_router.catalog.tiers:
+                    diag_tier = next(iter(optional_router.catalog.tiers))
+                if diag_tier:
+                    investigator = IncidentInvestigator(
+                        optional_router,
+                        tier_name=diag_tier,
+                        log_reader=read_systemd_worker_log_tail,
+                    )
             sup = SupervisorEngine(
                 store=store,
                 journal=journal,
@@ -921,6 +940,7 @@ def main(argv: list[str] | None = None) -> int:
                 intake_handler=intake_handler,
                 notify_fn=notify_fn,
                 notify_approval_fn=notify_approval_fn,
+                investigator=investigator,
             )
             res = sup.sweep(
                 apply=bool(args.apply),

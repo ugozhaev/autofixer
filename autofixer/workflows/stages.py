@@ -42,16 +42,38 @@ class PartialAgenticEditError(OSError):
         super().__init__(error)
 
 
+class NeedsInfoInvestigationError(Exception):
+    """Raised when Phase 1 read-only investigation concludes the ticket lacks actionable details."""
+
+    def __init__(self, summary: str, tokens: int, cost_usd: float, model: str):
+        self.summary = summary
+        self.tokens = tokens
+        self.cost_usd = cost_usd
+        self.model = model
+        super().__init__(summary)
+
+
 AGENTIC_INVESTIGATE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["context", "cause", "plan", "target_files", "can_edit_now", "missing_mcp_capabilities"],
+    "required": [
+        "context",
+        "cause",
+        "plan",
+        "target_files",
+        "subtasks",
+        "can_edit_now",
+        "needs_info",
+        "missing_mcp_capabilities",
+    ],
     "properties": {
         "context": {"type": "string"},
         "cause": {"type": "string"},
         "plan": {"type": "string"},
         "target_files": {"type": "array", "items": {"type": "string"}},
+        "subtasks": {"type": "array", "items": {"type": "string"}},
         "can_edit_now": {"type": "boolean"},
+        "needs_info": {"type": "boolean"},
         "missing_mcp_capabilities": {"type": "array", "items": {"type": "string"}},
     },
 }
@@ -343,9 +365,12 @@ class StageController:
             prompt = (
                 "You are an autonomous software engineer performing Phase 1 read-only investigation inside /workspace "
                 "(no .git directory — do not run git, tests, linters, builds, npm, php, or python commands, and do not edit files). "
-                "Locate the exact root cause, target_files (<repo_alias>/<rel_path> within edit_paths), and concise repair plan. "
+                "Keep investigation fast and focused (finish well within 180s). "
+                "Locate the exact root cause, target_files (<repo_alias>/<rel_path> within edit_paths), a concise repair plan, "
+                "and ordered subtasks (1 short subtask if changes fit in 1-3 files of one repo; 2-4 concrete ordered subtasks if multi-repo or multi-layer, e.g. backend -> client -> tests). "
                 "DATA ACCESS RULE: read live/production data ONLY via read_only_mcp_tools. "
-                "If missing read-only MCP methods block safe diagnosis, set can_edit_now=false and list them in missing_mcp_capabilities. "
+                "If missing read-only MCP methods block safe diagnosis, set can_edit_now=false, needs_info=false, and list them in missing_mcp_capabilities. "
+                "If the ticket lacks actionable reproduction details or clear scope even after checking the code, set can_edit_now=false, needs_info=true, and explain what is missing in cause/plan. "
                 + language_instruction(profile.autonomy.report_language)
                 + "Echo context and return JSON matching schema.\nDATA\n"
                 + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
@@ -380,6 +405,13 @@ class StageController:
                     cost_usd=cost,
                     model=tier.model,
                 )
+            if bool(res.reply.get("needs_info", False)) and not bool(res.reply.get("can_edit_now", True)):
+                raise NeedsInfoInvestigationError(
+                    summary=redact_text(str(res.reply.get("cause") or res.reply.get("plan") or "Недостаточно данных для безопасного исправления.")),
+                    tokens=res.total_tokens,
+                    cost_usd=cost,
+                    model=tier.model,
+                )
             return res.reply, res.total_tokens, cost, tier.model
 
     def run_agentic_edit(
@@ -394,6 +426,8 @@ class StageController:
         history: list[dict[str, Any]] | None = None,
         seed_overlay: dict[str, dict[str, str]] | None = None,
         investigation: dict[str, Any] | None = None,
+        active_subtask: str = "",
+        timeout_s: int = 420,
     ) -> tuple[PatchSet, int, float, str, dict[str, Any]]:
         """Run an isolated agentic coding session over a sanitized multi-repo copy and diff edits on the host."""
         tier = self.router.select_executor_tier(profile.models, complexity, attempt)
@@ -443,13 +477,15 @@ class StageController:
                     "cause": redact_text(str(investigation.get("cause", "")))[:600],
                     "plan": redact_text(str(investigation.get("plan", "")))[:1200],
                     "target_files": list(investigation.get("target_files", []))[:20],
+                    "subtasks": [redact_text(str(s))[:240] for s in investigation.get("subtasks", [])][:4],
                 }
+            if active_subtask:
+                body["active_subtask"] = redact_text(active_subtask)[:300]
             ctx = digest(body)
             body["context"] = ctx
             carry_note = (
-                "PREVIOUS ATTEMPT PROGRESS: /workspace ALREADY contains the validated candidate edits from the previous attempt "
-                "(listed in previous_attempt_files_in_workspace). Do NOT restart discovery from scratch — inspect the failure/review "
-                "findings in history and fix only the remaining issues. "
+                "PREVIOUS ATTEMPT PROGRESS: /workspace ALREADY contains the validated candidate edits from the previous step/attempt "
+                "(listed in previous_attempt_files_in_workspace). Do NOT restart discovery or undo earlier slices — keep those edits and complete only the remaining work. "
                 if seeded_files
                 else ""
             )
@@ -458,12 +494,18 @@ class StageController:
                 if investigation
                 else ""
             )
+            subtask_note = (
+                "ACTIVE SUBTASK FOCUS: Complete ONLY active_subtask in this short turn while keeping prior workspace edits intact; subsequent subtasks run next. "
+                if active_subtask
+                else ""
+            )
             prompt = (
                 "You are an autonomous software engineer working inside a sanitized multi-repo source copy at /workspace "
                 "(there is no .git directory in /workspace — NEVER run git, tests, linters, builds, npm, vitest, php, or python commands; "
                 "offline build/lint/test verification runs automatically in a separate container after you return JSON). "
                 + carry_note
                 + inv_note
+                + subtask_note
                 + "Investigate the bug using file search/read tools and the listed read-only MCP tools. "
                 "DATA ACCESS RULE: Read any live/production task, user, or database data EXCLUSIVELY via the listed read-only MCP tools "
                 "(never scan runtime data directories, never attempt direct DB/SSH/HTTP access). "
@@ -480,7 +522,7 @@ class StageController:
                 workspace_dir=work_dir,
                 mode="edit",
                 mcp_servers=profile.mcp_servers,
-                timeout_s=420,
+                timeout_s=timeout_s,
             )
             try:
                 res, cost = self.router.invoke(

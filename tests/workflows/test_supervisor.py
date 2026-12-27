@@ -132,6 +132,123 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_supervisor_quota_ignores_resolved_and_investigator_diagnoses_out_of_band(self):
+        import json
+        from autofixer.llm.executor import NetworkConfig
+        from autofixer.llm.providers import FakeProvider
+        from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
+        from autofixer.workflows.investigator import IncidentInvestigator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                tr_app = TrackerConfig(board_id="b-app", type="memory", todo="TO DO", progress="IN PROGRESS")
+                tr_self = TrackerConfig(board_id="b-self", type="memory", todo="TO DO", progress="IN PROGRESS")
+                prof_app = ProjectProfile(
+                    id="app",
+                    mode="standard",
+                    autonomy=AutonomyPolicy(auto_mcp_readonly=True),
+                    tracker=tr_app,
+                    repos={"svc": RepoConfig(alias="svc", path=root / "svc", edit_paths=("src/**",))},
+                )
+                prof_self = ProjectProfile(
+                    id="autofixer-self",
+                    mode="self_repair",
+                    tracker=tr_self,
+                    repos={"core": RepoConfig(alias="core", path=root / "core", edit_paths=("autofixer/**",))},
+                )
+                board_app = InMemoryTracker(tr_app)
+                board_self = InMemoryTracker(tr_self)
+
+                # Seed 3 resolved fingerprints -> MUST NOT block max_self_repair_per_day=3
+                for idx in range(3):
+                    store.upsert_fingerprint(
+                        fingerprint=f"supervisor:sr:old-{idx}",
+                        project_id="autofixer-self",
+                        monitor_name="supervisor",
+                        count_delta=1,
+                        cooldown_until=0.0,
+                        status="resolved",
+                        ticket_key="",
+                    )
+
+                # Seed 2 recurring engine failures and 1 operational failure (2 occurrences each)
+                for n in range(2):
+                    journal.emit(str(uuid4()), "review", "rejected", {"error": "all reviewer tiers failed: crash"}, project_id="app", run_id=f"r-bug-{n}", task_key="APP-1", attempt=1)
+                    journal.emit(str(uuid4()), "edit", "rejected", {"error": "HTTP 429 quota exceeded"}, project_id="app", run_id=f"r-op-{n}", task_key="APP-2", attempt=1)
+
+                seen_prompts: list[str] = []
+                catalog = ModelCatalog(
+                    network=NetworkConfig(),
+                    tiers={"diag": TierSpec("diag", "fake", "model-diag")},
+                )
+
+                def handle(prompt: str, schema: dict):
+                    seen_prompts.append(prompt)
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    is_bug = "reviewer" in data["signature"]
+                    return {
+                        "context": data["context"],
+                        "summary": "Падение ревьюера" if is_bug else "Исчерпана квота API",
+                        "root_cause": "Нет try/except в engine.py" if is_bug else "Внешний лимит 429",
+                        "suspected_file": "autofixer/workflows/engine.py" if is_bug else "",
+                        "recommended_action": "Обернуть вызов reviewer.review" if is_bug else "Проверить лимиты провайдера",
+                        "is_engine_bug": is_bug,
+                    }
+
+                router = ModelRouter(catalog, lambda t: FakeProvider(handle, model=t.model), budgets=budgets)
+                # Inject worker log containing a fake bearer token to verify redaction
+                investigator = IncidentInvestigator(
+                    router,
+                    tier_name="diag",
+                    log_reader=lambda: "Traceback: Authorization: Bearer sk-secret1234567890abcdef",
+                )
+
+                created_tickets: list[tuple[str, str]] = []
+                alerts: list[str] = []
+
+                def intake_handler(source, actor, project_id, text, **kw):
+                    t = board_self.create_task(title=text.splitlines()[0][:80], description=text, task_type="Bug")
+                    created_tickets.append((project_id, text))
+                    return {"ticket_key": t.key}
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[prof_app, prof_self],
+                    trackers_by_board={"b-app": board_app, "b-self": board_self},
+                    intake_handler=intake_handler,
+                    notify_fn=alerts.append,
+                    investigator=investigator,
+                )
+
+                res = sup.sweep(apply=True, max_self_repair_per_day=3)
+                # Only the engine bug creates a self-repair ticket; operational 429 alerts without ticketing
+                self.assertEqual(len(created_tickets), 1)
+                self.assertIn("autofixer/workflows/engine.py", created_tickets[0][1])
+                self.assertEqual(len(res["diagnoses"]), 2)
+                self.assertEqual(len(alerts), 2)
+                # Worker log secret must be redacted before reaching LLM
+                self.assertTrue(all("sk-secret1234567890abcdef" not in p for p in seen_prompts))
+
+                # Graceful degradation when investigator raises
+                class _BrokenInvestigator(IncidentInvestigator):
+                    def diagnose(self, **kwargs):
+                        raise OSError("diag provider down")
+
+                journal.emit(str(uuid4()), "plan", "rejected", {"error": "boom parser"}, project_id="app", run_id="r-b1", task_key="APP-3", attempt=1)
+                journal.emit(str(uuid4()), "plan", "rejected", {"error": "boom parser"}, project_id="app", run_id="r-b2", task_key="APP-3", attempt=2)
+                sup.investigator = _BrokenInvestigator(router, tier_name="diag")
+                res2 = sup.sweep(apply=True, max_self_repair_per_day=3)
+                self.assertEqual(len(created_tickets), 2)
+                self.assertTrue(any("investigator:recurring_failure" in e for e in res2["errors"]))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -99,6 +99,7 @@ class ModelPolicy:
     max_attempts: int = 3
     agentic_executor: bool = False
     agentic_reviewer: bool = False
+    investigate_first: bool = True
 
 
 @dataclass(frozen=True)

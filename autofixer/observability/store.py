@@ -526,12 +526,24 @@ class StateStore:
             self._conn.commit()
         return self.get_fingerprint(fingerprint)  # type: ignore[return-value]
 
-    def count_recent_fingerprints(self, project_id: str, since_iso: str) -> int:
+    def count_recent_fingerprints(
+        self,
+        project_id: str,
+        since_iso: str,
+        *,
+        status: str | None = "ticketed",
+    ) -> int:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(*) FROM monitor_fingerprints WHERE project_id = ? AND first_seen >= ?",
-                (project_id, since_iso),
-            ).fetchone()
+            if status:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM monitor_fingerprints WHERE project_id = ? AND first_seen >= ? AND status = ?",
+                    (project_id, since_iso, status),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM monitor_fingerprints WHERE project_id = ? AND first_seen >= ?",
+                    (project_id, since_iso),
+                ).fetchone()
             return int(row[0])
 
     # -- Supervisor helpers (events since timestamp & task dependencies) --

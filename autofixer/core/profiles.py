@@ -259,6 +259,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         max_attempts=_check_positive_int(mod_raw.get("max_attempts", 3), "models.max_attempts"),
         agentic_executor=bool(mod_raw.get("agentic_executor", False)),
         agentic_reviewer=bool(mod_raw.get("agentic_reviewer", False)),
+        investigate_first=bool(mod_raw.get("investigate_first", True)),
     )
 
     bud_raw = raw.get("budgets", {})

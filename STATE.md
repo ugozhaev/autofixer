@@ -6,19 +6,18 @@
 
 ## Текущий этап
 
-**Все 4 OpenSpec-изменения реализованы (`autofixer-platform`, `messenger-channel-intake`, `ticket-audit-and-sizing`, `sprint-management`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
+**Реализованы и проверены 5 OpenSpec-изменений (`autofixer-platform`, `messenger-channel-intake`, `ticket-audit-and-sizing`, `sprint-management`, `staged-agentic-execution-and-diagnostics`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `59/59 OK`, `mypy` (`73` файла): `0` ошибок, `herdr-app check`: `passed`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
-- **Изолированные провайдеры (`autofixer-author`):** `agy` (агентный исполнитель + read-only ревьюер + MCP allowlist + `shlex`-фильтр read-only команд) и `dsh` (`@deepseek-ai/dsh`, `NARB_DISABLE_NATIVE_CACHE=1` для `noexec` `/tmp`, без bash/web/telemetry).
-- **Сохранение прогресса и офлайн-проверка:** `runtime_hint` по каждому репо, `world-readable` экспорт для `uid 65534` при `UMask=0077`, восстановление валидных правок с диска при пустом финальном JSON, перенос прогресса между попытками (`seed_overlay` после `verify`/`review` и `PartialAgenticEditError` при таймауте), 2-фазный `run_agentic_investigate` для `complexity=high`.
-- **Человекочитаемые отчёты и аппрувы:** `autofixer/core/summary.py` + `autonomy.report_language`, показ `human_summary` в Telegram (с inline-кнопками `Одобрить`/`Отклонить`), Web UI (`:8420`) и Herdr-панели, автовозврат карточки в `To Do` после аппрува `feature_plan`/`risk_path`/`audit_confirm`.
-- **Автономный супервизор (`autofixer supervisor`):** восстановление зависших `running`, авто-консолидация `mcp_capability_needed` в единый тикет (`auto_mcp_readonly`), `task_dependencies` с авторазблокировкой, автопостановка повторяющихся сбоев в `autofixer-self` и дедуплицированные алерты в Telegram.
-- **Прослушка каналов и ведение спринтов:** `[[telegram.channels]]` с правами строго `intake` для не-админов, бэкфилл `autofixer import-chat`, `[sprint]` с автопривязкой и автодобором, `git_audit` с фильтрацией старых веток/коммитов.
+- **Docker suite (`bash check.sh all`):** `62/62 OK`, `mypy` (`74` файла): `0` ошибок, `herdr-app check`: `passed`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
+- **Пошаговое агентное выполнение и устойчивость ревью (`staged-agentic-execution-and-diagnostics`):** всегда включённая read-only Фаза 1 (`models.investigate_first = true`, 180 с) с мини-спекой (`cause`, `plan`, `target_files`, `subtasks`, ранний выход в `missing_mcp_capabilities` или `needs_info`), последовательный `apply` по подзадачам с накоплением правок в `seed_overlay` и сохранением при таймауте (`PartialAgenticEditError`), ревью против спеки и `try/except` вокруг `reviewer.review` с агрегацией ошибок по всем тирам.
+- **Независимый диагност инцидентов (`autofixer/workflows/investigator.py`):** out-of-band read-only LLM-диагностика повторяющихся сбоев и `stale_runs` мимо `WorkflowEngine` по `state.db` + санитайзнутому хвосту `journalctl`, исправленный суточный лимит self-repair (считает только `status='ticketed'`).
+- **Изолированные провайдеры (`autofixer-author`):** `agy` и `dsh` (`@deepseek-ai/dsh`, `NARB_DISABLE_NATIVE_CACHE=1` для `noexec` `/tmp`), `runtime_hint` по репо, `world-readable` экспорт для `uid 65534`.
+- **Человекочитаемые отчёты и аппрувы:** `autofixer/core/summary.py` + `autonomy.report_language`, `human_summary` в Telegram (с inline-кнопками `Одобрить`/`Отклонить`), Web UI (`:8420`) и Herdr-панели, автовозврат карточки в `To Do` после аппрува.
 - **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse и Sentry DSN.
 
 ### Следующий шаг
 
-1. Наблюдать публикацию веток в подключённых внешних проектах через `autofixer-worker.timer` и `autofixer-supervisor.timer`.
+1. Наблюдать прохождение задач в пошаговом режиме через `autofixer-worker.timer` и диагностику через `autofixer-supervisor.timer`.
 2. По команде архивировать завершённые OpenSpec-изменения (`openspec archive`).

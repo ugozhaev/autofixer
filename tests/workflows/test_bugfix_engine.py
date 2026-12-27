@@ -165,6 +165,7 @@ class TestBugfixEngine(unittest.TestCase):
                     escalation=True,
                     max_attempts=3,
                     agentic_executor=True,
+                    investigate_first=False,
                 ),
             )
             catalog = ModelCatalog(
@@ -241,6 +242,7 @@ class TestBugfixEngine(unittest.TestCase):
                     escalation=True,
                     max_attempts=2,
                     agentic_executor=True,
+                    investigate_first=False,
                 ),
             )
             catalog = ModelCatalog(
@@ -311,6 +313,243 @@ class TestBugfixEngine(unittest.TestCase):
                 diff = git_run(root / "api", "show", "--name-only", outcome.commits["api"]).decode("utf-8")
                 self.assertIn("src/a.py", diff)
                 self.assertIn("src/b.py", diff)
+            finally:
+                store.close()
+
+    def test_staged_agentic_subtasks_carry_over_and_spec_reaches_reviewer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root / "api", {"src/a.py": "VAL_A = 1\n", "src/b.py": "VAL_B = 1\n"})
+            profile = ProjectProfile(
+                id="suite-staged",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                    ),
+                },
+                models=ModelPolicy(
+                    low="fast",
+                    medium="mid",
+                    high="strong",
+                    reviewer="rev",
+                    escalation=True,
+                    max_attempts=2,
+                    agentic_executor=True,
+                    investigate_first=True,
+                ),
+            )
+            catalog = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "fast": TierSpec("fast", "fake", "model-fast"),
+                    "mid": TierSpec("mid", "fake", "model-mid"),
+                    "strong": TierSpec("strong", "fake", "model-strong"),
+                    "rev": TierSpec("rev", "fake", "model-reviewer"),
+                },
+            )
+            seen_subtasks: list[str] = []
+            seen_review_spec: list[dict] = []
+
+            class _StagedRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                    from autofixer.llm.providers import ProviderResult
+
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = data["context"]
+                    if "subtasks" in schema["properties"]:
+                        return ProviderResult(
+                            reply={
+                                "context": ctx,
+                                "cause": "Both constants need updating",
+                                "plan": "Update a.py then b.py",
+                                "target_files": ["api/src/a.py", "api/src/b.py"],
+                                "subtasks": ["Update VAL_A in api/src/a.py", "Update VAL_B in api/src/b.py"],
+                                "can_edit_now": True,
+                                "needs_info": False,
+                                "missing_mcp_capabilities": [],
+                            },
+                            metadata={},
+                            input_tokens=10,
+                            output_tokens=10,
+                        ), 0.0
+                    if "approved" in schema["properties"]:
+                        seen_review_spec.append(data.get("spec") or {})
+                        return ProviderResult(
+                            reply={"context": ctx, "approved": True, "summary": "Spec satisfied", "findings": []},
+                            metadata={},
+                            input_tokens=10,
+                            output_tokens=10,
+                        ), 0.0
+                    assert agentic is not None
+                    sub = str(data.get("active_subtask", ""))
+                    seen_subtasks.append(sub)
+                    if "[1/2]" in sub:
+                        (agentic.workspace_dir / "api/src/a.py").write_text("VAL_A = 2\n", encoding="utf-8")
+                    else:
+                        # Slice 2 must already see slice 1's edit on disk
+                        assert (agentic.workspace_dir / "api/src/a.py").read_text(encoding="utf-8") == "VAL_A = 2\n"
+                        (agentic.workspace_dir / "api/src/b.py").write_text("VAL_B = 2\n", encoding="utf-8")
+                    return ProviderResult(
+                        reply={
+                            "context": ctx,
+                            "cause": "Updated slice",
+                            "summary": f"Completed {sub}",
+                            "edited_files": ["api/src/a.py"] if "[1/2]" in sub else ["api/src/a.py", "api/src/b.py"],
+                            "missing_mcp_capabilities": [],
+                        },
+                        metadata={},
+                        input_tokens=10,
+                        output_tokens=10,
+                    ), 0.0
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                router = _StagedRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets)
+                engine = WorkflowEngine(router=router, runner=LocalSandboxRunner(), store=store, journal=journal, budgets=budgets)
+                task = Task(board_id="b1", key="SUITE-11", version=1, title="Staged update", description="Update A and B", status="IN PROGRESS")
+                outcome = engine.execute(profile, task, work_type="bug", complexity="medium", receipt_store=ReceiptStore(root / "staged.json"))
+
+                self.assertTrue(outcome.success)
+                self.assertEqual(len(seen_subtasks), 2)
+                self.assertEqual(len(seen_review_spec), 1)
+                self.assertEqual(len(seen_review_spec[0].get("subtasks", [])), 2)
+                diff = git_run(root / "api", "show", "--name-only", outcome.commits["api"]).decode("utf-8")
+                self.assertIn("src/a.py", diff)
+                self.assertIn("src/b.py", diff)
+            finally:
+                store.close()
+
+    def test_phase1_needs_info_and_reviewer_crash_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root / "api", {"src/a.py": "VAL_A = 1\n"})
+            profile = ProjectProfile(
+                id="suite-resilient",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                    ),
+                },
+                models=ModelPolicy(
+                    low="fast",
+                    medium="mid",
+                    high="strong",
+                    reviewer="rev",
+                    escalation=True,
+                    max_attempts=2,
+                    agentic_executor=True,
+                    investigate_first=True,
+                ),
+            )
+            catalog = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "fast": TierSpec("fast", "fake", "model-fast"),
+                    "mid": TierSpec("mid", "fake", "model-mid"),
+                    "strong": TierSpec("strong", "fake", "model-strong"),
+                    "rev": TierSpec("rev", "fake", "model-reviewer"),
+                },
+            )
+            mode = ["needs_info"]
+            review_calls = [0]
+
+            class _ResilientRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                    from autofixer.llm.providers import ProviderResult
+
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = data["context"]
+                    if "subtasks" in schema["properties"]:
+                        if mode[0] == "needs_info":
+                            return ProviderResult(
+                                reply={
+                                    "context": ctx,
+                                    "cause": "Missing reproduction steps",
+                                    "plan": "Ask reporter for example payload",
+                                    "target_files": [],
+                                    "subtasks": [],
+                                    "can_edit_now": False,
+                                    "needs_info": True,
+                                    "missing_mcp_capabilities": [],
+                                },
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=10,
+                            ), 0.0
+                        return ProviderResult(
+                            reply={
+                                "context": ctx,
+                                "cause": "VAL_A should be 2",
+                                "plan": "Set VAL_A = 2",
+                                "target_files": ["api/src/a.py"],
+                                "subtasks": ["Set VAL_A = 2"],
+                                "can_edit_now": True,
+                                "needs_info": False,
+                                "missing_mcp_capabilities": [],
+                            },
+                            metadata={},
+                            input_tokens=10,
+                            output_tokens=10,
+                        ), 0.0
+                    if "approved" in schema["properties"]:
+                        review_calls[0] += 1
+                        if review_calls[0] == 1:
+                            raise OSError("reviewer container crashed transiently")
+                        return ProviderResult(
+                            reply={"context": ctx, "approved": True, "summary": "Approved on retry", "findings": []},
+                            metadata={},
+                            input_tokens=10,
+                            output_tokens=10,
+                        ), 0.0
+                    assert agentic is not None
+                    (agentic.workspace_dir / "api/src/a.py").write_text("VAL_A = 2\n", encoding="utf-8")
+                    return ProviderResult(
+                        reply={
+                            "context": ctx,
+                            "cause": "Updated VAL_A",
+                            "summary": "Set VAL_A to 2",
+                            "edited_files": ["api/src/a.py"],
+                            "missing_mcp_capabilities": [],
+                        },
+                        metadata={},
+                        input_tokens=10,
+                        output_tokens=10,
+                    ), 0.0
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                router = _ResilientRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets)
+                engine = WorkflowEngine(router=router, runner=LocalSandboxRunner(), store=store, journal=journal, budgets=budgets)
+
+                # 1) Phase 1 needs_info exits cleanly with 0 edit attempts
+                t1 = Task(board_id="b1", key="SUITE-12", version=1, title="Vague bug", description="Something broke", status="IN PROGRESS")
+                out1 = engine.execute(profile, t1, work_type="bug", complexity="medium")
+                self.assertEqual(out1.status, "needs_info")
+                self.assertEqual(out1.attempts, 0)
+
+                # 2) Reviewer crash on attempt 1 is caught, logged, and retried cleanly on attempt 2
+                mode[0] = "review_crash"
+                t2 = Task(board_id="b1", key="SUITE-13", version=1, title="Set A", description="Set VAL_A to 2", status="IN PROGRESS")
+                out2 = engine.execute(profile, t2, work_type="bug", complexity="low", receipt_store=ReceiptStore(root / "resilient.json"))
+                self.assertTrue(out2.success)
+                self.assertEqual(out2.attempts, 2)
+                self.assertEqual(review_calls[0], 2)
+                evs = store.list_events(run_id=out2.run_id)
+                self.assertTrue(any(e["stage"] == "review" and e["state"] == "rejected" for e in evs))
             finally:
                 store.close()
 

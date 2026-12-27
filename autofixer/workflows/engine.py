@@ -14,6 +14,7 @@ from ..core.models import (
 from ..core.receipts import ReceiptStore, task_fingerprint
 from ..core.security import contains_sensitive, redact_text
 from ..core.summary import build_published_summary
+from ..llm.providers import RejectedReply
 from ..llm.router import ModelRouter
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
@@ -22,7 +23,12 @@ from ..vcs.publish import PublishResult, publish_multi_repo
 from ..vcs.workspace import open_multi_repo_workspace
 from .auditor import TicketAuditor, compute_effective_complexity, find_risk_paths
 from .reviewer import IndependentReviewer
-from .stages import MissingMcpCapabilitiesError, PartialAgenticEditError, StageController
+from .stages import (
+    MissingMcpCapabilitiesError,
+    NeedsInfoInvestigationError,
+    PartialAgenticEditError,
+    StageController,
+)
 
 
 @dataclass(frozen=True)
@@ -343,7 +349,7 @@ class WorkflowEngine:
                     max_attempts = profile.models.max_attempts
                     last_agentic_patch: PatchSet | None = None
                     phase1_investigation: dict[str, Any] | None = None
-                    if profile.models.agentic_executor and complexity == "high":
+                    if profile.models.agentic_executor and profile.models.investigate_first:
                         try:
                             phase1_investigation, tok_i, cost_i, inv_model = self.stages.run_agentic_investigate(
                                 profile=profile,
@@ -360,6 +366,7 @@ class WorkflowEngine:
                                 {
                                     "model": inv_model,
                                     "target_files": list(phase1_investigation.get("target_files", []))[:20],
+                                    "subtasks": list(phase1_investigation.get("subtasks", []))[:4],
                                     "cause": str(phase1_investigation.get("cause", ""))[:240],
                                 },
                                 project_id=profile.id,
@@ -423,26 +430,112 @@ class WorkflowEngine:
                                 tokens_used=total_tokens,
                                 cost_usd=total_cost,
                             )
-                        except (ValueError, OSError):
+                        except NeedsInfoInvestigationError as exc:
+                            total_tokens += exc.tokens
+                            total_cost += exc.cost_usd
+                            self.journal.emit(
+                                run_id,
+                                "plan",
+                                "rejected",
+                                {"status": "needs_info", "summary": exc.summary, "model": exc.model},
+                                project_id=profile.id,
+                                run_id=run_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                attempt=0,
+                            )
+                            self.store.upsert_run(
+                                run_id=run_id,
+                                project_id=profile.id,
+                                board_id=task.board_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                work_type=work_type,
+                                complexity=complexity,
+                                status="needs_info",
+                                summary=exc.summary,
+                                tokens_used=total_tokens,
+                                cost_usd=total_cost,
+                                is_backlog=is_backlog,
+                            )
+                            return WorkflowOutcome(
+                                run_id=run_id,
+                                status="needs_info",
+                                summary=exc.summary,
+                                attempts=0,
+                                tokens_used=total_tokens,
+                                cost_usd=total_cost,
+                            )
+                        except (ValueError, OSError, RejectedReply) as exc:
+                            self.journal.emit(
+                                run_id,
+                                "plan",
+                                "rejected",
+                                {"error": redact_text(str(exc))[:240]},
+                                project_id=profile.id,
+                                run_id=run_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                attempt=0,
+                            )
                             phase1_investigation = None
+
+                    raw_subtasks = (
+                        [str(s).strip() for s in phase1_investigation.get("subtasks", []) if str(s).strip()][:4]
+                        if isinstance(phase1_investigation, dict)
+                        else []
+                    )
+                    completed_subtask_idx = 0
 
                     for attempt in range(1, max_attempts + 1):
                         self.budgets.check_allowed(profile.id, profile.budgets, run_id=run_id)
                         if profile.models.agentic_executor:
                             try:
-                                patch, tok_c, cost_c, model_used, agent_meta = self.stages.run_agentic_edit(
-                                    profile=profile,
-                                    workspace=ws,
-                                    run_id=run_id,
-                                    task=working_task,
-                                    complexity=complexity,
-                                    attempt=attempt,
-                                    history=history,
-                                    seed_overlay=last_agentic_patch.files_by_repo if last_agentic_patch is not None else None,
-                                    investigation=phase1_investigation,
-                                )
-                                total_tokens += tok_c
-                                total_cost += cost_c
+                                if len(raw_subtasks) >= 2 and completed_subtask_idx < len(raw_subtasks):
+                                    step_patch: PatchSet | None = last_agentic_patch
+                                    step_meta: dict[str, Any] = {}
+                                    step_model = ""
+                                    for sidx in range(completed_subtask_idx, len(raw_subtasks)):
+                                        sub_label = f"[{sidx + 1}/{len(raw_subtasks)}] {raw_subtasks[sidx]}"
+                                        try:
+                                            step_patch, tok_c, cost_c, step_model, step_meta = self.stages.run_agentic_edit(
+                                                profile=profile,
+                                                workspace=ws,
+                                                run_id=run_id,
+                                                task=working_task,
+                                                complexity=complexity,
+                                                attempt=attempt,
+                                                history=history,
+                                                seed_overlay=step_patch.files_by_repo if step_patch is not None else None,
+                                                investigation=phase1_investigation,
+                                                active_subtask=sub_label,
+                                                timeout_s=240,
+                                            )
+                                            total_tokens += tok_c
+                                            total_cost += cost_c
+                                            last_agentic_patch = step_patch
+                                            completed_subtask_idx = sidx + 1
+                                        except PartialAgenticEditError as sub_exc:
+                                            last_agentic_patch = sub_exc.patch
+                                            raise
+                                    assert step_patch is not None
+                                    patch = step_patch
+                                    model_used = step_model
+                                    agent_meta = step_meta
+                                else:
+                                    patch, tok_c, cost_c, model_used, agent_meta = self.stages.run_agentic_edit(
+                                        profile=profile,
+                                        workspace=ws,
+                                        run_id=run_id,
+                                        task=working_task,
+                                        complexity=complexity,
+                                        attempt=attempt,
+                                        history=history,
+                                        seed_overlay=last_agentic_patch.files_by_repo if last_agentic_patch is not None else None,
+                                        investigation=phase1_investigation,
+                                    )
+                                    total_tokens += tok_c
+                                    total_cost += cost_c
                             except PartialAgenticEditError as exc:
                                 last_agentic_patch = exc.patch
                                 partial_files = sorted(f"{r}/{p}" for r, m in exc.patch.files_by_repo.items() for p in m)
@@ -643,9 +736,38 @@ class WorkflowEngine:
                             })
                             continue
 
-                        review = self.reviewer.review(
-                            profile=profile, run_id=run_id, task=task, patch=patch, verification=verification, workspace=ws
-                        )
+                        try:
+                            review = self.reviewer.review(
+                                profile=profile,
+                                run_id=run_id,
+                                task=task,
+                                patch=patch,
+                                verification=verification,
+                                workspace=ws,
+                                spec=phase1_investigation,
+                            )
+                        except (OSError, ValueError, RejectedReply) as exc:
+                            err_msg = redact_text(str(exc))
+                            if profile.models.agentic_executor:
+                                last_agentic_patch = patch
+                            self.journal.emit(
+                                run_id,
+                                "review",
+                                "rejected",
+                                {"model": "reviewer_failed", "error": err_msg},
+                                project_id=profile.id,
+                                run_id=run_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                attempt=attempt,
+                            )
+                            history.append({
+                                "attempt": attempt,
+                                "stage": "review",
+                                "failure": err_msg,
+                                "files_edited": sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m),
+                            })
+                            continue
                         total_tokens += review.tokens
                         total_cost += review.cost_usd
                         self.journal.emit(
