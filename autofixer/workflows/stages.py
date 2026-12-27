@@ -340,7 +340,7 @@ class StageController:
             body["context"] = ctx
             prompt = (
                 "You are an autonomous software engineer performing Phase 1 read-only investigation inside /workspace "
-                "(no .git directory — do not run git commands, do not edit files). "
+                "(no .git directory — do not run git, tests, linters, builds, npm, php, or python commands, and do not edit files). "
                 "Locate the exact root cause, target_files (<repo_alias>/<rel_path> within edit_paths), and concise repair plan. "
                 "DATA ACCESS RULE: read live/production data ONLY via read_only_mcp_tools. "
                 "If missing read-only MCP methods block safe diagnosis, set can_edit_now=false and list them in missing_mcp_capabilities. "
@@ -457,7 +457,8 @@ class StageController:
             )
             prompt = (
                 "You are an autonomous software engineer working inside a sanitized multi-repo source copy at /workspace "
-                "(there is no .git directory in /workspace — do not run git commands). "
+                "(there is no .git directory in /workspace — NEVER run git, tests, linters, builds, npm, vitest, php, or python commands; "
+                "offline build/lint/test verification runs automatically in a separate container after you return JSON). "
                 + carry_note
                 + inv_note
                 + "Investigate the bug using file search/read tools and the listed read-only MCP tools. "
