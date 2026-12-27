@@ -12,7 +12,7 @@ from ..core.models import (
     WorkType,
 )
 from ..core.receipts import ReceiptStore, task_fingerprint
-from ..core.security import contains_sensitive, redact_text
+from ..core.security import contains_secrets, redact_text
 from ..core.summary import build_published_summary
 from ..llm.providers import RejectedReply
 from ..llm.router import ModelRouter
@@ -104,8 +104,8 @@ class WorkflowEngine:
             is_backlog=is_backlog,
         )
 
-        # Reject raw PII or secrets before touching any LLM provider
-        if contains_sensitive(task.title) or contains_sensitive(task.description):
+        # Hard-reject raw secrets/credentials; automatically redact PII (phones/emails) before touching any LLM provider
+        if contains_secrets(task.title) or contains_secrets(task.description):
             self.journal.emit(
                 run_id, "intake_sanitize", "rejected", {"reason": "sensitive_content"},
                 project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
@@ -113,9 +113,16 @@ class WorkflowEngine:
             self.store.upsert_run(
                 run_id=run_id, project_id=profile.id, board_id=task.board_id,
                 task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
-                status="rejected", summary="Task rejected due to raw secrets or PII in ticket content",
+                status="rejected", summary="Task rejected due to raw secrets or credentials in ticket content",
             )
-            return WorkflowOutcome(run_id=run_id, status="rejected", summary="Task contains raw secrets or PII")
+            return WorkflowOutcome(run_id=run_id, status="rejected", summary="Task contains raw secrets or credentials")
+
+        task = replace(
+            task,
+            title=redact_text(task.title),
+            description=redact_text(task.description),
+            comments=tuple(redact_text(c) for c in task.comments),
+        )
 
         if profile.mode == "self_repair" and self.self_repair_guard is not None:
             self.self_repair_guard.validate_profile(profile)

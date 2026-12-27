@@ -216,6 +216,8 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         ok_agentic_stream = "\n".join(
             [
                 json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_file"}}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "search_web"}}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DENIED", "tool_name": "bash"}}),
                 json.dumps({
                     "event": "step_update",
                     "step_update": {
@@ -225,20 +227,27 @@ class TestLlmRouterAndVpn(unittest.TestCase):
                         "tool_info": {"parameters": {"ServerName": "srv", "ToolName": "read_only"}},
                     },
                 }),
-                json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": {"ok": True}}}),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": '{"ok": true}'}}),
             ]
         )
+        seen_agentic_cmds: list[list[str]] = []
+
+        def _run_agentic(cmd, **kw):
+            seen_agentic_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=ok_agentic_stream, stderr="")
+
         p_edit = AgyProvider(
             model="gemini-4-neon-high",
             effort="high",
             agentic_mode="edit",
             workspace_dir="/workspace",
             allowed_mcp_tools=("srv/read_only",),
-            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=ok_agentic_stream, stderr=""),
+            run_cmd=_run_agentic,
         )
         res = p_edit.structured("Fix bug", schema)
         self.assertEqual(res.reply, {"ok": True})
-        self.assertEqual(res.metadata["tools_used"], ["read_file", "call_mcp_tool"])
+        self.assertEqual(res.metadata["tools_used"], ["read_file", "search_web", "call_mcp_tool"])
+        self.assertNotIn("--json-schema", seen_agentic_cmds[0])
         from autofixer.llm.providers import _extract_json_reply
         self.assertEqual(_extract_json_reply('```json\n{"ok": true}\n```'), {"ok": True})
         self.assertEqual(_extract_json_reply('Done editing.\n{"ok": true}'), {"ok": True})

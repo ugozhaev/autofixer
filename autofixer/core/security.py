@@ -68,6 +68,28 @@ def _has_phone(text: str) -> bool:
     return False
 
 
+def contains_secrets(value: Any) -> bool:
+    """Return True only when raw credentials/keys/tokens are detected (excludes PII like phone/email)."""
+    if isinstance(value, dict):
+        return any(
+            (isinstance(k, str) and bool(SECRET_FIELD_RE.fullmatch(k.strip())))
+            or contains_secrets(k)
+            or contains_secrets(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(contains_secrets(item) for item in value)
+    if isinstance(value, str):
+        cleaned = _MACHINE_ID_RE.sub("", value)
+        return bool(
+            PRIVATE_KEY_HEADER_RE.search(cleaned)
+            or TOKEN_RE.search(cleaned)
+            or ASSIGNED_SECRET_RE.search(cleaned)
+            or URL_WITH_SECRET_RE.search(cleaned)
+        )
+    return False
+
+
 def contains_sensitive(value: Any) -> bool:
     if isinstance(value, dict):
         return any(

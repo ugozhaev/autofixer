@@ -134,10 +134,15 @@ class TestBugfixEngine(unittest.TestCase):
                 self.assertIn("model-mid", executor_models)
                 self.assertEqual(review_calls[0], 2)
 
-                # Sensitive task is blocked before any model call
-                pii_task = Task(board_id="b1", key="SUITE-8", version=1, title="Call +7 999 123-45-67", description="user@example.com", status="IN PROGRESS")
-                rejected = engine.execute(profile, pii_task)
+                # Raw secret in ticket is hard-rejected before any model call
+                secret_task = Task(board_id="b1", key="SUITE-8", version=1, title="Auth broken", description="Authorization: Bearer sk-1234567890abcdef", status="IN PROGRESS")
+                rejected = engine.execute(profile, secret_task)
                 self.assertEqual(rejected.status, "rejected")
+
+                # Support ticket with PII (phone/email) is sanitized instead of rejected
+                pii_task = Task(board_id="b1", key="SUITE-8B", version=1, title="Price bug for +7 999 123-45-67", description="Contact user@example.com; price(3) must return 9", status="IN PROGRESS")
+                sanitized_out = engine.execute(profile, pii_task, work_type="bug", complexity="low", receipt_store=ReceiptStore(root / "suite-pii.json"))
+                self.assertTrue(sanitized_out.success)
             finally:
                 store.close()
 

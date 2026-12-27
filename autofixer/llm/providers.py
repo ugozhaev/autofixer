@@ -406,7 +406,6 @@ class AgyProvider:
             "bash",
             "shell",
             "read_url_content",
-            "search_web",
             "invoke_subagent",
             "define_subagent",
             "swarm",
@@ -619,15 +618,23 @@ class AgyProvider:
             ]
             if self.effort and "orchestrator" not in self.model.lower():
                 cmd.extend(["--effort", self.effort])
+            effective_prompt = prompt
+            if self.agentic_mode:
+                # Avoid `--json-schema` in multi-step agentic sessions where agy can return an empty final reply.
+                effective_prompt = (
+                    prompt
+                    + "\n\nOUTPUT REQUIREMENT: Respond with ONLY a single strict JSON object matching this JSON Schema (no markdown prose):\n"
+                    + json.dumps(schema, ensure_ascii=False, sort_keys=True)
+                )
+            else:
+                cmd.extend(["--json-schema", str(schema_file)])
             cmd.extend([
-                "--json-schema",
-                str(schema_file),
                 "--settings",
                 json.dumps(settings_payload, separators=(",", ":")),
             ])
             stdin_payload = (
                 json.dumps(
-                    {"event": "user", "message": {"content": prompt}},
+                    {"event": "user", "message": {"content": effective_prompt}},
                     ensure_ascii=False,
                     allow_nan=False,
                 )
@@ -643,6 +650,17 @@ class AgyProvider:
                 capture_output=True,
                 text=True,
             )
+            if proc.returncode and "authentication failed or timed out" in (proc.stderr or "").lower():
+                time.sleep(2)
+                proc = self._run_cmd(
+                    cmd,
+                    cwd=work_cwd,
+                    env=env,
+                    input=stdin_payload,
+                    timeout=self.timeout_s,
+                    capture_output=True,
+                    text=True,
+                )
             if proc.returncode:
                 err_tail = (proc.stderr or "").strip()[-400:]
                 raise OSError(f"agy exited with status {proc.returncode}: {err_tail}")
@@ -692,17 +710,19 @@ class AgyProvider:
                                 )
                             continue
                         tname = str(step.get("tool_name") or "")
-                        if tname in self.DISALLOWED_AGENTIC_TOOLS or tname.startswith("browser"):
-                            raise RejectedReply(
-                                {"provider": self.name, "model_requested": self.model, "tool": tname},
-                                f"disallowed agentic tool from agy: {tname}",
-                            )
-                        if self.agentic_mode == "review" and tname in self.WRITE_TOOLS:
-                            raise RejectedReply(
-                                {"provider": self.name, "model_requested": self.model, "tool": tname},
-                                f"disallowed write tool during review: {tname}",
-                            )
-                        if tname == "run_command" and step.get("state") in (None, "DONE"):
+                        step_state = step.get("state")
+                        if step_state in (None, "DONE"):
+                            if tname in self.DISALLOWED_AGENTIC_TOOLS or tname.startswith("browser"):
+                                raise RejectedReply(
+                                    {"provider": self.name, "model_requested": self.model, "tool": tname},
+                                    f"disallowed agentic tool from agy: {tname}",
+                                )
+                            if self.agentic_mode == "review" and tname in self.WRITE_TOOLS:
+                                raise RejectedReply(
+                                    {"provider": self.name, "model_requested": self.model, "tool": tname},
+                                    f"disallowed write tool during review: {tname}",
+                                )
+                        if tname == "run_command" and step_state in (None, "DONE"):
                             tinfo = step.get("tool_info") or {}
                             tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
                             cmd_str = str(tparams.get("CommandLine") or "") if isinstance(tparams, dict) else ""
