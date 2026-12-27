@@ -127,6 +127,7 @@ class ModelRouter:
         prompt: str,
         schema: dict[str, Any],
         parse: Callable[[ProviderResult, float], tuple[bool, Any]],
+        allow_project_paused: bool = False,
     ) -> Any:
         """Run triage across `triage` + `triage_escalation`, escalating on failure or unaccepted result."""
         tiers = self.select_triage_tiers(policy)
@@ -142,6 +143,7 @@ class ModelRouter:
                     budget_policy=budget_policy,
                     prompt=prompt,
                     schema=schema,
+                    allow_project_paused=allow_project_paused,
                 )
                 accepted, value = parse(res, cost)
             except (RejectedReply, ValueError, OSError) as exc:
@@ -165,9 +167,15 @@ class ModelRouter:
         budget_policy: BudgetPolicy,
         prompt: str,
         schema: dict[str, Any],
+        allow_project_paused: bool = False,
     ) -> tuple[ProviderResult, float]:
         if self.budgets is not None:
-            self.budgets.check_allowed(project_id, budget_policy, run_id=run_id)
+            self.budgets.check_allowed(
+                project_id,
+                budget_policy,
+                run_id=run_id,
+                allow_project_paused=allow_project_paused,
+            )
         provider = self.provider_factory(tier)
         result = provider.structured(prompt, schema)
         cost = tier.estimate_cost(result.input_tokens, result.output_tokens)

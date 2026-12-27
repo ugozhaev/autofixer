@@ -110,4 +110,5 @@ class TicketFormalizer:
             prompt=prompt,
             schema=FORMALIZE_SCHEMA,
             parse=parse,
+            allow_project_paused=True,
         )

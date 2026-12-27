@@ -90,8 +90,9 @@ class BudgetManager:
         run_id: str | None = None,
         estimated_tokens: int = 0,
         estimated_cost_usd: float = 0.0,
+        allow_project_paused: bool = False,
     ) -> None:
-        if self.is_paused(project_id):
+        if self.is_paused(None if allow_project_paused else project_id):
             raise KillSwitchActive(f"execution paused for project={project_id}")
 
         day = self._today()

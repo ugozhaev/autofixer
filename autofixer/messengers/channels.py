@@ -298,4 +298,5 @@ class ChannelMatcher:
             prompt=prompt,
             schema=CHANNEL_FILTER_SCHEMA,
             parse=parse,
+            allow_project_paused=True,
         )

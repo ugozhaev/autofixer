@@ -256,6 +256,16 @@ class TestChannelsAndBackfill(unittest.TestCase):
                 res_llm = matcher.match_chat("-10055", "data collection hangs on step 2")
                 self.assertTrue(res_llm.matched)
                 self.assertEqual(len(fake.calls), 1)
+
+                # Per-project execution pause still allows intake filtering; global pause blocks it
+                budgets.pause("svc", reason="intake-only")
+                res_paused = matcher.match_chat("-10055", "data collection hangs on step 3")
+                self.assertTrue(res_paused.matched)
+                self.assertEqual(len(fake.calls), 2)
+                budgets.pause(reason="global kill-switch")
+                from autofixer.core.budgets import KillSwitchActive
+                with self.assertRaises(KillSwitchActive):
+                    matcher.match_chat("-10055", "data collection hangs on step 4")
             finally:
                 store.close()
 
