@@ -396,9 +396,10 @@ class VibeTracker:
         sprint_id: str = "",
     ) -> Task:
         idem = idempotency_key or f"autofixer-create-{uuid.uuid4()}"
+        clean_title = title.strip()[:200] or "Untitled task"
         params: dict[str, Any] = {
             "projectKey": self.config.project,
-            "title": title,
+            "title": clean_title,
             "description": description,
             "contentFormat": "markdown",
             "type": task_type,
@@ -415,7 +416,21 @@ class VibeTracker:
             params["sprintId"] = target_sprint
         try:
             ack = self._call("create_task", params)
-        except TrackerError:
+        except TrackerError as exc:
+            err_msg = str(exc)
+            # Retry with configured profile labels only if LLM/rule supplied an unknown labelId
+            if "VALIDATION" in err_msg and labels and list(labels) != list(self.config.labels):
+                safe_params = dict(params)
+                if self.config.labels:
+                    safe_params["labelIds"] = list(self.config.labels)
+                else:
+                    safe_params.pop("labelIds", None)
+                safe_params["idempotencyKey"] = f"{idem}-labels"
+                try:
+                    ack = self._call("create_task", safe_params)
+                    return self._to_task(ack.get("task") or ack)
+                except TrackerError:
+                    params = safe_params
             if target_sprint != "active":
                 raise
             # Safe fallback to backlog when no sprint is currently active
