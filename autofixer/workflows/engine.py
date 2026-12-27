@@ -6,6 +6,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from ..core.budgets import BudgetExceeded, BudgetManager, KillSwitchActive
 from ..core.models import (
     ComplexityTier,
+    PatchSet,
     ProjectProfile,
     Task,
     WorkType,
@@ -20,7 +21,7 @@ from ..vcs.publish import PublishResult, publish_multi_repo
 from ..vcs.workspace import open_multi_repo_workspace
 from .auditor import TicketAuditor, compute_effective_complexity, find_risk_paths
 from .reviewer import IndependentReviewer
-from .stages import MissingMcpCapabilitiesError, StageController
+from .stages import MissingMcpCapabilitiesError, PartialAgenticEditError, StageController
 
 
 @dataclass(frozen=True)
@@ -313,6 +314,90 @@ class WorkflowEngine:
                         )
 
                     max_attempts = profile.models.max_attempts
+                    last_agentic_patch: PatchSet | None = None
+                    phase1_investigation: dict[str, Any] | None = None
+                    if profile.models.agentic_executor and complexity == "high":
+                        try:
+                            phase1_investigation, tok_i, cost_i, inv_model = self.stages.run_agentic_investigate(
+                                profile=profile,
+                                workspace=ws,
+                                run_id=run_id,
+                                task=working_task,
+                            )
+                            total_tokens += tok_i
+                            total_cost += cost_i
+                            self.journal.emit(
+                                run_id,
+                                "plan",
+                                "confirmed",
+                                {
+                                    "model": inv_model,
+                                    "target_files": list(phase1_investigation.get("target_files", []))[:20],
+                                    "cause": str(phase1_investigation.get("cause", ""))[:240],
+                                },
+                                project_id=profile.id,
+                                run_id=run_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                attempt=0,
+                            )
+                        except MissingMcpCapabilitiesError as exc:
+                            total_tokens += exc.tokens
+                            total_cost += exc.cost_usd
+                            approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/mcp_capability_needed"))
+                            caps = ", ".join(exc.capabilities)
+                            summary = f"Missing read-only MCP capabilities: {caps}"
+                            if exc.summary:
+                                summary = f"{summary}. {exc.summary}"
+                            self.store.create_approval(
+                                approval_id,
+                                run_id,
+                                profile.id,
+                                "mcp_capability_needed",
+                                {
+                                    "task_key": task.key,
+                                    "missing_mcp_capabilities": list(exc.capabilities),
+                                    "summary": exc.summary,
+                                    "model": exc.model,
+                                },
+                            )
+                            self.journal.emit(
+                                run_id,
+                                "mcp_gap",
+                                "paused",
+                                {"approval_id": approval_id, "missing_mcp_capabilities": list(exc.capabilities), "model": exc.model},
+                                project_id=profile.id,
+                                run_id=run_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                attempt=0,
+                            )
+                            self.store.upsert_run(
+                                run_id=run_id,
+                                project_id=profile.id,
+                                board_id=task.board_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                work_type=work_type,
+                                complexity=complexity,
+                                status="awaiting_approval",
+                                summary=summary,
+                                tokens_used=total_tokens,
+                                cost_usd=total_cost,
+                                is_backlog=is_backlog,
+                            )
+                            return WorkflowOutcome(
+                                run_id=run_id,
+                                status="awaiting_approval",
+                                summary=summary,
+                                attempts=0,
+                                approval_id=approval_id,
+                                tokens_used=total_tokens,
+                                cost_usd=total_cost,
+                            )
+                        except (ValueError, OSError):
+                            phase1_investigation = None
+
                     for attempt in range(1, max_attempts + 1):
                         self.budgets.check_allowed(profile.id, profile.budgets, run_id=run_id)
                         if profile.models.agentic_executor:
@@ -325,9 +410,26 @@ class WorkflowEngine:
                                     complexity=complexity,
                                     attempt=attempt,
                                     history=history,
+                                    seed_overlay=last_agentic_patch.files_by_repo if last_agentic_patch is not None else None,
+                                    investigation=phase1_investigation,
                                 )
                                 total_tokens += tok_c
                                 total_cost += cost_c
+                            except PartialAgenticEditError as exc:
+                                last_agentic_patch = exc.patch
+                                partial_files = sorted(f"{r}/{p}" for r, m in exc.patch.files_by_repo.items() for p in m)
+                                history.append({
+                                    "attempt": attempt,
+                                    "stage": "edit",
+                                    "failure": str(exc),
+                                    "partial_files_preserved": partial_files,
+                                })
+                                self.journal.emit(
+                                    run_id, "edit", "rejected",
+                                    {"error": str(exc), "partial_files_preserved": partial_files},
+                                    project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                )
+                                continue
                             except MissingMcpCapabilitiesError as exc:
                                 total_tokens += exc.tokens
                                 total_cost += exc.cost_usd
@@ -496,7 +598,14 @@ class WorkflowEngine:
                                 attempts=attempt, tokens_used=total_tokens, cost_usd=total_cost,
                             )
                         if not verification.passed:
-                            history.append({"attempt": attempt, "stage": "verify", "failure": verification.summary})
+                            if profile.models.agentic_executor:
+                                last_agentic_patch = patch
+                            history.append({
+                                "attempt": attempt,
+                                "stage": "verify",
+                                "failure": verification.summary,
+                                "files_edited": sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m),
+                            })
                             continue
 
                         review = self.reviewer.review(
@@ -510,7 +619,15 @@ class WorkflowEngine:
                             project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                         )
                         if not review.approved:
-                            history.append({"attempt": attempt, "stage": "review", "findings": list(review.findings)})
+                            if profile.models.agentic_executor:
+                                last_agentic_patch = patch
+                            history.append({
+                                "attempt": attempt,
+                                "stage": "review",
+                                "summary": review.summary[:400],
+                                "findings": list(review.findings),
+                                "files_edited": sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m),
+                            })
                             continue
 
                         # All gates passed -> two-phase publication

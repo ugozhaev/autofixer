@@ -211,6 +211,109 @@ class TestBugfixEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_agentic_timeout_preserves_partial_edits_into_next_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(
+                root / "api",
+                {
+                    "src/a.py": "VAL_A = 1\n",
+                    "src/b.py": "VAL_B = 1\n",
+                },
+            )
+            profile = ProjectProfile(
+                id="suite-carry",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                    ),
+                },
+                models=ModelPolicy(
+                    low="fast",
+                    medium="mid",
+                    high="strong",
+                    reviewer="rev",
+                    escalation=True,
+                    max_attempts=2,
+                    agentic_executor=True,
+                ),
+            )
+            catalog = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "fast": TierSpec("fast", "fake", "model-fast"),
+                    "mid": TierSpec("mid", "fake", "model-mid"),
+                    "strong": TierSpec("strong", "fake", "model-strong"),
+                    "rev": TierSpec("rev", "fake", "model-reviewer"),
+                },
+            )
+            seen_attempt2_seeded_a: list[str] = []
+            seen_attempt2_prompt: list[dict] = []
+            edit_attempt = [0]
+
+            from autofixer.llm.router import ModelRouter
+
+            class _AgenticTestRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = data["context"]
+                    if "approved" in schema["properties"]:
+                        from autofixer.llm.providers import ProviderResult
+                        return ProviderResult(
+                            reply={"context": ctx, "approved": True, "summary": "ok", "findings": []},
+                            metadata={},
+                            input_tokens=10,
+                            output_tokens=10,
+                        ), 0.0
+                    edit_attempt[0] += 1
+                    assert agentic is not None
+                    if edit_attempt[0] == 1:
+                        # Attempt 1 saves partial edit to src/a.py, then times out
+                        (agentic.workspace_dir / "api/src/a.py").write_text("VAL_A = 2\n", encoding="utf-8")
+                        raise OSError("author container timed out after 420 seconds")
+                    # Attempt 2 must already see VAL_A = 2 on disk and previous_attempt_files_in_workspace in prompt
+                    seen_attempt2_seeded_a.append((agentic.workspace_dir / "api/src/a.py").read_text(encoding="utf-8"))
+                    seen_attempt2_prompt.append(data)
+                    (agentic.workspace_dir / "api/src/b.py").write_text("VAL_B = 2\n", encoding="utf-8")
+                    from autofixer.llm.providers import ProviderResult
+                    return ProviderResult(
+                        reply={
+                            "context": ctx,
+                            "cause": "updated both",
+                            "summary": "finished b.py on top of preserved a.py",
+                            "edited_files": ["api/src/a.py", "api/src/b.py"],
+                            "missing_mcp_capabilities": [],
+                        },
+                        metadata={},
+                        input_tokens=10,
+                        output_tokens=10,
+                    ), 0.0
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                router = _AgenticTestRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets)
+                engine = WorkflowEngine(router=router, runner=LocalSandboxRunner(), store=store, journal=journal, budgets=budgets)
+                task = Task(board_id="b1", key="SUITE-10", version=1, title="Update A and B", description="Set both to 2", status="IN PROGRESS")
+                outcome = engine.execute(profile, task, work_type="bug", complexity="low", receipt_store=ReceiptStore(root / "carry.json"))
+
+                self.assertTrue(outcome.success)
+                self.assertEqual(outcome.attempts, 2)
+                self.assertEqual(seen_attempt2_seeded_a, ["VAL_A = 2\n"])
+                self.assertEqual(seen_attempt2_prompt[0].get("previous_attempt_files_in_workspace"), ["api/src/a.py"])
+                # Final commit must include BOTH a.py (from attempt 1) and b.py (from attempt 2)
+                diff = git_run(root / "api", "show", "--name-only", outcome.commits["api"]).decode("utf-8")
+                self.assertIn("src/a.py", diff)
+                self.assertIn("src/b.py", diff)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

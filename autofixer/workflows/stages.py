@@ -33,6 +33,29 @@ class MissingMcpCapabilitiesError(Exception):
         super().__init__(f"Missing read-only MCP capabilities: {', '.join(capabilities)}")
 
 
+class PartialAgenticEditError(OSError):
+    """Raised when an agentic edit session fails/times out after saving valid partial edits on disk."""
+
+    def __init__(self, patch: PatchSet, error: str):
+        self.patch = patch
+        super().__init__(error)
+
+
+AGENTIC_INVESTIGATE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["context", "cause", "plan", "target_files", "can_edit_now", "missing_mcp_capabilities"],
+    "properties": {
+        "context": {"type": "string"},
+        "cause": {"type": "string"},
+        "plan": {"type": "string"},
+        "target_files": {"type": "array", "items": {"type": "string"}},
+        "can_edit_now": {"type": "boolean"},
+        "missing_mcp_capabilities": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
 AGENTIC_EDIT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -277,6 +300,85 @@ class StageController:
             model_used,
         )
 
+    def run_agentic_investigate(
+        self,
+        *,
+        profile: ProjectProfile,
+        workspace: MultiRepoWorkspace,
+        run_id: str,
+        task: Task,
+    ) -> tuple[dict[str, Any], int, float, str]:
+        """Phase 1 (read-only) investigation on low tier to locate exact files/cause before heavier edits."""
+        tier = self.router.select_executor_tier(profile.models, "low", 1)
+        with tempfile.TemporaryDirectory(prefix=f"autofixer-inv-{profile.id}-") as tmp:
+            work_dir = Path(tmp) / "workspace"
+            workspace.export_sanitized_dir(work_dir)
+            mcp_tools = [
+                f"{srv.name}/{tname}"
+                for srv in profile.mcp_servers
+                for tname in srv.allowed_tools
+            ]
+            body = {
+                "task": {
+                    "key": task.key,
+                    "title": redact_text(task.title),
+                    "description": redact_text(task.description),
+                    "comments": [redact_text(c) for c in task.comments],
+                },
+                "repos": {
+                    alias: {
+                        "path_in_workspace": f"/workspace/{alias}",
+                        "edit_paths": list(repo.edit_paths),
+                        "forbidden_paths": list(repo.forbidden_paths),
+                        **({"runtime_hint": repo.runtime_hint} if repo.runtime_hint else {}),
+                    }
+                    for alias, repo in sorted(profile.repos.items())
+                },
+                "read_only_mcp_tools": mcp_tools,
+            }
+            ctx = digest(body)
+            body["context"] = ctx
+            prompt = (
+                "You are an autonomous software engineer performing Phase 1 read-only investigation inside /workspace "
+                "(no .git directory — do not run git commands, do not edit files). "
+                "Locate the exact root cause, target_files (<repo_alias>/<rel_path> within edit_paths), and concise repair plan. "
+                "DATA ACCESS RULE: read live/production data ONLY via read_only_mcp_tools. "
+                "If missing read-only MCP methods block safe diagnosis, set can_edit_now=false and list them in missing_mcp_capabilities. "
+                "Echo context and return JSON matching schema.\nDATA\n"
+                + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            )
+            agentic = AgenticContext(
+                workspace_dir=work_dir,
+                mode="review",
+                mcp_servers=profile.mcp_servers,
+                timeout_s=180,
+            )
+            res, cost = self.router.invoke(
+                project_id=profile.id,
+                run_id=run_id,
+                tier=tier,
+                budget_policy=profile.budgets,
+                prompt=prompt,
+                schema=AGENTIC_INVESTIGATE_SCHEMA,
+                agentic=agentic,
+            )
+            if res.reply.get("context") != ctx:
+                raise ValueError("stale context hash from agentic investigator")
+            missing_mcp = [
+                redact_text(str(item).strip())
+                for item in res.reply.get("missing_mcp_capabilities", [])
+                if str(item).strip()
+            ]
+            if missing_mcp and not bool(res.reply.get("can_edit_now", True)):
+                raise MissingMcpCapabilitiesError(
+                    capabilities=missing_mcp,
+                    summary=redact_text(str(res.reply.get("cause", ""))),
+                    tokens=res.total_tokens,
+                    cost_usd=cost,
+                    model=tier.model,
+                )
+            return res.reply, res.total_tokens, cost, tier.model
+
     def run_agentic_edit(
         self,
         *,
@@ -287,18 +389,31 @@ class StageController:
         complexity: ComplexityTier,
         attempt: int,
         history: list[dict[str, Any]] | None = None,
+        seed_overlay: dict[str, dict[str, str]] | None = None,
+        investigation: dict[str, Any] | None = None,
     ) -> tuple[PatchSet, int, float, str, dict[str, Any]]:
         """Run an isolated agentic coding session over a sanitized multi-repo copy and diff edits on the host."""
         tier = self.router.select_executor_tier(profile.models, complexity, attempt)
         with tempfile.TemporaryDirectory(prefix=f"autofixer-agent-{profile.id}-") as tmp:
             work_dir = Path(tmp) / "workspace"
             baseline = workspace.export_sanitized_dir(work_dir)
+            seeded_files: list[str] = []
+            if seed_overlay:
+                for alias, rel_map in sorted(seed_overlay.items()):
+                    if alias not in profile.repos:
+                        continue
+                    for rel, content in sorted(rel_map.items()):
+                        validate_edit_path(profile.repos[alias], rel)
+                        dest = work_dir / alias / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(content, encoding="utf-8")
+                        seeded_files.append(f"{alias}/{rel}")
             mcp_tools = [
                 f"{srv.name}/{tname}"
                 for srv in profile.mcp_servers
                 for tname in srv.allowed_tools
             ]
-            body = {
+            body: dict[str, Any] = {
                 "task": {
                     "key": task.key,
                     "title": redact_text(task.title),
@@ -318,12 +433,34 @@ class StageController:
                 "read_only_mcp_tools": mcp_tools,
                 "history": history or [],
             }
+            if seeded_files:
+                body["previous_attempt_files_in_workspace"] = seeded_files
+            if investigation:
+                body["phase1_investigation"] = {
+                    "cause": redact_text(str(investigation.get("cause", "")))[:600],
+                    "plan": redact_text(str(investigation.get("plan", "")))[:1200],
+                    "target_files": list(investigation.get("target_files", []))[:20],
+                }
             ctx = digest(body)
             body["context"] = ctx
+            carry_note = (
+                "PREVIOUS ATTEMPT PROGRESS: /workspace ALREADY contains the validated candidate edits from the previous attempt "
+                "(listed in previous_attempt_files_in_workspace). Do NOT restart discovery from scratch — inspect the failure/review "
+                "findings in history and fix only the remaining issues. "
+                if seeded_files
+                else ""
+            )
+            inv_note = (
+                "PHASE 1 INVESTIGATION PROVIDED: Start directly from phase1_investigation.target_files and plan instead of broad scanning. "
+                if investigation
+                else ""
+            )
             prompt = (
                 "You are an autonomous software engineer working inside a sanitized multi-repo source copy at /workspace "
                 "(there is no .git directory in /workspace — do not run git commands). "
-                "Investigate the bug using file search/read tools (grep/find/ls via run_command, read_file) and the listed read-only MCP tools. "
+                + carry_note
+                + inv_note
+                + "Investigate the bug using file search/read tools and the listed read-only MCP tools. "
                 "DATA ACCESS RULE: Read any live/production task, user, or database data EXCLUSIVELY via the listed read-only MCP tools "
                 "(never scan runtime data directories, never attempt direct DB/SSH/HTTP access). "
                 "If a needed read-only MCP capability is missing, record it in missing_mcp_capabilities instead of guessing; "
@@ -350,6 +487,13 @@ class StageController:
                     schema=AGENTIC_EDIT_SCHEMA,
                     agentic=agentic,
                 )
+            except OSError as exc:
+                # Preserve valid partial edits saved on disk before timeout/crash so the next attempt continues instead of restarting.
+                try:
+                    partial = collect_patch_from_dir(profile, baseline, work_dir)
+                except ValueError:
+                    raise exc
+                raise PartialAgenticEditError(partial, str(exc)) from exc
             except RejectedReply as exc:
                 err_text = str(exc)
                 if "empty model response" in err_text or "no valid JSON object" in err_text:
