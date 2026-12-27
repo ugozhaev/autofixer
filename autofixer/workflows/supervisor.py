@@ -14,6 +14,7 @@ from ..core.summary import format_approval_summary, format_run_summary
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
+from ..trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
 from ..vcs.publish import check_merge_conflicts
 from .investigator import IncidentDiagnosis, IncidentInvestigator
 
@@ -142,6 +143,7 @@ class SupervisorEngine:
         report: dict[str, Any] = {
             "apply": apply,
             "global_paused": self.budgets.is_paused(None),
+            "outbox": {},
             "stale_runs": [],
             "mcp_followups": [],
             "merged_prs": [],
@@ -151,6 +153,10 @@ class SupervisorEngine:
             "notifications": [],
             "errors": [],
         }
+
+        # 0. Replay queued outbound tracker ops once boards are reachable again.
+        if apply and self.trackers_by_board:
+            report["outbox"] = flush_tracker_outbox(self.store, self.trackers_by_board, journal=self.journal)
 
         # 1. Recover dead/abandoned running runs using real liveness (lease lock) + latest event activity.
         cutoff_stale = now - timedelta(minutes=stale_run_minutes)
@@ -433,27 +439,31 @@ class SupervisorEngine:
                 tracker = self.trackers_by_board.get(prof.tracker.board_id)
                 moved_back = False
                 if tracker is not None:
-                    try:
-                        t_obj = tracker.get_task(tk)
-                        comment = (
-                            f"Обнаружен конфликт ветки {run['branch']} со свежей целевой веткой:\n"
-                            + "\n".join(conflict_lines)
-                            + f"\nВозвращаю задачу в «{prof.tracker.todo}» для автоматической пересборки."
-                        )
-                        tracker.post_comment(
-                            tk,
-                            redact_text(comment),
-                            idempotency_key=f"supervisor-pr-conflict-comment-{run['run_id']}-{target_sig}",
-                        )
-                        if t_obj.status.strip().lower() != prof.tracker.todo.strip().lower():
-                            tracker.transition(
-                                t_obj,
-                                prof.tracker.todo,
-                                idempotency_key=f"supervisor-pr-conflict-move-{run['run_id']}-{target_sig}",
-                            )
-                        moved_back = True
-                    except Exception as exc:
-                        report["errors"].append(f"pr_conflict_requeue:{pid}/{tk}: {redact_text(str(exc))[:180]}")
+                    comment = (
+                        f"Обнаружен конфликт ветки {run['branch']} со свежей целевой веткой:\n"
+                        + "\n".join(conflict_lines)
+                        + f"\nВозвращаю задачу в «{prof.tracker.todo}» для автоматической пересборки."
+                    )
+                    posted = safe_post_comment(
+                        self.store,
+                        tracker,
+                        project_id=pid,
+                        board_id=prof.tracker.board_id,
+                        task_key=tk,
+                        body=redact_text(comment),
+                        idempotency_key=f"supervisor-pr-conflict-comment-{run['run_id']}-{target_sig}",
+                    )
+                    moved = safe_transition(
+                        self.store,
+                        tracker,
+                        project_id=pid,
+                        board_id=prof.tracker.board_id,
+                        task=None,
+                        task_key=tk,
+                        target_column=prof.tracker.todo,
+                        idempotency_key=f"supervisor-pr-conflict-move-{run['run_id']}-{target_sig}",
+                    )
+                    moved_back = posted and moved
 
                 self.journal.emit(
                     str(uuid4()),
@@ -527,31 +537,35 @@ class SupervisorEngine:
                     "moved_to": target_col,
                 }
                 if apply:
-                    try:
-                        blocked = tracker.get_task(str(dep["blocked_key"]))
-                        tracker.post_comment(
-                            blocked.key,
-                            comment_txt,
-                            idempotency_key=f"supervisor-extpr-comment-{dep['dep_id']}-{entry['blocker_status']}",
-                        )
-                        if blocked.status.strip().lower() != target_col.strip().lower():
-                            tracker.transition(
-                                blocked,
-                                target_col,
-                                idempotency_key=f"supervisor-extpr-move-{dep['dep_id']}-{entry['blocker_status']}",
-                            )
-                        self.store.mark_dependency_unblocked(str(dep["dep_id"]))
-                        self.journal.emit(
-                            str(uuid4()),
-                            "supervisor_unblock",
-                            "confirmed",
-                            entry,
-                            project_id=pid,
-                            task_key=blocked.key,
-                        )
-                    except Exception as exc:
-                        report["errors"].append(f"ext_pr_unblock:{dep['blocked_key']}: {redact_text(str(exc))[:180]}")
-                        continue
+                    blocked_key = str(dep["blocked_key"])
+                    safe_post_comment(
+                        self.store,
+                        tracker,
+                        project_id=pid,
+                        board_id=prof.tracker.board_id,
+                        task_key=blocked_key,
+                        body=comment_txt,
+                        idempotency_key=f"supervisor-extpr-comment-{dep['dep_id']}-{entry['blocker_status']}",
+                    )
+                    safe_transition(
+                        self.store,
+                        tracker,
+                        project_id=pid,
+                        board_id=prof.tracker.board_id,
+                        task=None,
+                        task_key=blocked_key,
+                        target_column=target_col,
+                        idempotency_key=f"supervisor-extpr-move-{dep['dep_id']}-{entry['blocker_status']}",
+                    )
+                    self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                    self.journal.emit(
+                        str(uuid4()),
+                        "supervisor_unblock",
+                        "confirmed",
+                        entry,
+                        project_id=pid,
+                        task_key=blocked_key,
+                    )
                 report["unblocked_tasks"].append(entry)
                 continue
 
@@ -586,31 +600,35 @@ class SupervisorEngine:
                 "moved_to": target_col,
             }
             if apply:
-                try:
-                    blocked = tracker.get_task(str(dep["blocked_key"]))
-                    tracker.post_comment(
-                        blocked.key,
-                        comment_txt,
-                        idempotency_key=f"supervisor-unblock-comment-{dep['dep_id']}",
-                    )
-                    if blocked.status.strip().lower() != target_col.strip().lower():
-                        tracker.transition(
-                            blocked,
-                            target_col,
-                            idempotency_key=f"supervisor-unblock-move-{dep['dep_id']}",
-                        )
-                    self.store.mark_dependency_unblocked(str(dep["dep_id"]))
-                    self.journal.emit(
-                        str(uuid4()),
-                        "supervisor_unblock",
-                        "confirmed",
-                        entry,
-                        project_id=pid,
-                        task_key=blocked.key,
-                    )
-                except Exception as exc:
-                    report["errors"].append(f"dep_unblock:{dep['blocked_key']}: {redact_text(str(exc))}")
-                    continue
+                blocked_key = str(dep["blocked_key"])
+                safe_post_comment(
+                    self.store,
+                    tracker,
+                    project_id=pid,
+                    board_id=prof.tracker.board_id,
+                    task_key=blocked_key,
+                    body=comment_txt,
+                    idempotency_key=f"supervisor-unblock-comment-{dep['dep_id']}",
+                )
+                safe_transition(
+                    self.store,
+                    tracker,
+                    project_id=pid,
+                    board_id=prof.tracker.board_id,
+                    task=None,
+                    task_key=blocked_key,
+                    target_column=target_col,
+                    idempotency_key=f"supervisor-unblock-move-{dep['dep_id']}",
+                )
+                self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                self.journal.emit(
+                    str(uuid4()),
+                    "supervisor_unblock",
+                    "confirmed",
+                    entry,
+                    project_id=pid,
+                    task_key=blocked_key,
+                )
             report["unblocked_tasks"].append(entry)
 
         # 4. Self-repair intake & out-of-band incident diagnostics for recurring engine failures and stale runs.

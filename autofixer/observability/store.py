@@ -144,6 +144,22 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_ts ON chat_messages(chat_id, c
 CREATE INDEX IF NOT EXISTS idx_chat_messages_project_ts ON chat_messages(project_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_task ON chat_messages(task_key);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_reply ON chat_messages(chat_id, reply_to_message_id);
+
+CREATE TABLE IF NOT EXISTS pending_tracker_ops (
+    op_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    board_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    op_kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tracker_ops_status ON pending_tracker_ops(status, board_id, created_at);
 """
 
 
@@ -943,3 +959,93 @@ class StateStore:
             "thread_replies": thread_replies,
             "recent_resolution_messages": recent_hints,
         }
+
+    # -- Durable outbound tracker outbox (survives tracker outages / 401 / 429) --
+
+    def enqueue_tracker_op(
+        self,
+        *,
+        project_id: str,
+        board_id: str,
+        task_key: str,
+        op_kind: str,
+        payload: dict[str, Any],
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        import hashlib
+
+        idem = idempotency_key.strip()
+        if idem:
+            op_id = f"{board_id}:{op_kind}:{idem}"
+        else:
+            digest_hex = hashlib.sha256(
+                json.dumps(
+                    {"b": board_id, "k": task_key, "op": op_kind, "p": payload},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()[:20]
+            op_id = f"{board_id}:{task_key}:{op_kind}:{digest_hex}"
+        now = _now_iso()
+        clean_payload = json.dumps(redact_value(payload), sort_keys=True, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO pending_tracker_ops("
+                "op_id, project_id, board_id, task_key, op_kind, payload_json, idempotency_key, "
+                "status, attempts, last_error, created_at, updated_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, ?)",
+                (op_id, project_id, board_id, task_key, op_kind, clean_payload, idem, now, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM pending_tracker_ops WHERE op_id = ?", (op_id,)).fetchone()
+        item = dict(row)
+        item["payload"] = json.loads(item.pop("payload_json"))
+        return item
+
+    def list_pending_tracker_ops(
+        self,
+        *,
+        board_id: str | None = None,
+        status: str = "pending",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses = ["status = ?"]
+        params: list[Any] = [status]
+        if board_id:
+            clauses.append("board_id = ?")
+            params.append(board_id)
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM pending_tracker_ops WHERE {' AND '.join(clauses)} "
+                "ORDER BY created_at ASC LIMIT ?",
+                params,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["payload"] = json.loads(item.pop("payload_json"))
+            out.append(item)
+        return out
+
+    def mark_tracker_op_done(self, op_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE pending_tracker_ops SET status = 'done', last_error = '', updated_at = ? WHERE op_id = ?",
+                (_now_iso(), op_id),
+            )
+            self._conn.commit()
+
+    def mark_tracker_op_retry(self, op_id: str, error: str, *, max_attempts: int = 20) -> None:
+        clean_err = redact_value(error)[:300]
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE pending_tracker_ops SET "
+                "attempts = attempts + 1, "
+                "status = CASE WHEN attempts + 1 >= ? THEN 'dead' ELSE 'pending' END, "
+                "last_error = ?, updated_at = ? "
+                "WHERE op_id = ?",
+                (max_attempts, clean_err, now, op_id),
+            )
+            self._conn.commit()

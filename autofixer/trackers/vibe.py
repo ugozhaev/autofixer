@@ -158,6 +158,8 @@ class VibeTracker:
         except TrackerError as exc:
             self._initialized = False
             msg = str(exc)
+            if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 429")):
+                raise
             session_expired = any(code in msg for code in ("HTTP 400", "HTTP 404", "HTTP 410"))
             if tool not in ("list_tasks", "get_task") and not session_expired:
                 raise
@@ -323,6 +325,21 @@ class VibeTracker:
         if updated.get("key") != task.key:
             raise TrackerError("unconfirmed sprint move")
         return self._merge_updated(task, updated)
+
+    def get_tasks_batch(self, keys: list[str]) -> dict[str, Task]:
+        """Fetch lightweight status/title metadata for up to 50 tasks per MCP call (no comments/descriptions)."""
+        clean_keys = list(dict.fromkeys(k.strip() for k in keys if k and k.strip()))
+        out: dict[str, Task] = {}
+        for idx in range(0, len(clean_keys), 50):
+            chunk = clean_keys[idx : idx + 50]
+            data = self._call("get_task", {"keys": chunk})
+            for item in data.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                t = self._to_task(item)
+                if t.key:
+                    out[t.key] = t
+        return out
 
     def get_task(self, key: str) -> Task:
         data = self._call("get_task", {"keys": [key], "includeDescription": True})

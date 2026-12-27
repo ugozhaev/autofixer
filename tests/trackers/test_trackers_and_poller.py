@@ -261,5 +261,150 @@ class TestTrackersAndPoller(unittest.TestCase):
         self.assertEqual(moved.sprint_id, "sp-1")
 
 
+    def test_vibe_get_tasks_batch_chunks_without_comments_and_no_401_retry(self):
+        calls: list[tuple[str, dict]] = []
+
+        def transport(tool, args):
+            calls.append((tool, dict(args)))
+            if tool == "get_task":
+                return {
+                    "items": [
+                        {"key": k, "version": 2, "title": f"Title {k}", "columnName": "DONE"}
+                        for k in args.get("keys", [])
+                    ]
+                }
+            raise AssertionError(f"unexpected tool call: {tool}")
+
+        vibe = VibeTracker(TrackerConfig(board_id="v1", type="vibe", project="DEMO"), transport=transport)
+        keys = [f"DEMO-{i}" for i in range(1, 61)] + ["DEMO-1", ""]
+        result = vibe.get_tasks_batch(keys)
+        self.assertEqual(len(result), 60)
+        self.assertEqual(result["DEMO-60"].status, "DONE")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls[0][1]["keys"]), 50)
+        self.assertEqual(len(calls[1][1]["keys"]), 10)
+        self.assertFalse(any(t == "list_task_comments" for t, _ in calls))
+
+        # HTTP 401/429 must raise immediately without triggering a retry call.
+        rpc_calls = [0]
+
+        def fail_401(method, params, *, notification=False):
+            if method == "tools/call":
+                rpc_calls[0] += 1
+                raise TrackerError("vibe HTTP 401")
+            return {}
+
+        vibe_http = VibeTracker(TrackerConfig(board_id="v1", type="vibe", project="DEMO"))
+        vibe_http._initialized = True
+        vibe_http._rpc = fail_401  # type: ignore[method-assign]
+        with self.assertRaises(TrackerError):
+            vibe_http._call("get_task", {"keys": ["DEMO-1"]})
+        self.assertEqual(rpc_calls[0], 1)
+
+    def test_tracker_outbox_queues_on_outage_and_replays_on_recovery(self):
+        import tempfile
+        from pathlib import Path
+        from autofixer.observability.journal import EventJournal
+        from autofixer.observability.store import StateStore
+        from autofixer.trackers.base import TrackerAdapter
+        from autofixer.trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
+
+        with tempfile.TemporaryDirectory() as td:
+            store = StateStore(Path(td) / "state.db")
+            journal = EventJournal(store, component="worker")
+            mem = InMemoryTracker(TrackerConfig(board_id="b1", type="vibe", project="DEMO"))
+            mem.seed(Task(board_id="b1", key="DEMO-1", version=1, title="Task 1", description="Fix", status="IN PROGRESS"))
+
+            outage = [True]
+
+            class FlakyTracker(TrackerAdapter):
+                def __init__(self, inner: InMemoryTracker):
+                    super().__init__(inner.config)
+                    self.inner = inner
+                    self.calls: list[str] = []
+
+                def list_pending(self):
+                    return self.inner.list_pending()
+
+                def get_task(self, key: str):
+                    self.calls.append(f"get:{key}")
+                    if outage[0]:
+                        raise TrackerError("vibe HTTP 401")
+                    return self.inner.get_task(key)
+
+                def claim(self, task, *, idempotency_key: str):
+                    return self.inner.claim(task, idempotency_key=idempotency_key)
+
+                def post_comment(self, key: str, content: str, *, idempotency_key: str):
+                    self.calls.append(f"comment:{key}")
+                    if outage[0]:
+                        raise TrackerError("vibe HTTP 401")
+                    self.inner.post_comment(key, content, idempotency_key=idempotency_key)
+
+                def transition(self, task, target_column: str, *, idempotency_key: str):
+                    self.calls.append(f"transition:{task.key}->{target_column}")
+                    if outage[0]:
+                        raise TrackerError("vibe HTTP 401")
+                    return self.inner.transition(task, target_column, idempotency_key=idempotency_key)
+
+                def create_task(self, **kwargs):
+                    return self.inner.create_task(**kwargs)
+
+            flaky = FlakyTracker(mem)
+            ok_c = safe_post_comment(
+                store,
+                flaky,
+                project_id="proj-a",
+                board_id="b1",
+                task_key="DEMO-1",
+                body="Fix ready (Bearer secret-token-123)",
+                idempotency_key="idem-c1",
+            )
+            ok_t = safe_transition(
+                store,
+                flaky,
+                project_id="proj-a",
+                board_id="b1",
+                task=None,
+                task_key="DEMO-1",
+                target_column="CODE REVIEW",
+                idempotency_key="idem-t1",
+            )
+            # Duplicate idempotency_key must not create a second queued op
+            safe_post_comment(
+                store,
+                flaky,
+                project_id="proj-a",
+                board_id="b1",
+                task_key="DEMO-1",
+                body="Fix ready (Bearer secret-token-123)",
+                idempotency_key="idem-c1",
+            )
+            self.assertFalse(ok_c)
+            self.assertFalse(ok_t)
+            queued = store.list_pending_tracker_ops(status="pending")
+            self.assertEqual(len(queued), 2)
+            self.assertNotIn("secret-token-123", str(queued[0]["payload"]))
+
+            # While board is still failing, flush fails fast after 1 attempt per board
+            flaky.calls.clear()
+            res_down = flush_tracker_outbox(store, {"b1": flaky}, journal=journal)
+            self.assertEqual(res_down["delivered"], 0)
+            self.assertEqual(res_down["failed"], 1)
+            self.assertEqual(len(flaky.calls), 1)
+
+            # Once board recovers, both comment and fresh-version transition replay cleanly
+            outage[0] = False
+            flaky.calls.clear()
+            res_up = flush_tracker_outbox(store, {"b1": flaky}, healthy_boards={"b1"}, journal=journal)
+            self.assertEqual(res_up["delivered"], 2)
+            self.assertEqual(res_up["failed"], 0)
+            self.assertEqual(store.list_pending_tracker_ops(status="pending"), [])
+            self.assertEqual(mem.get_task("DEMO-1").status, "CODE REVIEW")
+            self.assertEqual(len(mem.comments_for("DEMO-1")), 1)
+            events = store.list_events(project_id="proj-a", limit=10)
+            self.assertTrue(any(e["stage"] == "tracker_outbox" and e["state"] == "confirmed" for e in events))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,7 @@ from .runners.remote_runner import RemoteRunner
 from .trackers.base import TrackerAdapter
 from .trackers.forgejo_issues import ForgejoIssuesTracker
 from .trackers.github_issues import GitHubIssuesTracker
+from .trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
 from .trackers.poller import MultiBoardPoller
 from .trackers.vibe import VibeTracker
 from .triage.classifier import TaskClassifier
@@ -252,6 +253,8 @@ def _apply_outcome_to_board(
     profile: ProjectProfile,
     claimed: Any,
     outcome: WorkflowOutcome,
+    *,
+    store: StateStore | None = None,
 ) -> None:
     """Post outcome summary and transition card to review, rework, or optional approval column."""
     if outcome.status == "awaiting_approval":
@@ -260,30 +263,61 @@ def _apply_outcome_to_board(
             if outcome.approval_id
             else f"Awaiting approval: {outcome.summary}"
         )
-        adapter.post_comment(
-            claimed.key,
-            comment,
-            idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-approval-comment",
-        )
-        if profile.tracker.approval:
-            adapter.transition(
-                claimed,
-                profile.tracker.approval,
-                idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-approval",
+        c_idem = f"autofixer-{claimed.key}-{claimed.version}-approval-comment"
+        t_idem = f"autofixer-{claimed.key}-{claimed.version}-approval"
+        if store is not None:
+            safe_post_comment(
+                store,
+                adapter,
+                project_id=profile.id,
+                board_id=profile.tracker.board_id,
+                task_key=claimed.key,
+                body=comment,
+                idempotency_key=c_idem,
             )
+            if profile.tracker.approval:
+                safe_transition(
+                    store,
+                    adapter,
+                    project_id=profile.id,
+                    board_id=profile.tracker.board_id,
+                    task=claimed,
+                    task_key=claimed.key,
+                    target_column=profile.tracker.approval,
+                    idempotency_key=t_idem,
+                )
+        else:
+            adapter.post_comment(claimed.key, comment, idempotency_key=c_idem)
+            if profile.tracker.approval:
+                adapter.transition(claimed, profile.tracker.approval, idempotency_key=t_idem)
         return
 
-    adapter.post_comment(
-        claimed.key,
-        outcome.summary,
-        idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-comment",
-    )
+    c_idem = f"autofixer-{claimed.key}-{claimed.version}-comment"
+    t_idem = f"autofixer-{claimed.key}-{claimed.version}-finish"
     target_col = profile.tracker.review if outcome.success else profile.tracker.rework
-    adapter.transition(
-        claimed,
-        target_col,
-        idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-finish",
-    )
+    if store is not None:
+        safe_post_comment(
+            store,
+            adapter,
+            project_id=profile.id,
+            board_id=profile.tracker.board_id,
+            task_key=claimed.key,
+            body=outcome.summary,
+            idempotency_key=c_idem,
+        )
+        safe_transition(
+            store,
+            adapter,
+            project_id=profile.id,
+            board_id=profile.tracker.board_id,
+            task=claimed,
+            task_key=claimed.key,
+            target_column=target_col,
+            idempotency_key=t_idem,
+        )
+    else:
+        adapter.post_comment(claimed.key, outcome.summary, idempotency_key=c_idem)
+        adapter.transition(claimed, target_col, idempotency_key=t_idem)
 
 
 def _run_poll_cycle(
@@ -303,6 +337,12 @@ def _run_poll_cycle(
 
     pending = poller.poll_once()
     summary: dict[str, Any] = {"boards": {}, "monitors": {}, "processed": []}
+    summary["outbox"] = flush_tracker_outbox(
+        store,
+        poller.adapters,
+        healthy_boards=set(pending.keys()),
+        journal=journal,
+    )
 
     # Run configured log monitors (deduped & sanitized)
     monitor_pipe = MonitorIntakePipeline(store=store, journal=journal, dedup=ErrorDeduplicator(store))
@@ -407,14 +447,23 @@ def _run_poll_cycle(
                     )
                     approval_col = next((p.tracker.approval for p in board_profiles if p.tracker.approval), "")
                     if approval_col:
-                        adapter.post_comment(
-                            candidate.key,
-                            f"Awaiting triage approval ({approval_id}): suggested project={decision.project_id or 'unknown'}, work_type={decision.work_type}, confidence={decision.confidence:.2f}.",
+                        safe_post_comment(
+                            store,
+                            adapter,
+                            project_id=decision.project_id or profile.id,
+                            board_id=bid,
+                            task_key=candidate.key,
+                            body=f"Awaiting triage approval ({approval_id}): suggested project={decision.project_id or 'unknown'}, work_type={decision.work_type}, confidence={decision.confidence:.2f}.",
                             idempotency_key=f"autofixer-{candidate.key}-{candidate.version}-triage-comment",
                         )
-                        adapter.transition(
-                            candidate,
-                            approval_col,
+                        safe_transition(
+                            store,
+                            adapter,
+                            project_id=decision.project_id or profile.id,
+                            board_id=bid,
+                            task=candidate,
+                            task_key=candidate.key,
+                            target_column=approval_col,
                             idempotency_key=f"autofixer-{candidate.key}-{candidate.version}-triage-approval",
                         )
                     continue
@@ -463,7 +512,7 @@ def _run_poll_cycle(
                     is_backlog=is_stale,
                     tracker=adapter,
                 )
-                _apply_outcome_to_board(adapter, profile, claimed, outcome)
+                _apply_outcome_to_board(adapter, profile, claimed, outcome, store=store)
                 summary["processed"].append(
                     {"project_id": profile.id, "task_key": claimed.key, "status": outcome.status, "branch": outcome.branch}
                 )
@@ -659,18 +708,31 @@ def main(argv: list[str] | None = None) -> int:
         adapter = unique_trackers.get(prof.tracker.board_id)
         if adapter is None:
             return {"resumed": False, "reason": "tracker not available"}
-        task = adapter.get_task(task_key)
-        adapter.post_comment(
-            task.key,
-            f"Одобрено ({kind}) — возвращено в колонку «{prof.tracker.todo}» для продолжения работы.",
-            idempotency_key=f"autofixer-{task.key}-{kind}-approved-resume-comment",
+        posted = safe_post_comment(
+            store,
+            adapter,
+            project_id=project_id,
+            board_id=prof.tracker.board_id,
+            task_key=task_key,
+            body=f"Одобрено ({kind}) — возвращено в колонку «{prof.tracker.todo}» для продолжения работы.",
+            idempotency_key=f"autofixer-{task_key}-{kind}-approved-resume-comment",
         )
-        adapter.transition(
-            task,
-            prof.tracker.todo,
-            idempotency_key=f"autofixer-{task.key}-{kind}-approved-resume",
+        moved = safe_transition(
+            store,
+            adapter,
+            project_id=project_id,
+            board_id=prof.tracker.board_id,
+            task=None,
+            task_key=task_key,
+            target_column=prof.tracker.todo,
+            idempotency_key=f"autofixer-{task_key}-{kind}-approved-resume",
         )
-        return {"resumed": True, "task_key": task.key, "moved_to": prof.tracker.todo}
+        return {
+            "resumed": posted and moved,
+            "queued": not (posted and moved),
+            "task_key": task_key,
+            "moved_to": prof.tracker.todo,
+        }
 
     def merge_post_hook(project_id: str, task_key: str, pr_urls: dict[str, str], actor: str) -> dict[str, Any]:
         prof = {p.id: p for p in profiles}.get(project_id)
@@ -680,43 +742,48 @@ def main(argv: list[str] | None = None) -> int:
         commented = False
         unblocked: list[str] = []
         if adapter is not None:
-            try:
-                pr_lines = "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_urls.items()))
-                adapter.post_comment(
-                    task_key,
-                    f"Все PR по задаче смерджены оператором ({actor}):\n{pr_lines}",
-                    idempotency_key=f"autofixer-{task_key}-merged-{actor}",
-                )
-                commented = True
-            except Exception:
-                pass
+            pr_lines = "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_urls.items()))
+            commented = safe_post_comment(
+                store,
+                adapter,
+                project_id=project_id,
+                board_id=prof.tracker.board_id,
+                task_key=task_key,
+                body=f"Все PR по задаче смерджены оператором ({actor}):\n{pr_lines}",
+                idempotency_key=f"autofixer-{task_key}-merged-{actor}",
+            )
             for dep in store.list_dependencies(status="waiting", project_id=project_id):
                 if str(dep.get("blocker_key") or "") != task_key:
                     continue
                 is_dup = str(dep.get("reason") or "") == "duplicate_of"
                 target_col = prof.tracker.review if is_dup else prof.tracker.todo
+                blocked_key = str(dep["blocked_key"])
                 msg_txt = (
-                    f"Общее исправление по связанной задаче {task_key} смерджено оператором ({actor}):\n{pr_lines}\nПеревожу {dep['blocked_key']} в «{target_col}» для проверки."
+                    f"Общее исправление по связанной задаче {task_key} смерджено оператором ({actor}):\n{pr_lines}\nПеревожу {blocked_key} в «{target_col}» для проверки."
                     if is_dup
-                    else f"Блокер {task_key} смерджен; возвращаю {dep['blocked_key']} в «{target_col}» для продолжения."
+                    else f"Блокер {task_key} смерджен; возвращаю {blocked_key} в «{target_col}» для продолжения."
                 )
-                try:
-                    blocked = adapter.get_task(str(dep["blocked_key"]))
-                    adapter.post_comment(
-                        blocked.key,
-                        msg_txt,
-                        idempotency_key=f"autofixer-unblock-merge-comment-{dep['dep_id']}",
-                    )
-                    if blocked.status.strip().lower() != target_col.strip().lower():
-                        adapter.transition(
-                            blocked,
-                            target_col,
-                            idempotency_key=f"autofixer-unblock-merge-move-{dep['dep_id']}",
-                        )
-                    store.mark_dependency_unblocked(str(dep["dep_id"]))
-                    unblocked.append(blocked.key)
-                except Exception:
-                    pass
+                safe_post_comment(
+                    store,
+                    adapter,
+                    project_id=project_id,
+                    board_id=prof.tracker.board_id,
+                    task_key=blocked_key,
+                    body=msg_txt,
+                    idempotency_key=f"autofixer-unblock-merge-comment-{dep['dep_id']}",
+                )
+                safe_transition(
+                    store,
+                    adapter,
+                    project_id=project_id,
+                    board_id=prof.tracker.board_id,
+                    task=None,
+                    task_key=blocked_key,
+                    target_column=target_col,
+                    idempotency_key=f"autofixer-unblock-merge-move-{dep['dep_id']}",
+                )
+                store.mark_dependency_unblocked(str(dep["dep_id"]))
+                unblocked.append(blocked_key)
         return {"commented": commented, "unblocked": unblocked}
 
     receipt_stores = {p.id: ReceiptStore(sdir / "receipts" / f"{p.id}.json") for p in profiles}
