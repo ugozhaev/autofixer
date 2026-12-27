@@ -32,7 +32,7 @@ def main() -> None:
                 token_path=Path("/run/provider-auth"),
             ).structured(request["text"], request["schema"])
         except RejectedReply as exc:
-            print(json.dumps({"rejected": exc.metadata}))
+            print(json.dumps({"rejected": exc.metadata, "reason": str(exc)}))
             return
         print(
             json.dumps(
@@ -88,7 +88,7 @@ def main() -> None:
                 timeout_s=int(request.get("timeout_s", 180)),
             ).structured(request["text"], request["schema"])
         except RejectedReply as exc:
-            print(json.dumps({"rejected": exc.metadata}))
+            print(json.dumps({"rejected": exc.metadata, "reason": str(exc)}))
             return
         print(
             json.dumps(
@@ -119,7 +119,7 @@ def main() -> None:
         )
         res = cli.structured(request["text"], request["schema"])
     except RejectedReply as exc:
-        print(json.dumps({"rejected": exc.metadata}))
+        print(json.dumps({"rejected": exc.metadata, "reason": str(exc)}))
         return
     print(
         json.dumps(

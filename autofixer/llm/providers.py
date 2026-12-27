@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import time
@@ -384,16 +385,65 @@ class AgyProvider:
         raw = cmd_line.strip()
         if not raw:
             return False
-        for forbidden in (";", "&&", "||", "`", "$(", ">", "<", "\n", "/run", "/tmp/.gemini", "/etc/"):
+        for forbidden in ("`", "$(", "\n", "\r", "/run", "/tmp/.gemini", "/etc/", "/proc/", "/sys/"):
             if forbidden in raw:
                 return False
-        for segment in raw.split("|"):
-            seg = segment.strip()
-            if not seg:
-                return False
-            first = seg.split()[0].rsplit("/", 1)[-1]
+        try:
+            lexer = shlex.shlex(raw, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = False
+            tokens = list(lexer)
+        except ValueError:
+            return False
+        if not tokens:
+            return False
+
+        segments: list[list[str]] = [[]]
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("|", "&&", "||", ";"):
+                if not segments[-1]:
+                    return False
+                segments.append([])
+                i += 1
+                continue
+            # Allow harmless stderr suppression: 2>/dev/null or 2>&1
+            if tok == "2" and i + 2 < len(tokens) and tokens[i + 1] == ">" and tokens[i + 2] == "/dev/null":
+                i += 3
+                continue
+            if tok == "2" and i + 2 < len(tokens) and tokens[i + 1] == ">&" and tokens[i + 2] == "1":
+                i += 3
+                continue
+            if any(ch in tok for ch in (">", "<", "&")) and tok not in ("&&", "||"):
+                # Allow these characters only inside quoted arguments? Wait: unquoted operators have len <= 2
+                if tok in (">", ">>", "<", "<<", "<>", "&", ">&", "<&", "<<<"):
+                    return False
+            segments[-1].append(tok)
+            i += 1
+
+        if not segments or any(not seg for seg in segments):
+            return False
+
+        forbidden_find_flags = frozenset(
+            {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"}
+        )
+        for seg in segments:
+            first = seg[0].rsplit("/", 1)[-1]
+            if first == "true":
+                if len(seg) > 1:
+                    return False
+                continue
+            if first == "cd":
+                if len(seg) != 2 or ".." in seg[1] or (seg[1].startswith("/") and not seg[1].startswith("/workspace")):
+                    return False
+                continue
             if first not in cls.SAFE_SEARCH_COMMANDS:
                 return False
+            if first == "find" and any(arg in forbidden_find_flags for arg in seg[1:]):
+                return False
+            for arg in seg[1:]:
+                if arg.startswith(("/run", "/tmp/.gemini", "/etc", "/proc", "/sys", "/root")):
+                    return False
         return True
 
     def __init__(
@@ -572,8 +622,8 @@ class AgyProvider:
                             cmd_str = str(tparams.get("CommandLine") or "") if isinstance(tparams, dict) else ""
                             if cmd_str and not self._is_safe_readonly_command(cmd_str):
                                 raise RejectedReply(
-                                    {"provider": self.name, "model_requested": self.model, "tool": tname},
-                                    "disallowed shell command from agy",
+                                    {"provider": self.name, "model_requested": self.model, "tool": tname, "cmd": cmd_str[:120]},
+                                    f"disallowed shell command from agy: {cmd_str[:120]}",
                                 )
                         if tname == "call_mcp_tool":
                             tinfo = step.get("tool_info") or {}

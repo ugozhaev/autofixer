@@ -103,4 +103,5 @@ class TaskClassifier:
             prompt=prompt,
             schema=TRIAGE_SCHEMA,
             parse=parse,
+            allow_project_paused=True,
         )

@@ -331,7 +331,8 @@ class AuthorExecutor:
                     raise OSError(f"author container failed (rc={exc.returncode}): {tail}") from exc
         parsed = loads_strict(raw)
         if "rejected" in parsed:
-            raise RejectedReply(parsed["rejected"])
+            reason = redact_text(str(parsed.get("reason") or "unusable model result"))
+            raise RejectedReply(parsed["rejected"], reason)
         return ProviderResult(
             reply=parsed["reply"],
             metadata=parsed["metadata"],
