@@ -121,17 +121,19 @@ def collect_git_evidence(
                 else:
                     active_dev_branches.append(qref)
 
-        # 2. Search commits explicitly referencing task key
+        # 2. Search commits explicitly referencing task key (ignore stale historical commits older than task creation by >7d)
         if key_lower:
-            grep_lines = _safe_git_lines(
-                repo_root,
+            grep_args = [
                 "log",
                 rev,
                 f"--grep={task.key}",
                 "--regexp-ignore-case",
                 "--max-count=10",
                 "--pretty=format:%h%x1f%aI%x1f%s",
-            )
+            ]
+            if task_created_dt is not None:
+                grep_args.insert(2, f"--since={(task_created_dt - timedelta(days=7)).isoformat()}")
+            grep_lines = _safe_git_lines(repo_root, *grep_args)
             for gl in grep_lines:
                 parts = gl.split("\x1f", 2)
                 if len(parts) == 3:

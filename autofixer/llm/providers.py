@@ -550,6 +550,16 @@ class AgyProvider:
                     "toolPermission": "strict",
                     "allowNonWorkspaceAccess": False,
                     "enableTerminalSandbox": True,
+                    "permissions": {
+                        "deny": [
+                            "command(*)",
+                            "read_file(*)",
+                            "write_file(*)",
+                            "read_url(*)",
+                            "execute_url(*)",
+                            "mcp(*)",
+                        ]
+                    },
                 }
             if env.get("GEMINI_API_KEY"):
                 settings_payload["modelProvider"] = "gemini"
@@ -618,10 +628,12 @@ class AgyProvider:
                         )
                     if stype == "tool":
                         if not self.agentic_mode:
-                            raise RejectedReply(
-                                {"provider": self.name, "model_requested": self.model},
-                                "disallowed tool event from agy",
-                            )
+                            if step.get("state") in (None, "DONE"):
+                                raise RejectedReply(
+                                    {"provider": self.name, "model_requested": self.model},
+                                    "disallowed tool event from agy",
+                                )
+                            continue
                         tname = str(step.get("tool_name") or "")
                         if tname in self.DISALLOWED_AGENTIC_TOOLS or tname.startswith("browser"):
                             raise RejectedReply(
