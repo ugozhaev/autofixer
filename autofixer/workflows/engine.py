@@ -1,7 +1,7 @@
 """Core workflow engine orchestrating bugfix, feature, chore, research, and self-repair runs."""
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from ..core.budgets import BudgetExceeded, BudgetManager, KillSwitchActive
 from ..core.models import (
@@ -81,7 +81,9 @@ class WorkflowEngine:
         approved_plan: dict[str, Any] | None = None,
         is_backlog: bool = False,
     ) -> WorkflowOutcome:
-        run_id = str(uuid5(NAMESPACE_URL, f"autofixer/{profile.id}/{task.board_id}/{task.key}/{task.version}"))
+        base_run_id = str(uuid5(NAMESPACE_URL, f"autofixer/{profile.id}/{task.board_id}/{task.key}/{task.version}"))
+        existing_run = self.store.get_run(base_run_id)
+        run_id = str(uuid4()) if (existing_run is not None and approved_plan is None) else base_run_id
         self.store.upsert_run(
             run_id=run_id,
             project_id=profile.id,
