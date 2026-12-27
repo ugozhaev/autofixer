@@ -6,19 +6,19 @@
 
 ## Текущий этап
 
-**Реализованы и проверены 4 OpenSpec-изменения (`autofixer-platform` 23/23, `messenger-channel-intake` 7/7, `ticket-audit-and-sizing` 7/7, `sprint-management` 5/5); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
+**Все 4 OpenSpec-изменения реализованы (`autofixer-platform`, `messenger-channel-intake`, `ticket-audit-and-sizing`, `sprint-management`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `58/58 OK`, `mypy` (`72` файлов): `0` ошибок, 5/5 `docker/*.compose.yaml` валидны, `test_repo_hygiene.py` подтверждает 0 утечек в публичном репо.
-- **Агентный режим, ревью и MCP (`autofixer-author`):** изолированный агентный `agy` поверх очищенной копии мульти-репо (`agentic_executor`, read-only `agentic_reviewer` с `:ro`-монтированием, `shlex`-белый список read-only команд поиска, доступ к собственным spilled-выходам инструментов при запрете секретных подкаталогов, хостовая валидация diff и `risk_paths`), внешние read-only `[[mcp_servers]]`, гейт `mcp_capability_needed`, каскады `triage_escalation` и `reviewer_fallback`.
-- **Автономный супервизор (`autofixer supervisor`):** восстановление зависших `running`, авто-консолидация `mcp_capability_needed` в единый follow-up тикет (`autonomy.auto_mcp_readonly`), таблица `task_dependencies` с авторазблокировкой родительских тикетов при закрытии блокера, автопостановка повторяющихся сбоев движка в `autofixer-self` (с cooldown/storm-breaker) и дедуплицированные Level-2 алерты в Telegram.
-- **Прослушка каналов и бэкфилл (`messenger-channel-intake`):** `[[telegram.channels]]` с правами строго `intake` для не-админов, фильтры `keywords`/`llm`/`hybrid`, `reply_to_message_id`, `/intake` по реплаю, `autofixer import-chat`, сквозное создание тикетов через `ControlService.intake_handler` и исправленный `VibeTracker.create_task`.
-- **Аудит актуальности, квоты и approval-колонка (`ticket-audit-and-sizing`):** 0-токенный `git_audit` + `TicketAuditor`, пакетный `git cat-file --batch` с точечным исключением файлов с секретами, пост-эксплорейшн оценка сложности, `risk_paths`, `not_reproducible`, fresh-first очередь, `[backlog]` квоты, опциональный столбец `tracker.approval`.
-- **Ведение спринтов (`sprint-management`):** `[sprint]` в профилях, автопривязка новых тикетов к `sprintId="active"` (с фоллбэком в бэклог), приоритет активного спринта при опросе, автодобор `refill_active_sprint`, детектор зависших карточек, `autofixer sprint status|refill` и `/sprint` в Telegram.
+- **Docker suite (`bash check.sh all`):** `59/59 OK`, `mypy` (`73` файла): `0` ошибок, `herdr-app check`: `passed`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
+- **Изолированные провайдеры (`autofixer-author`):** `agy` (агентный исполнитель + read-only ревьюер + MCP allowlist + `shlex`-фильтр read-only команд) и `dsh` (`@deepseek-ai/dsh`, `NARB_DISABLE_NATIVE_CACHE=1` для `noexec` `/tmp`, без bash/web/telemetry).
+- **Сохранение прогресса и офлайн-проверка:** `runtime_hint` по каждому репо, `world-readable` экспорт для `uid 65534` при `UMask=0077`, восстановление валидных правок с диска при пустом финальном JSON, перенос прогресса между попытками (`seed_overlay` после `verify`/`review` и `PartialAgenticEditError` при таймауте), 2-фазный `run_agentic_investigate` для `complexity=high`.
+- **Человекочитаемые отчёты и аппрувы:** `autofixer/core/summary.py` + `autonomy.report_language`, показ `human_summary` в Telegram (с inline-кнопками `Одобрить`/`Отклонить`), Web UI (`:8420`) и Herdr-панели, автовозврат карточки в `To Do` после аппрува `feature_plan`/`risk_path`/`audit_confirm`.
+- **Автономный супервизор (`autofixer supervisor`):** восстановление зависших `running`, авто-консолидация `mcp_capability_needed` в единый тикет (`auto_mcp_readonly`), `task_dependencies` с авторазблокировкой, автопостановка повторяющихся сбоев в `autofixer-self` и дедуплицированные алерты в Telegram.
+- **Прослушка каналов и ведение спринтов:** `[[telegram.channels]]` с правами строго `intake` для не-админов, бэкфилл `autofixer import-chat`, `[sprint]` с автопривязкой и автодобором, `git_audit` с фильтрацией старых веток/коммитов.
 - **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse и Sentry DSN.
 
 ### Следующий шаг
 
-1. При необходимости настроить верификацию и снять с паузы подключённые внешние проекты в `~/.config/autofixer/profiles/`.
+1. Наблюдать публикацию веток в подключённых внешних проектах через `autofixer-worker.timer` и `autofixer-supervisor.timer`.
 2. По команде архивировать завершённые OpenSpec-изменения (`openspec archive`).
