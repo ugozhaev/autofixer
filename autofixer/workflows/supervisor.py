@@ -352,20 +352,15 @@ class SupervisorEngine:
                     continue
                 if recent_sr_count >= max_self_repair_per_day:
                     break
-                sample_err = redact_text(str((evs[0].get("details") or {}).get("error", "")))[:300]
-                sample_tasks = sorted({str(e.get("task_key") or "") for e in evs if e.get("task_key")})[:5]
                 sr_entry: dict[str, Any] = {
                     "signature": sig,
                     "occurrences": len(evs),
-                    "sample_tasks": sample_tasks,
                     "fingerprint": fp,
                 }
                 if apply and self.intake_handler is not None:
                     try:
                         text = (
                             f"Recurring autofixer engine failure ({len(evs)} occurrences in {lookback_hours}h): {sig}\n\n"
-                            f"Affected tasks: {', '.join(sample_tasks) or 'n/a'}\n"
-                            f"Sample error: {sample_err}\n\n"
                             "Fix the root cause in autofixer with a regression unit test and verify with Docker checks."
                         )
                         created = self._invoke_intake(
