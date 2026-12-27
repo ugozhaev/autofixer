@@ -8,6 +8,7 @@ from ..core.json_utils import digest
 from ..core.models import ComplexityTier, FileEdit, PatchSet, ProjectProfile, Task
 from ..core.security import redact_text
 from ..llm.executor import AgenticContext
+from ..llm.providers import RejectedReply
 from ..llm.router import ModelRouter
 from ..vcs.patch import apply_edits, collect_patch_from_dir, parse_qualified_path, validate_edit_path
 from ..vcs.workspace import MultiRepoWorkspace
@@ -339,15 +340,37 @@ class StageController:
                 mcp_servers=profile.mcp_servers,
                 timeout_s=420,
             )
-            res, cost = self.router.invoke(
-                project_id=profile.id,
-                run_id=run_id,
-                tier=tier,
-                budget_policy=profile.budgets,
-                prompt=prompt,
-                schema=AGENTIC_EDIT_SCHEMA,
-                agentic=agentic,
-            )
+            try:
+                res, cost = self.router.invoke(
+                    project_id=profile.id,
+                    run_id=run_id,
+                    tier=tier,
+                    budget_policy=profile.budgets,
+                    prompt=prompt,
+                    schema=AGENTIC_EDIT_SCHEMA,
+                    agentic=agentic,
+                )
+            except RejectedReply as exc:
+                err_text = str(exc)
+                if "empty model response" in err_text or "no valid JSON object" in err_text:
+                    # Agent finished without disallowed tools/commands and may already have saved valid edits on disk.
+                    try:
+                        patch = collect_patch_from_dir(profile, baseline, work_dir)
+                    except ValueError:
+                        raise exc
+                    meta = exc.metadata if isinstance(exc.metadata, dict) else {}
+                    in_tok = int(meta.get("input_tokens", 0))
+                    out_tok = int(meta.get("output_tokens", 0))
+                    est_cost = tier.estimate_cost(in_tok, out_tok)
+                    fallback_reply: dict[str, Any] = {
+                        "context": ctx,
+                        "cause": "Recovered disk edits after empty final JSON reply",
+                        "summary": "Recovered validated workspace edits from agentic session",
+                        "edited_files": sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m),
+                        "missing_mcp_capabilities": [],
+                    }
+                    return patch, in_tok + out_tok, est_cost, tier.model, fallback_reply
+                raise
             if res.reply.get("context") != ctx:
                 raise ValueError("stale context hash from agentic executor")
             missing_mcp = [
