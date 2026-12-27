@@ -10,6 +10,22 @@ from ..core.models import PatchSet, ProjectProfile, VerificationResult
 from ..core.security import redact_text
 from .base import _apply_overlay, _export_repo_tree
 
+
+def _make_world_readable(root: Path) -> None:
+    """Ensure exported candidate workspace is readable by unprivileged container uid 65534 even under UMask=0077."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        try:
+            os.chmod(dirpath, 0o755)
+        except OSError:
+            pass
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if not fpath.is_symlink():
+                try:
+                    os.chmod(fpath, 0o644)
+                except OSError:
+                    pass
+
 CANDIDATE_BOOTSTRAP = """
 import json, subprocess, sys
 packet = json.load(sys.stdin)
@@ -141,6 +157,7 @@ class DockerCandidateRunner:
             os.chmod(root, 0o755)
             for alias, repo_cfg in profile.repos.items():
                 _export_repo_tree(repo_cfg.path.resolve(), bases[alias], root / alias)
+            _make_world_readable(root)
 
             # 1. Repro before patch (must fail)
             for alias, repo_cfg in profile.repos.items():
@@ -149,6 +166,7 @@ class DockerCandidateRunner:
                 if repro_files and repro_cmd:
                     repro_checked = True
                     _apply_overlay(root / alias, repro_files)
+                    _make_world_readable(root / alias)
                     res = self._run_steps(
                         root,
                         repo_cfg.candidate_image,
@@ -161,6 +179,7 @@ class DockerCandidateRunner:
             # 2. Apply candidate edits
             for alias, changed in patch.files_by_repo.items():
                 _apply_overlay(root / alias, changed)
+                _make_world_readable(root / alias)
 
             # 3. Repro after + regression per affected repo
             for alias in patch.affected_repos:
