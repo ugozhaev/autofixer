@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatch
 import hashlib
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import stat
@@ -12,6 +13,8 @@ from typing import Iterator
 
 from ..core.models import ProjectProfile, RepoConfig
 from ..core.security import is_forbidden_path, is_safe_relative_path, validate_source_text
+
+logger = logging.getLogger("autofixer.vcs.workspace")
 
 
 def git_run(repo_root: Path, *args: str, data: bytes | None = None, index: str | None = None) -> bytes:
@@ -104,11 +107,62 @@ def list_tree_blobs(repo_root: Path, revision: str) -> dict[str, tuple[str, str]
     return entries
 
 
+def _batch_read_blobs(repo_root: Path, items: list[tuple[str, str]]) -> dict[str, bytes]:
+    """Read multiple Git blobs in one `git cat-file --batch` call via communicate() (no pipe deadlock)."""
+    if not items:
+        return {}
+    env = {
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HUSKY": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+    payload = "".join(f"{sha}\n" for _, sha in items).encode("ascii")
+    raw = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            str(repo_root),
+            "cat-file",
+            "--batch",
+        ],
+        env=env,
+        input=payload,
+        capture_output=True,
+        check=True,
+        timeout=60,
+    ).stdout
+
+    out: dict[str, bytes] = {}
+    pos = 0
+    total = len(raw)
+    for rel, _ in items:
+        nl = raw.find(b"\n", pos)
+        if nl == -1:
+            break
+        header = raw[pos:nl].decode("utf-8", errors="replace").strip().split()
+        pos = nl + 1
+        if len(header) < 3 or header[1] == "missing":
+            continue
+        size = int(header[2])
+        end = pos + size
+        if end > total:
+            break
+        out[rel] = raw[pos:end]
+        pos = end + 1  # skip trailing LF
+    return out
+
+
 def read_approved_repo_snapshot(repo: RepoConfig, base_sha: str, *, include_tests: bool = False) -> dict[str, bytes]:
-    """Export only profile-approved, non-forbidden regular blobs from base_sha."""
+    """Export only profile-approved, non-forbidden, credential-free regular blobs from base_sha."""
     root = repo.path.resolve()
     blobs = list_tree_blobs(root, base_sha)
-    result: dict[str, bytes] = {}
+    candidates: list[tuple[str, str]] = []
     for rel, (mode, blob_sha) in sorted(blobs.items()):
         if not is_safe_relative_path(rel):
             continue
@@ -120,15 +174,31 @@ def read_approved_repo_snapshot(repo: RepoConfig, base_sha: str, *, include_test
             continue
         if mode not in ("100644", "100755"):
             continue
-        data = git_run(root, "cat-file", "blob", blob_sha)
-        if len(data) > repo.max_file_bytes:
+        candidates.append((rel, blob_sha))
+
+    raw_blobs = _batch_read_blobs(root, candidates)
+    result: dict[str, bytes] = {}
+    excluded_sensitive = 0
+    for rel, _ in candidates:
+        data = raw_blobs.get(rel)
+        if data is None or len(data) > repo.max_file_bytes:
             continue
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        validate_source_text(text)
+        try:
+            validate_source_text(text)
+        except ValueError:
+            excluded_sensitive += 1
+            continue
         result[rel] = data
+    if excluded_sensitive:
+        logger.warning(
+            "Excluded %d file(s) from repo=%s snapshot due to detected credentials or binary content",
+            excluded_sensitive,
+            repo.alias,
+        )
     return result
 
 

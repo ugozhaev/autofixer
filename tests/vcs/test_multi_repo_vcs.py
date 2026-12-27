@@ -83,6 +83,26 @@ class TestMultiRepoVcs(unittest.TestCase):
                 self.assertIn("a/api/src/handler.py", patch.unified_diff)
                 self.assertIn("b/web/src/client.ts", patch.unified_diff)
 
+    def test_workspace_excludes_individual_files_containing_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "legacy"
+            _init_repo(
+                repo,
+                {
+                    "src/clean.py": "def ok():\n    return 1\n",
+                    "src/leaked.py": "api_key = 'supersecretvalue123'\n",
+                },
+            )
+            profile = ProjectProfile(
+                id="legacy",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": RepoConfig(alias="app", path=repo, read_paths=("src/**",), edit_paths=("src/**/*.py",))},
+            )
+            with open_multi_repo_workspace(profile, "LEG-1", 1) as ws:
+                files = ws.files_by_repo()["app"]
+                self.assertIn("src/clean.py", files)
+                self.assertNotIn("src/leaked.py", files)
+
     def test_two_phase_publish_recovers_after_partial_crash_and_quarantines_on_base_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
