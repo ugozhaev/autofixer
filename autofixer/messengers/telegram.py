@@ -1,10 +1,22 @@
-"""Telegram Bot API adapter using MessengerGateway with strict allowlist enforcement."""
+"""Telegram Bot API adapter with allowlist auth, proxy support, and long-polling loop."""
 import json
+import logging
 import os
+import time
 from typing import Any, Callable
+import urllib.error
 import urllib.request
 
 from .base import IncomingMessage, MessengerGateway
+
+logger = logging.getLogger("autofixer.messengers.telegram")
+
+
+def _build_opener(proxy_url: str = "") -> urllib.request.OpenerDirector:
+    url = proxy_url or os.environ.get("AUTOFIXER_TELEGRAM_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("ALL_PROXY") or ""
+    if url:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": url, "https": url}))
+    return urllib.request.build_opener()
 
 
 class TelegramBotAdapter:
@@ -14,14 +26,16 @@ class TelegramBotAdapter:
         *,
         token_env: str = "AUTOFIXER_TELEGRAM_BOT_TOKEN",
         api_base: str = "https://api.telegram.org",
+        proxy_url: str = "",
         http_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ):
         self.gateway = gateway
         self.token_env = token_env
         self.api_base = api_base.rstrip("/")
+        self.proxy_url = proxy_url
         self._http_call = http_call
 
-    def _call_api(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _call_api(self, method: str, payload: dict[str, Any], *, timeout: int = 35) -> dict[str, Any]:
         if self._http_call is not None:
             return self._http_call(method, payload)
         token = os.environ.get(self.token_env, "").strip()
@@ -33,8 +47,15 @@ class TelegramBotAdapter:
             method="POST",
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        opener = _build_opener(self.proxy_url)
+        with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def get_me(self) -> dict[str, Any]:
+        res = self._call_api("getMe", {}, timeout=15)
+        if not res.get("ok"):
+            raise RuntimeError("Telegram getMe failed")
+        return dict(res.get("result") or {})
 
     def process_update(self, update: dict[str, Any]) -> str | None:
         if "callback_query" in update:
@@ -66,3 +87,31 @@ class TelegramBotAdapter:
         if reply is not None:
             self._call_api("sendMessage", {"chat_id": msg.chat_id, "text": reply})
         return reply
+
+    def poll_once(self, *, offset: int = 0, poll_timeout: int = 25) -> tuple[int, int]:
+        """Fetch updates once and return (next_offset, processed_count)."""
+        res = self._call_api(
+            "getUpdates",
+            {"offset": offset, "timeout": poll_timeout, "allowed_updates": ["message", "callback_query"]},
+            timeout=poll_timeout + 15,
+        )
+        updates = res.get("result") or []
+        next_offset = offset
+        processed = 0
+        for upd in updates:
+            uid = int(upd.get("update_id", 0))
+            if uid >= next_offset:
+                next_offset = uid + 1
+            if self.process_update(upd) is not None:
+                processed += 1
+        return next_offset, processed
+
+    def run_polling(self, *, poll_timeout: int = 25) -> None:
+        offset = 0
+        logger.info("Starting Telegram long-polling loop")
+        while True:
+            try:
+                offset, _ = self.poll_once(offset=offset, poll_timeout=poll_timeout)
+            except (urllib.error.URLError, OSError, RuntimeError, ValueError) as exc:
+                logger.warning("Telegram poll error (%s), retrying in 5s", type(exc).__name__)
+                time.sleep(5)

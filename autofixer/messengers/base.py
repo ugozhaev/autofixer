@@ -105,8 +105,10 @@ class MessengerGateway:
         if ":" not in data:
             return "Invalid action."
         action, approval_id = data.split(":", 1)
-        if action not in ("approve", "reject"):
-            return "Unsupported action."
-        decision = "approved" if action == "approve" else "rejected"
-        res = self.service.decide_approval(auth, approval_id, decision=decision, idempotency_key=idem)
-        return f"Approval {res['approval']['approval_id']} -> {decision}."
+        if action == "approve":
+            res = self.service.decide_approval(auth, approval_id, decision="approved", idempotency_key=idem)
+            return f"Approval {res['approval']['approval_id']} -> approved."
+        if action == "reject":
+            res = self.service.decide_approval(auth, approval_id, decision="rejected", idempotency_key=idem)
+            return f"Approval {res['approval']['approval_id']} -> rejected."
+        return "Unsupported action."

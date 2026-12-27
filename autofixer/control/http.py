@@ -262,12 +262,16 @@ class ControlHttpServer:
                     elif path.startswith("/api/v1/approvals/") and (
                         path.endswith("/approve") or path.endswith("/reject")
                     ):
-                        decision = "approved" if path.endswith("/approve") else "rejected"
-                        suffix = "/approve" if decision == "approved" else "/reject"
-                        approval_id = path[len("/api/v1/approvals/") : -len(suffix)]
-                        res = outer.service.decide_approval(
-                            auth, approval_id, decision=decision, idempotency_key=idem
-                        )
+                        if path.endswith("/approve"):
+                            approval_id = path[len("/api/v1/approvals/") : -len("/approve")]
+                            res = outer.service.decide_approval(
+                                auth, approval_id, decision="approved", idempotency_key=idem
+                            )
+                        else:
+                            approval_id = path[len("/api/v1/approvals/") : -len("/reject")]
+                            res = outer.service.decide_approval(
+                                auth, approval_id, decision="rejected", idempotency_key=idem
+                            )
                         self._send_json(200, res)
                     elif path.startswith("/api/v1/quarantine/") and path.endswith("/release"):
                         rest = path[len("/api/v1/quarantine/") : -len("/release")]

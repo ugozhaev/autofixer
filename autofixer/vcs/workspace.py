@@ -180,17 +180,17 @@ class MultiRepoWorkspace:
         while pending:
             current = pending.pop()
             for entry in current.iterdir():
-                rel = entry.relative_to(self.root)
+                rel_path = entry.relative_to(self.root)
                 info = entry.lstat()
-                if rel in dirs and stat.S_ISDIR(info.st_mode):
+                if rel_path in dirs and stat.S_ISDIR(info.st_mode):
                     pending.append(entry)
                 elif (
-                    rel not in expected_flat
+                    rel_path not in expected_flat
                     or not stat.S_ISREG(info.st_mode)
                     or info.st_nlink != 1
-                    or entry.read_bytes() != expected_flat.pop(rel)
+                    or entry.read_bytes() != expected_flat.pop(rel_path)
                 ):
-                    raise ValueError(f"workspace tampered: {rel}")
+                    raise ValueError(f"workspace tampered: {rel_path}")
         if expected_flat:
             raise ValueError("workspace missing expected files")
 

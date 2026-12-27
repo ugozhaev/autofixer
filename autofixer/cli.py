@@ -292,13 +292,17 @@ def _run_poll_cycle(
                     self_repair_guard=guard,
                 )
                 lease_key = f"{bid}:{claimed.key}"
+
+                def _check_owned() -> bool:
+                    return lease.owned(lease_key) if lease is not None else True
+
                 outcome = engine.execute(
                     profile,
                     claimed,
                     work_type=work_type,  # type: ignore[arg-type]
                     complexity=complexity,  # type: ignore[arg-type]
                     receipt_store=receipt_store,
-                    can_publish=lambda lk=lease_key, l=lease: (l.owned(lk) if l is not None else True),
+                    can_publish=_check_owned,
                 )
                 if outcome.status != "awaiting_approval":
                     adapter.post_comment(
@@ -366,6 +370,14 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp.add_argument("--state-dir", type=Path)
     p_mcp.add_argument("--execution", type=Path)
     p_mcp.add_argument("--scope", choices=("read", "intake", "control"), default="read")
+
+    p_tg = sub.add_parser("telegram", help="Run Telegram bot gateway over ControlService")
+    p_tg.add_argument("--profile", type=Path)
+    p_tg.add_argument("--profiles-dir", type=Path)
+    p_tg.add_argument("--state-dir", type=Path)
+    p_tg.add_argument("--execution", type=Path)
+    p_tg.add_argument("--once", action="store_true", help="Poll Telegram updates once and exit")
+    p_tg.add_argument("--poll-timeout", type=int, default=25)
 
     args = parser.parse_args(argv)
     configure_logging(os.environ.get("AUTOFIXER_LOG_LEVEL", "INFO"))
@@ -494,6 +506,36 @@ def main(argv: list[str] | None = None) -> int:
             from .control.mcp import run_stdio_mcp
 
             run_stdio_mcp(service, AuthContext(actor="mcp", scope=args.scope))
+            return 0
+
+        if args.command == "telegram":
+            from .messengers.base import MessengerGateway
+            from .messengers.telegram import TelegramBotAdapter
+
+            allowed_users = {
+                u.strip()
+                for u in os.environ.get("AUTOFIXER_TELEGRAM_ALLOWED_USERS", "").split(",")
+                if u.strip()
+            }
+            if not allowed_users:
+                raise ValueError("AUTOFIXER_TELEGRAM_ALLOWED_USERS must list at least one authorized user ID")
+            allowed_chats_raw = os.environ.get("AUTOFIXER_TELEGRAM_ALLOWED_CHATS", "").strip()
+            allowed_chats = (
+                {c.strip() for c in allowed_chats_raw.split(",") if c.strip()}
+                if allowed_chats_raw
+                else None
+            )
+            gateway = MessengerGateway(
+                service,
+                allowed_user_ids=allowed_users,
+                allowed_chat_ids=allowed_chats,
+            )
+            bot = TelegramBotAdapter(gateway)
+            if args.once:
+                _, count = bot.poll_once(poll_timeout=min(args.poll_timeout, 5))
+                print(json.dumps({"ok": True, "processed": count}))
+                return 0
+            bot.run_polling(poll_timeout=args.poll_timeout)
             return 0
     except Exception as exc:
         if sentry_hook is not None:

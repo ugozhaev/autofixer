@@ -53,11 +53,13 @@ def main() -> None:
         version = subprocess.check_output([provider, "--version"], timeout=10, text=True).strip()
         print(json.dumps({"version": version}))
         return
-    cls = {"codex": CodexProvider, "claude": ClaudeProvider}[provider]
     try:
-        res = cls(model=request["model"], effort=request.get("effort", "low")).structured(
-            request["text"], request["schema"]
+        cli = (
+            CodexProvider(model=request["model"], effort=request.get("effort", "low"))
+            if provider == "codex"
+            else ClaudeProvider(model=request["model"], effort=request.get("effort", "low"))
         )
+        res = cli.structured(request["text"], request["schema"])
     except RejectedReply as exc:
         print(json.dumps({"rejected": exc.metadata}))
         return

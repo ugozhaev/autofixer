@@ -56,6 +56,24 @@ class TestTelegramGateway(unittest.TestCase):
                 )
                 self.assertIn("approved", cb_reply)
                 self.assertEqual(store.get_approval("ap-99")["status"], "approved")
+
+                # poll_once advances offset and handles updates cleanly
+                def fake_poll_api(method, payload):
+                    if method == "getUpdates":
+                        return {
+                            "ok": True,
+                            "result": [
+                                {"update_id": 41, "message": {"message_id": 10, "from": {"id": 1001}, "chat": {"id": 5001}, "text": "/status"}},
+                                {"update_id": 42, "message": {"message_id": 11, "from": {"id": 9999}, "chat": {"id": 5001}, "text": "/status"}},
+                            ],
+                        }
+                    sent.append((method, payload))
+                    return {"ok": True}
+
+                poller_bot = TelegramBotAdapter(gateway, http_call=fake_poll_api)
+                next_off, processed = poller_bot.poll_once(offset=0, poll_timeout=1)
+                self.assertEqual(next_off, 43)
+                self.assertEqual(processed, 1)
             finally:
                 store.close()
 
