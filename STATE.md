@@ -6,7 +6,7 @@
 
 ## Текущий этап
 
-**Реализованы, проверены и заархивированы 6 OpenSpec-изменений (включая `plan-review-and-conflict-resolution`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
+**Реализованы, проверены и заархивированы 7 OpenSpec-изменений (включая `plan-review-and-conflict-resolution` и `operator-confirmed-pr-merge`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
 
 ### Что реализовано и проверено
 
@@ -15,6 +15,7 @@
 - **Удалённые базовые ветки, draft PR и контроль конфликтов (`git merge-tree`):** работа от `origin/master` / `origin/main` без трогания рабочей копии, авторизация Bitbucket/Forgejo через `~/.netrc`, кликабельные и копируемые ссылки PR в Vibe/Telegram/Web UI/Herdr, проверка конфликтов `git merge-tree --write-tree` до открытия PR и фоновый контроль открытых PR в супервизоре (авто-пометка `merged` с разблокировкой зависимых задач и автовозврат конфликтующих задач в `TO DO`).
 - **Снижение ложных отказов без ослабления периметра:** многострочные read-only команды (`\\\n`) и `awk`/`sed` в `AgyProvider`, допуск синтетических тестовых строк в тестовых файлах при сохранении жёсткой блокировки реальных токенов/ключей, снятие `WIP:` в Forgejo для готовности PR к ручному мерджу.
 - **Независимый диагност инцидентов (`autofixer/workflows/investigator.py`):** out-of-band LLM-диагностика повторяющихся сбоев и `stale_runs` (`45 мин`) по `state.db` + `journalctl`.
+- **Двухшаговый ручной `Merge PRs` (`operator-confirmed-pr-merge`):** `POST /api/v1/runs/{run_id}/merge` (`control` scope, `confirm=false` preflight с `git merge-tree` + проверкой статусов PR -> `confirm=true` последовательный мердж по `merge_order`, статус `merged`, комментарий в трекер и немедленная разблокировка зависимых задач) с двухшаговым подтверждением в Herdr-панели, Web UI и Telegram.
 - **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse и Sentry DSN.
 
 ### Следующий шаг

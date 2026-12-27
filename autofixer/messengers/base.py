@@ -26,6 +26,7 @@ class IncomingMessage:
 class OutgoingReply:
     text: str
     reply_to_message_id: str = ""
+    buttons: tuple[tuple[str, str], ...] = ()
 
 
 class MessengerGateway:
@@ -69,7 +70,7 @@ class MessengerGateway:
                 return None
             auth = AuthContext(actor=f"{msg.platform}:{msg.user_id}", scope="control")
             idem = f"msg:{msg.platform}:{msg.chat_id}:{msg.message_id}" if msg.message_id else None
-            return OutgoingReply(text=self._handle_callback(auth, msg.callback_data, idem))
+            return self._handle_callback(auth, msg.callback_data, idem)
 
         text = msg.text.strip()
         if not text:
@@ -289,14 +290,63 @@ class MessengerGateway:
             reply_text = f"Accepted ({ref})."
         return OutgoingReply(text=reply_text, reply_to_message_id=target_msg_id)
 
-    def _handle_callback(self, auth: AuthContext, data: str, idem: str | None) -> str:
+    def _handle_callback(self, auth: AuthContext, data: str, idem: str | None) -> OutgoingReply:
         if ":" not in data:
-            return "Invalid action."
-        action, approval_id = data.split(":", 1)
-        if action == "approve":
-            res = self.service.decide_approval(auth, approval_id, decision="approved", idempotency_key=idem)
-            return f"Approval {res['approval']['approval_id']} -> approved."
-        if action == "reject":
-            res = self.service.decide_approval(auth, approval_id, decision="rejected", idempotency_key=idem)
-            return f"Approval {res['approval']['approval_id']} -> rejected."
-        return "Unsupported action."
+            return OutgoingReply(text="Invalid action.")
+        action, target_id = data.split(":", 1)
+        try:
+            if action == "approve":
+                res = self.service.decide_approval(auth, target_id, decision="approved", idempotency_key=idem)
+                return OutgoingReply(text=f"Approval {res['approval']['approval_id']} -> approved.")
+            if action == "reject":
+                res = self.service.decide_approval(auth, target_id, decision="rejected", idempotency_key=idem)
+                return OutgoingReply(text=f"Approval {res['approval']['approval_id']} -> rejected.")
+            if action == "merge_ask":
+                pre = self.service.merge_run_prs(auth, target_id, confirm=False)
+                order_txt = " -> ".join(pre.get("order") or [])
+                repo_lines: list[str] = []
+                for alias in pre.get("order") or []:
+                    info = (pre.get("repos") or {}).get(alias) or {}
+                    st = info.get("state", "?")
+                    url = info.get("url", "")
+                    repo_lines.append(f"- {alias} ({st}): {url}")
+                if not pre.get("ready"):
+                    blockers = "\n".join(f"- {b}" for b in (pre.get("blockers") or []))
+                    return OutgoingReply(
+                        text=(
+                            f"Мердж {pre.get('task_key', target_id)} заблокирован проверкой:\n"
+                            f"{blockers}\n\n"
+                            + "\n".join(repo_lines)
+                        )
+                    )
+                return OutgoingReply(
+                    text=(
+                        f"Подтвердить мердж {pre.get('project_id')}/{pre.get('task_key')}?\n"
+                        f"Порядок: {order_txt}\n"
+                        + "\n".join(repo_lines)
+                        + "\nВсе проверки конфликтов и статусов PR пройдены."
+                    ),
+                    buttons=(
+                        ("✅ Подтвердить мердж", f"merge_confirm:{target_id}"),
+                        ("❌ Отмена", f"merge_cancel:{target_id}"),
+                    ),
+                )
+            if action == "merge_confirm":
+                mres = self.service.merge_run_prs(auth, target_id, confirm=True, idempotency_key=idem)
+                if not mres.get("merged"):
+                    blockers = "; ".join(mres.get("blockers") or ["unknown error"])
+                    return OutgoingReply(text=f"Мердж {mres.get('task_key', target_id)} остановлен: {blockers}")
+                res_lines = [
+                    f"- {alias}: {(mres.get('results') or {}).get(alias, {}).get('status', 'merged')}"
+                    for alias in (mres.get("order") or [])
+                ]
+                unblocked = ((mres.get("post_merge") or {}).get("unblocked") or [])
+                extra = f"\nРазблокированы зависимые задачи: {', '.join(unblocked)}" if unblocked else ""
+                return OutgoingReply(
+                    text=f"PR по {mres.get('project_id')}/{mres.get('task_key')} смерджены:\n" + "\n".join(res_lines) + extra
+                )
+            if action == "merge_cancel":
+                return OutgoingReply(text="Мердж отменён.")
+        except (ForbiddenError, NotFoundError, ValueError) as exc:
+            return OutgoingReply(text=f"Error: {redact_text(str(exc))}")
+        return OutgoingReply(text="Unsupported action.")

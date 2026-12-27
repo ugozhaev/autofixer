@@ -7,7 +7,7 @@ import urllib.request
 
 from ...core.models import RepoConfig
 from ...core.security import redact_text
-from .base import format_pr_body, push_branch_for_pr
+from .base import PRStatus, format_pr_body, parse_pr_number, push_branch_for_pr
 
 
 class GitHubHostingProvider:
@@ -66,3 +66,36 @@ class GitHubHostingProvider:
     def list_review_comments(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]:
         items = self._request(repo_cfg, "GET", f"/repos/{repo_cfg.delivery.repo}/pulls/{pr_number}/comments")
         return [redact_text(str(item.get("body", ""))) for item in items if item.get("body")]
+
+    def get_pr_status(self, *, repo_cfg: RepoConfig, pr_url: str) -> PRStatus:
+        pr_num = parse_pr_number(pr_url)
+        res = self._request(repo_cfg, "GET", f"/repos/{repo_cfg.delivery.repo}/pulls/{pr_num}")
+        state = str(res.get("state") or "").lower()
+        merged = bool(res.get("merged", False))
+        draft = bool(res.get("draft", False))
+        raw_mergeable = res.get("mergeable")
+        mergeable = (state == "open") and not draft and (raw_mergeable is not False)
+        return PRStatus(
+            state="merged" if merged else (state or "unknown"),
+            mergeable=mergeable,
+            merged=merged,
+            number=pr_num,
+            title=redact_text(str(res.get("title") or "")),
+            draft=draft,
+        )
+
+    def merge_pr(self, *, repo_cfg: RepoConfig, pr_url: str) -> dict[str, Any]:
+        """Explicitly merge a PR ONLY on operator-confirmed Control API command (never auto-merged)."""
+        pr_num = parse_pr_number(pr_url)
+        res = self._request(
+            repo_cfg,
+            "PUT",
+            f"/repos/{repo_cfg.delivery.repo}/pulls/{pr_num}/merge",
+            {"merge_method": "merge"},
+        )
+        return {
+            "provider": "github",
+            "number": pr_num,
+            "state": "merged" if (isinstance(res, dict) and res.get("merged", True)) else "unknown",
+            "merge_commit": str((res or {}).get("sha") or "") if isinstance(res, dict) else "",
+        }

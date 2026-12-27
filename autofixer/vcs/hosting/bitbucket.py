@@ -7,7 +7,7 @@ import urllib.request
 
 from ...core.models import RepoConfig
 from ...core.security import redact_text
-from .base import format_pr_body, lookup_netrc_credentials, push_branch_for_pr
+from .base import PRStatus, format_pr_body, lookup_netrc_credentials, parse_pr_number, push_branch_for_pr
 
 
 class BitbucketHostingProvider:
@@ -81,3 +81,35 @@ class BitbucketHostingProvider:
             for item in values
             if (item.get("content") or {}).get("raw")
         ]
+
+    def get_pr_status(self, *, repo_cfg: RepoConfig, pr_url: str) -> PRStatus:
+        pr_id = parse_pr_number(pr_url)
+        res = self._request(repo_cfg, "GET", f"/repositories/{repo_cfg.delivery.repo}/pullrequests/{pr_id}")
+        state = str(res.get("state") or "").upper()
+        merged = state == "MERGED"
+        draft = bool(res.get("draft", False))
+        mergeable = (state == "OPEN") and not draft
+        return PRStatus(
+            state=state.lower() or "unknown",
+            mergeable=mergeable,
+            merged=merged,
+            number=pr_id,
+            title=redact_text(str(res.get("title") or "")),
+            draft=draft,
+        )
+
+    def merge_pr(self, *, repo_cfg: RepoConfig, pr_url: str) -> dict[str, Any]:
+        """Explicitly merge a PR ONLY on operator-confirmed Control API command (never auto-merged)."""
+        pr_id = parse_pr_number(pr_url)
+        res = self._request(
+            repo_cfg,
+            "POST",
+            f"/repositories/{repo_cfg.delivery.repo}/pullrequests/{pr_id}/merge",
+            {"merge_strategy": "merge_commit", "close_source_branch": False},
+        )
+        return {
+            "provider": "bitbucket",
+            "number": pr_id,
+            "state": str(res.get("state") or "MERGED").lower(),
+            "merge_commit": str((res.get("merge_commit") or {}).get("hash") or ""),
+        }

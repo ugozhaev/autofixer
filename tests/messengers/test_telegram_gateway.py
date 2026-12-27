@@ -65,6 +65,69 @@ class TestTelegramGateway(unittest.TestCase):
                 self.assertIn("approved", cb_reply)
                 self.assertEqual(store.get_approval("ap-99")["status"], "approved")
 
+                # Two-step Telegram merge confirmation: merge_ask -> inline confirm/cancel buttons -> merge_cancel / merge_confirm
+                from autofixer.core.models import DeliveryPolicy, ProjectProfile, RepoConfig, TrackerConfig
+                from autofixer.vcs.hosting.base import PRStatus
+
+                tg_merges: list[str] = []
+
+                class _TgHost:
+                    def get_pr_status(self, *, repo_cfg, pr_url):
+                        return PRStatus(state="open", mergeable=True, merged=False, number=7, draft=False)
+
+                    def merge_pr(self, *, repo_cfg, pr_url):
+                        tg_merges.append(repo_cfg.alias)
+                        return {"provider": "bitbucket", "number": 7, "state": "merged"}
+
+                service.profiles["billing"] = ProjectProfile(
+                    id="billing",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={
+                        "api": RepoConfig(
+                            alias="api",
+                            path=Path(tmp) / "missing-api",
+                            base="origin/master",
+                            edit_paths=("src/**",),
+                            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/api", target_branch="master"),
+                        )
+                    },
+                )
+                service.hosting_factory = lambda prov: _TgHost()
+                store.upsert_run(
+                    run_id="run-tg-merge",
+                    project_id="billing",
+                    board_id="b1",
+                    task_key="PROJ-11",
+                    task_version=1,
+                    status="published",
+                    branch="repair/proj-11-v1",
+                    pr_urls={"api": "https://bitbucket.org/org/api/pull-requests/7"},
+                )
+
+                ask_reply = bot.process_update(
+                    {"callback_query": {"id": "cb-m1", "from": {"id": 1001}, "message": {"chat": {"id": 5001}, "message_id": 88}, "data": "merge_ask:run-tg-merge"}}
+                )
+                self.assertIn("Подтвердить мердж", ask_reply)
+                self.assertEqual(tg_merges, [])
+                # Verify inline confirm/cancel buttons were sent
+                last_send = [p for m, p in sent if m == "sendMessage"][-1]
+                self.assertIn("reply_markup", last_send)
+                cb_datas = [b["callback_data"] for b in last_send["reply_markup"]["inline_keyboard"][0]]
+                self.assertEqual(cb_datas, ["merge_confirm:run-tg-merge", "merge_cancel:run-tg-merge"])
+
+                cancel_reply = bot.process_update(
+                    {"callback_query": {"id": "cb-m2", "from": {"id": 1001}, "message": {"chat": {"id": 5001}, "message_id": 89}, "data": "merge_cancel:run-tg-merge"}}
+                )
+                self.assertIn("отменён", cancel_reply)
+                self.assertEqual(tg_merges, [])
+
+                confirm_reply = bot.process_update(
+                    {"callback_query": {"id": "cb-m3", "from": {"id": 1001}, "message": {"chat": {"id": 5001}, "message_id": 90}, "data": "merge_confirm:run-tg-merge"}}
+                )
+                self.assertIn("смерджены", confirm_reply)
+                self.assertEqual(tg_merges, ["api"])
+                self.assertEqual(store.get_run("run-tg-merge")["status"], "merged")
+
                 # poll_once advances offset and handles updates cleanly
                 def fake_poll_api(method, payload):
                     if method == "getUpdates":

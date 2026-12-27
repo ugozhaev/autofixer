@@ -15,8 +15,44 @@ export default class AutofixerPanel extends View {
     this.error = null;
     this.loading = false;
     this._copiedKey = "";
+    this._mergeState = {};
     this._loopTask = null;
     this._actionTask = null;
+  }
+
+  requestMergePreflight(cx, runId) {
+    this._mergeState[runId] = { loading: true, preflight: null, error: null };
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        const res = await this.api(`/api/v1/runs/${encodeURIComponent(runId)}/merge`, "POST", { confirm: false });
+        this._mergeState[runId] = { loading: false, preflight: res, error: null };
+      } catch (err) {
+        this._mergeState[runId] = { loading: false, preflight: null, error: String(err) };
+      }
+      taskCx.notify();
+    });
+  }
+
+  confirmMerge(cx, runId) {
+    const prev = this._mergeState[runId] || {};
+    this._mergeState[runId] = { loading: true, preflight: prev.preflight || null, error: null };
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        const res = await this.api(`/api/v1/runs/${encodeURIComponent(runId)}/merge`, "POST", { confirm: true });
+        if (res.merged) {
+          delete this._mergeState[runId];
+          await this.refresh(taskCx);
+          return;
+        }
+        const msg = (res.blockers || []).join("; ") || "Merge blocked";
+        this._mergeState[runId] = { loading: false, preflight: res, error: msg };
+      } catch (err) {
+        this._mergeState[runId] = { loading: false, preflight: prev.preflight || null, error: String(err) };
+      }
+      taskCx.notify();
+    });
   }
 
   stripPrBlock(text) {
@@ -443,6 +479,80 @@ export default class AutofixerPanel extends View {
                               );
                           })
                       )
+                    )
+                    .when(
+                      Boolean(r.status === "published" && r.pr_urls && Object.keys(r.pr_urls).length),
+                      (el) => {
+                        const ms = this._mergeState[r.run_id];
+                        if (!ms) {
+                          return el.child(
+                            h_flex()
+                              .w_full()
+                              .pl(12)
+                              .pt(2)
+                              .gap(6)
+                              .child(
+                                btn(`af-merge-ask-${r.run_id}`, "Merge PRs", (_ev, clickCx) =>
+                                  this.requestMergePreflight(clickCx, r.run_id)
+                                )
+                              )
+                          );
+                        }
+                        const pre = ms.preflight;
+                        const orderTxt = pre && Array.isArray(pre.order) ? pre.order.join(" -> ") : "";
+                        const blockers = pre && Array.isArray(pre.blockers) ? pre.blockers : [];
+                        return el.child(
+                          v_flex()
+                            .w_full()
+                            .min_w(0)
+                            .pl(12)
+                            .pt(3)
+                            .gap(4)
+                            .when(Boolean(ms.loading), (b) =>
+                              b.child(div().text_size(10.5).text_color(t.working).child("Checking conflicts & PR status..."))
+                            )
+                            .when(Boolean(!ms.loading && orderTxt), (b) =>
+                              b.child(
+                                div()
+                                  .whitespace_normal()
+                                  .text_size(10.5)
+                                  .text_color(t.foreground)
+                                  .child(`Merge order: ${orderTxt}`)
+                              )
+                            )
+                            .when(Boolean(!ms.loading && (ms.error || blockers.length)), (b) =>
+                              b.child(
+                                div()
+                                  .whitespace_normal()
+                                  .text_size(10.5)
+                                  .text_color(t.blocked)
+                                  .child(ms.error || blockers.join("; "))
+                              )
+                            )
+                            .when(Boolean(!ms.loading), (b) =>
+                              b.child(
+                                h_flex()
+                                  .gap(6)
+                                  .when(Boolean(pre && pre.ready), (row) =>
+                                    row.child(
+                                      btn(
+                                        `af-merge-confirm-${r.run_id}`,
+                                        "Confirm Merge",
+                                        (_ev, clickCx) => this.confirmMerge(clickCx, r.run_id),
+                                        true
+                                      )
+                                    )
+                                  )
+                                  .child(
+                                    btn(`af-merge-cancel-${r.run_id}`, "Cancel", (_ev, clickCx) => {
+                                      delete this._mergeState[r.run_id];
+                                      clickCx.notify();
+                                    })
+                                  )
+                              )
+                            )
+                        );
+                      }
                     );
                 })
               )

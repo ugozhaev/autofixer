@@ -8,7 +8,7 @@ import urllib.request
 
 from ...core.models import RepoConfig
 from ...core.security import redact_text
-from .base import format_pr_body, lookup_netrc_credentials, push_branch_for_pr
+from .base import PRStatus, format_pr_body, lookup_netrc_credentials, parse_pr_number, push_branch_for_pr
 
 
 class ForgejoHostingProvider:
@@ -45,7 +45,8 @@ class ForgejoHostingProvider:
             },
         )
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8").strip()
+            return json.loads(raw) if raw else {}
 
     def open_draft_pr(
         self,
@@ -76,3 +77,36 @@ class ForgejoHostingProvider:
     def list_review_comments(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]:
         items = self._request(repo_cfg, "GET", f"/repos/{repo_cfg.delivery.repo}/issues/{pr_number}/comments")
         return [redact_text(str(item.get("body", ""))) for item in items if item.get("body")]
+
+    def get_pr_status(self, *, repo_cfg: RepoConfig, pr_url: str) -> PRStatus:
+        pr_num = parse_pr_number(pr_url)
+        res = self._request(repo_cfg, "GET", f"/repos/{repo_cfg.delivery.repo}/pulls/{pr_num}")
+        state = str(res.get("state") or "").lower()
+        merged = bool(res.get("merged", False))
+        draft = bool(res.get("draft", False))
+        raw_mergeable = res.get("mergeable")
+        mergeable = (state == "open") and not draft and (raw_mergeable is not False)
+        return PRStatus(
+            state="merged" if merged else (state or "unknown"),
+            mergeable=mergeable,
+            merged=merged,
+            number=pr_num,
+            title=redact_text(str(res.get("title") or "")),
+            draft=draft,
+        )
+
+    def merge_pr(self, *, repo_cfg: RepoConfig, pr_url: str) -> dict[str, Any]:
+        """Explicitly merge a PR ONLY on operator-confirmed Control API command (never auto-merged)."""
+        pr_num = parse_pr_number(pr_url)
+        res = self._request(
+            repo_cfg,
+            "POST",
+            f"/repos/{repo_cfg.delivery.repo}/pulls/{pr_num}/merge",
+            {"Do": "merge", "delete_branch_after_merge": False},
+        )
+        return {
+            "provider": "forgejo",
+            "number": pr_num,
+            "state": "merged",
+            "merge_commit": str((res or {}).get("sha") or "") if isinstance(res, dict) else "",
+        }

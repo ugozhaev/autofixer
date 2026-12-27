@@ -1,10 +1,32 @@
 """Optional draft PR/MR hosting protocol and cross-repo description formatter (never auto-merges)."""
+from dataclasses import dataclass
 from pathlib import Path
+import re
 import shlex
-from typing import Protocol
+from typing import Any, Protocol
 
 from ...core.models import RepoConfig
 from ..workspace import git_run
+
+_PR_NUM_RE = re.compile(r"/(?:pull-requests|pulls|pull)/(\d+)(?:[/?#]|$)")
+
+
+@dataclass(frozen=True)
+class PRStatus:
+    state: str
+    mergeable: bool
+    merged: bool
+    number: int
+    title: str = ""
+    draft: bool = False
+
+
+def parse_pr_number(pr_url: str) -> int:
+    """Extract the numeric PR/MR ID from a Bitbucket, Forgejo/Gitea, or GitHub PR URL."""
+    match = _PR_NUM_RE.search(str(pr_url or "").strip())
+    if not match:
+        raise ValueError(f"cannot parse PR number from URL: {pr_url!r}")
+    return int(match.group(1))
 
 
 def lookup_netrc_credentials(host_hint: str) -> tuple[str, str] | None:
@@ -89,3 +111,7 @@ class HostingProvider(Protocol):
     ) -> str: ...
 
     def list_review_comments(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]: ...
+
+    def get_pr_status(self, *, repo_cfg: RepoConfig, pr_url: str) -> PRStatus: ...
+
+    def merge_pr(self, *, repo_cfg: RepoConfig, pr_url: str) -> dict[str, Any]: ...

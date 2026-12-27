@@ -115,7 +115,12 @@ class TelegramBotAdapter:
                     except Exception:
                         pass
                 if msg.chat_id:
-                    self.send_message(msg.chat_id, out.text)
+                    markup = (
+                        {"inline_keyboard": [[{"text": label, "callback_data": cdata} for label, cdata in out.buttons]]}
+                        if out.buttons
+                        else None
+                    )
+                    self.send_message(msg.chat_id, out.text, reply_markup=markup)
                 return out.text
             return None
 

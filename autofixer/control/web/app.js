@@ -102,6 +102,56 @@
           }
         }
         if (prRow.childNodes.length) div.appendChild(prRow);
+        if (run.status === "published") {
+          const mergeBox = document.createElement("div");
+          mergeBox.className = "merge-box";
+          const askBtn = document.createElement("button");
+          askBtn.type = "button";
+          askBtn.textContent = "Merge PRs";
+          askBtn.onclick = async () => {
+            mergeBox.textContent = "Checking conflicts & PR status...";
+            try {
+              const pre = await api(`/api/v1/runs/${encodeURIComponent(run.run_id)}/merge`, "POST", { confirm: false });
+              mergeBox.innerHTML = "";
+              const info = document.createElement("span");
+              info.className = "merge-info";
+              if (pre.ready) {
+                info.textContent = `Order: ${(pre.order || []).join(" -> ")} (conflicts clean)`;
+                const confirmBtn = document.createElement("button");
+                confirmBtn.type = "button";
+                confirmBtn.className = "danger";
+                confirmBtn.textContent = "Confirm Merge";
+                confirmBtn.onclick = async () => {
+                  confirmBtn.disabled = true;
+                  confirmBtn.textContent = "Merging...";
+                  const res = await api(`/api/v1/runs/${encodeURIComponent(run.run_id)}/merge`, "POST", { confirm: true });
+                  if (res.merged) {
+                    await refresh();
+                  } else {
+                    info.textContent = `Blocked: ${(res.blockers || ["merge failed"]).join("; ")}`;
+                    confirmBtn.remove();
+                  }
+                };
+                const cancelBtn = document.createElement("button");
+                cancelBtn.type = "button";
+                cancelBtn.textContent = "Cancel";
+                cancelBtn.onclick = () => refresh();
+                mergeBox.append(info, confirmBtn, cancelBtn);
+              } else {
+                info.textContent = `Blocked: ${(pre.blockers || ["not mergeable"]).join("; ")}`;
+                const cancelBtn = document.createElement("button");
+                cancelBtn.type = "button";
+                cancelBtn.textContent = "Close";
+                cancelBtn.onclick = () => refresh();
+                mergeBox.append(info, cancelBtn);
+              }
+            } catch (err) {
+              mergeBox.textContent = `Merge check failed: ${err}`;
+            }
+          };
+          mergeBox.appendChild(askBtn);
+          div.appendChild(mergeBox);
+        }
       }
       runsBox.appendChild(div);
     }

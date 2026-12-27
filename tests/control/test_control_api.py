@@ -134,6 +134,91 @@ class TestControlApi(unittest.TestCase):
                 self.assertEqual(len(created_followups), 1)
                 self.assertIn("data_count", created_followups[0][2])
 
+                # Two-step operator-confirmed PR merge chain (read 403 -> preflight -> conflict abort -> confirmed merge)
+                from autofixer.core.models import CrossRepoConfig, DeliveryPolicy, ProjectProfile, RepoConfig, TrackerConfig
+                from autofixer.vcs.hosting.base import PRStatus
+
+                merged_order: list[str] = []
+                blocked_flag = [True]
+
+                class _FakeHost:
+                    def get_pr_status(self, *, repo_cfg, pr_url):
+                        if repo_cfg.alias == "mcp" and blocked_flag[0]:
+                            return PRStatus(state="open", mergeable=False, merged=False, number=42, draft=False)
+                        return PRStatus(state="open", mergeable=True, merged=False, number=10, draft=False)
+
+                    def merge_pr(self, *, repo_cfg, pr_url):
+                        merged_order.append(repo_cfg.alias)
+                        return {"provider": repo_cfg.delivery.provider, "number": 10, "state": "merged"}
+
+                post_hook_calls: list[tuple[str, str, str]] = []
+                service.profiles["p1"] = ProjectProfile(
+                    id="p1",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={
+                        "web": RepoConfig(
+                            alias="web",
+                            path=Path(tmp) / "missing-web",
+                            base="origin/master",
+                            edit_paths=("src/**",),
+                            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/web", target_branch="master"),
+                        ),
+                        "mcp": RepoConfig(
+                            alias="mcp",
+                            path=Path(tmp) / "missing-mcp",
+                            base="origin/main",
+                            edit_paths=("src/**",),
+                            delivery=DeliveryPolicy(mode="draft_pr", provider="forgejo", repo="org/mcp", target_branch="main"),
+                        ),
+                    },
+                    cross_repo=CrossRepoConfig(merge_order=("web", "mcp")),
+                )
+                service.hosting_factory = lambda prov: _FakeHost()
+                service.merge_post_hook = lambda pid, tk, prs, actor: (
+                    post_hook_calls.append((pid, tk, actor)) or {"commented": True, "unblocked": ["P-5"]}
+                )
+                store.upsert_run(
+                    run_id="r-merge",
+                    project_id="p1",
+                    board_id="b1",
+                    task_key="P-4",
+                    task_version=1,
+                    status="published",
+                    branch="repair/p-4-v1",
+                    pr_urls={
+                        "mcp": "https://git.example.com/org/mcp/pulls/42",
+                        "web": "https://bitbucket.org/org/web/pull-requests/10",
+                    },
+                )
+
+                st_m403, _ = self._req(f"{base}/api/v1/runs/r-merge/merge", method="POST", token="t-read", body={"confirm": False})
+                self.assertEqual(st_m403, 403)
+
+                st_pre, pre = self._req(f"{base}/api/v1/runs/r-merge/merge", method="POST", token="t-ctrl", body={"confirm": False})
+                self.assertEqual(st_pre, 200)
+                self.assertFalse(pre["ready"])
+                self.assertEqual(pre["order"], ["web", "mcp"])
+                self.assertEqual(merged_order, [])
+
+                # Confirmed merge while blocked must abort before merging ANY repo
+                st_blk, blk = self._req(f"{base}/api/v1/runs/r-merge/merge", method="POST", token="t-ctrl", body={"confirm": True}, idem="m-blk")
+                self.assertEqual(st_blk, 200)
+                self.assertFalse(blk["merged"])
+                self.assertEqual(merged_order, [])
+
+                # Once mergeable -> confirmed merge executes strictly web -> mcp, marks merged, fires post hook, and is idempotent
+                blocked_flag[0] = False
+                st_ok1, ok1 = self._req(f"{base}/api/v1/runs/r-merge/merge", method="POST", token="t-ctrl", body={"confirm": True}, idem="m-ok")
+                st_ok2, ok2 = self._req(f"{base}/api/v1/runs/r-merge/merge", method="POST", token="t-ctrl", body={"confirm": True}, idem="m-ok")
+                self.assertEqual(st_ok1, 200)
+                self.assertEqual(st_ok2, 200)
+                self.assertTrue(ok1["merged"])
+                self.assertTrue(ok2["merged"])
+                self.assertEqual(merged_order, ["web", "mcp"])
+                self.assertEqual(store.get_run("r-merge")["status"], "merged")
+                self.assertEqual(ok1["post_merge"]["unblocked"], ["P-5"])
+                self.assertEqual(len(post_hook_calls), 1)
+
                 # SSE stream receives live emitted event
                 def emit_soon():
                     time.sleep(0.1)

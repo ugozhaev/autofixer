@@ -30,6 +30,7 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/v1/runs": {"get": {"summary": "List runs", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}": {"get": {"summary": "Get run details and events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}/diff": {"get": {"summary": "Get unified multi-repo diff", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runs/{run_id}/merge": {"post": {"summary": "Preflight or operator-confirmed merge of PRs in merge_order", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals": {"get": {"summary": "List approvals", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals/{approval_id}/approve": {"post": {"summary": "Approve pending step", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals/{approval_id}/reject": {"post": {"summary": "Reject pending step", "responses": {"200": {"description": "OK"}}}},
@@ -256,6 +257,15 @@ class ControlHttpServer:
                             text=str(body.get("text", "")),
                             project_id=str(body.get("project_id", "")),
                             create_ticket=bool(body.get("create_ticket", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/runs/") and path.endswith("/merge"):
+                        run_id = path[len("/api/v1/runs/") : -len("/merge")]
+                        res = outer.service.merge_run_prs(
+                            auth,
+                            run_id,
+                            confirm=bool(body.get("confirm", False)),
                             idempotency_key=idem,
                         )
                         self._send_json(200, res)

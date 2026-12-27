@@ -75,6 +75,39 @@ class TestHostingAndRunners(unittest.TestCase):
         self.assertIn("- api: https://git.example.com/org/api/pulls/3", summary)
         self.assertIn("- web: https://bitbucket.org/org/web/pull-requests/4", summary)
 
+        from autofixer.vcs.hosting.base import parse_pr_number
+
+        self.assertEqual(parse_pr_number("https://bitbucket.org/org/web/pull-requests/4406"), 4406)
+        self.assertEqual(parse_pr_number("https://git.example.com/org/api/pulls/42"), 42)
+        self.assertEqual(parse_pr_number("https://github.com/org/api/pull/7"), 7)
+
+        bb_merge_calls = []
+        bb_m = BitbucketHostingProvider(
+            http_call=lambda m, p, b: (
+                bb_merge_calls.append((m, p, b))
+                or ({"state": "OPEN", "draft": False, "title": "Fix"} if m == "GET" else {"state": "MERGED", "merge_commit": {"hash": "abc"}})
+            )
+        )
+        st = bb_m.get_pr_status(repo_cfg=bb_repo, pr_url="https://bitbucket.org/org/web/pull-requests/4406")
+        self.assertTrue(st.mergeable)
+        self.assertFalse(st.merged)
+        mres = bb_m.merge_pr(repo_cfg=bb_repo, pr_url="https://bitbucket.org/org/web/pull-requests/4406")
+        self.assertEqual(mres["state"], "merged")
+        self.assertEqual(bb_merge_calls[-1][0], "POST")
+        self.assertIn("/pullrequests/4406/merge", bb_merge_calls[-1][1])
+
+        fj_merge_calls = []
+        fj_m = ForgejoHostingProvider(
+            http_call=lambda m, p, b: (
+                fj_merge_calls.append((m, p, b))
+                or ({"state": "open", "merged": False, "mergeable": True, "draft": False, "title": "Fix"} if m == "GET" else {})
+            )
+        )
+        self.assertTrue(fj_m.get_pr_status(repo_cfg=repo_cfg, pr_url="https://git.example.com/org/api/pulls/42").mergeable)
+        fj_m.merge_pr(repo_cfg=repo_cfg, pr_url="https://git.example.com/org/api/pulls/42")
+        self.assertEqual(fj_merge_calls[-1][0], "POST")
+        self.assertIn("/pulls/42/merge", fj_merge_calls[-1][1])
+
     def test_external_plugin_runner_and_remote_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

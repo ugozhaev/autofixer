@@ -669,6 +669,46 @@ def main(argv: list[str] | None = None) -> int:
         )
         return {"resumed": True, "task_key": task.key, "moved_to": prof.tracker.todo}
 
+    def merge_post_hook(project_id: str, task_key: str, pr_urls: dict[str, str], actor: str) -> dict[str, Any]:
+        prof = {p.id: p for p in profiles}.get(project_id)
+        if prof is None:
+            return {"commented": False, "unblocked": []}
+        adapter = unique_trackers.get(prof.tracker.board_id)
+        commented = False
+        unblocked: list[str] = []
+        if adapter is not None:
+            try:
+                pr_lines = "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_urls.items()))
+                adapter.post_comment(
+                    task_key,
+                    f"Все PR по задаче смерджены оператором ({actor}):\n{pr_lines}",
+                    idempotency_key=f"autofixer-{task_key}-merged-{actor}",
+                )
+                commented = True
+            except Exception:
+                pass
+            for dep in store.list_dependencies(status="waiting", project_id=project_id):
+                if str(dep.get("blocker_key") or "") != task_key:
+                    continue
+                try:
+                    blocked = adapter.get_task(str(dep["blocked_key"]))
+                    adapter.post_comment(
+                        blocked.key,
+                        f"Блокер {task_key} смерджен; возвращаю {blocked.key} в «{prof.tracker.todo}» для продолжения.",
+                        idempotency_key=f"autofixer-unblock-merge-comment-{dep['dep_id']}",
+                    )
+                    if blocked.status.strip().lower() != prof.tracker.todo.strip().lower():
+                        adapter.transition(
+                            blocked,
+                            prof.tracker.todo,
+                            idempotency_key=f"autofixer-unblock-merge-move-{dep['dep_id']}",
+                        )
+                    store.mark_dependency_unblocked(str(dep["dep_id"]))
+                    unblocked.append(blocked.key)
+                except Exception:
+                    pass
+        return {"commented": commented, "unblocked": unblocked}
+
     receipt_stores = {p.id: ReceiptStore(sdir / "receipts" / f"{p.id}.json") for p in profiles}
     service = ControlService(
         store=store,
@@ -680,6 +720,8 @@ def main(argv: list[str] | None = None) -> int:
         poll_handler=poll_readonly,
         sprint_handler=sprint_handler,
         approval_resume_handler=approval_resume_handler,
+        hosting_factory=_hosting_factory,
+        merge_post_hook=merge_post_hook,
     )
 
     try:
@@ -886,6 +928,7 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("provide --profile or --profiles-dir")
             notify_fn = None
             notify_approval_fn = None
+            notify_merge_fn = None
             bot_token = os.environ.get("AUTOFIXER_TELEGRAM_BOT_TOKEN", "").strip()
             allowed_raw = os.environ.get("AUTOFIXER_TELEGRAM_ALLOWED_USERS", "").strip()
             chat_ids = [x.strip() for x in allowed_raw.split(",") if x.strip()]
@@ -910,8 +953,20 @@ def main(argv: list[str] | None = None) -> int:
                         },
                     )
 
+                def _notify_merge(run_id: str, msg: str) -> None:
+                    tg_client.send_message(
+                        admin_chat,
+                        msg,
+                        reply_markup={
+                            "inline_keyboard": [[
+                                {"text": "🔀 Смерджить PR", "callback_data": f"merge_ask:{run_id}"},
+                            ]]
+                        },
+                    )
+
                 notify_fn = _notify
                 notify_approval_fn = _notify_approval
+                notify_merge_fn = _notify_merge
             investigator = None
             if optional_router is not None:
                 from .workflows.investigator import IncidentInvestigator, read_systemd_worker_log_tail
@@ -940,6 +995,7 @@ def main(argv: list[str] | None = None) -> int:
                 intake_handler=intake_handler,
                 notify_fn=notify_fn,
                 notify_approval_fn=notify_approval_fn,
+                notify_merge_fn=notify_merge_fn,
                 investigator=investigator,
             )
             res = sup.sweep(

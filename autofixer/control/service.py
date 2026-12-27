@@ -11,6 +11,7 @@ from ..core.security import redact_text
 from ..core.summary import format_approval_summary, format_run_summary
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
+from ..vcs.publish import check_merge_conflicts
 
 TokenScope = Literal["read", "intake", "control"]
 SCOPE_ORDER = {"read": 1, "intake": 2, "control": 3}
@@ -45,6 +46,8 @@ class ControlService:
         poll_handler: Callable[[], dict[str, Any]] | None = None,
         sprint_handler: Callable[[str, str, bool], dict[str, Any]] | None = None,
         approval_resume_handler: Callable[[str, str, str], dict[str, Any]] | None = None,
+        hosting_factory: Callable[[str], Any] | None = None,
+        merge_post_hook: Callable[[str, str, dict[str, str], str], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -55,6 +58,8 @@ class ControlService:
         self.poll_handler = poll_handler
         self.sprint_handler = sprint_handler
         self.approval_resume_handler = approval_resume_handler
+        self.hosting_factory = hosting_factory
+        self.merge_post_hook = merge_post_hook
 
     @staticmethod
     def _require_scope(auth: AuthContext, required: TokenScope) -> None:
@@ -416,6 +421,220 @@ class ControlService:
             return result
 
         return self._run_idempotent(f"approval:{approval_id}:{decision}", idempotency_key, _do)
+
+    def merge_run_prs(
+        self,
+        auth: AuthContext,
+        run_id: str,
+        *,
+        confirm: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Two-step operator-confirmed PR merge chain (confirm=False -> preflight only; confirm=True -> execute)."""
+        self._require_scope(auth, "control")
+
+        def _preflight() -> tuple[dict[str, Any], ProjectProfile, dict[str, str], list[str], dict[str, dict[str, Any]], list[str]]:
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise NotFoundError(f"run not found: {run_id}")
+            pid = str(run.get("project_id") or "")
+            prof = self.profiles.get(pid)
+            if prof is None:
+                raise NotFoundError(f"project not found: {pid}")
+            raw_prs = run.get("pr_urls")
+            pr_urls: dict[str, str] = {
+                str(k): str(v) for k, v in (raw_prs.items() if isinstance(raw_prs, dict) else []) if str(v).strip()
+            }
+            if not pr_urls:
+                raise ValueError(f"run {run_id} has no PR links to merge")
+            if self.hosting_factory is None:
+                raise ValueError("PR hosting provider is not configured on this control server")
+
+            order = [a for a in prof.cross_repo.merge_order if a in pr_urls] + [
+                a for a in sorted(pr_urls) if a not in prof.cross_repo.merge_order
+            ]
+            branch = str(run.get("branch") or "")
+            repos_info: dict[str, dict[str, Any]] = {}
+            blockers: list[str] = []
+
+            for alias in order:
+                repo_cfg = prof.repos.get(alias)
+                url = pr_urls[alias]
+                if repo_cfg is None:
+                    blockers.append(f"{alias}: unknown repository in profile")
+                    repos_info[alias] = {"url": url, "error": "unknown repository"}
+                    continue
+                if not repo_cfg.delivery.provider:
+                    blockers.append(f"{alias}: missing delivery provider")
+                    repos_info[alias] = {"url": url, "error": "missing delivery provider"}
+                    continue
+
+                conflict_files: list[str] = []
+                has_conflicts = False
+                local_merged = False
+                if branch and repo_cfg.path.expanduser().is_dir():
+                    try:
+                        mc = check_merge_conflicts(repo_cfg, branch, fetch=True)
+                        has_conflicts = mc.has_conflicts
+                        local_merged = mc.already_merged
+                        conflict_files = list(mc.conflicting_files)
+                    except Exception:
+                        pass
+
+                try:
+                    provider = self.hosting_factory(repo_cfg.delivery.provider)
+                    st = provider.get_pr_status(repo_cfg=repo_cfg, pr_url=url)
+                except Exception as exc:
+                    err = redact_text(str(exc))[:200]
+                    blockers.append(f"{alias}: failed to query PR status ({err})")
+                    repos_info[alias] = {"url": url, "error": err}
+                    continue
+
+                is_merged = bool(st.merged or local_merged)
+                if not is_merged:
+                    if has_conflicts:
+                        files_s = ", ".join(conflict_files) or "merge conflict"
+                        blockers.append(f"{alias}: merge conflict ({files_s})")
+                    if st.draft:
+                        blockers.append(f"{alias}: PR #{st.number} is still marked draft/WIP")
+                    if not st.mergeable:
+                        blockers.append(f"{alias}: PR #{st.number} is not mergeable (state={st.state})")
+
+                repos_info[alias] = {
+                    "url": url,
+                    "number": st.number,
+                    "state": "merged" if is_merged else st.state,
+                    "merged": is_merged,
+                    "mergeable": bool(st.mergeable and not has_conflicts),
+                    "draft": bool(st.draft),
+                    "has_conflicts": has_conflicts,
+                    "conflicting_files": conflict_files,
+                }
+            return run, prof, pr_urls, order, repos_info, blockers
+
+        if not confirm:
+            run, prof, pr_urls, order, repos_info, blockers = _preflight()
+            return {
+                "confirmed": False,
+                "merged": False,
+                "ready": len(blockers) == 0,
+                "run_id": run["run_id"],
+                "project_id": prof.id,
+                "task_key": run["task_key"],
+                "branch": run.get("branch") or "",
+                "order": order,
+                "repos": repos_info,
+                "blockers": blockers,
+            }
+
+        def _do() -> dict[str, Any]:
+            run, prof, pr_urls, order, repos_info, blockers = _preflight()
+            if blockers:
+                return {
+                    "confirmed": True,
+                    "merged": False,
+                    "ready": False,
+                    "run_id": run["run_id"],
+                    "project_id": prof.id,
+                    "task_key": run["task_key"],
+                    "branch": run.get("branch") or "",
+                    "order": order,
+                    "repos": repos_info,
+                    "blockers": blockers,
+                }
+
+            assert self.hosting_factory is not None
+            merge_results: dict[str, dict[str, Any]] = {}
+            for alias in order:
+                info = repos_info[alias]
+                if info.get("merged"):
+                    merge_results[alias] = {"status": "already_merged", "url": pr_urls[alias]}
+                    continue
+                repo_cfg = prof.repos[alias]
+                try:
+                    provider = self.hosting_factory(repo_cfg.delivery.provider)
+                    mres = provider.merge_pr(repo_cfg=repo_cfg, pr_url=pr_urls[alias])
+                    merge_results[alias] = {"status": "merged", "url": pr_urls[alias], **mres}
+                except Exception as exc:
+                    err = redact_text(str(exc))[:240]
+                    merge_results[alias] = {"status": "failed", "url": pr_urls[alias], "error": err}
+                    self.journal.emit(
+                        str(uuid4()),
+                        "pr_merge",
+                        "rejected",
+                        {"repo": alias, "actor": auth.actor, "error": err, "results": merge_results},
+                        project_id=prof.id,
+                        run_id=run["run_id"],
+                        task_key=run["task_key"],
+                        task_version=run["task_version"],
+                    )
+                    return {
+                        "confirmed": True,
+                        "merged": False,
+                        "ready": False,
+                        "run_id": run["run_id"],
+                        "project_id": prof.id,
+                        "task_key": run["task_key"],
+                        "order": order,
+                        "results": merge_results,
+                        "blockers": [f"{alias}: merge failed ({err})"],
+                    }
+
+            self.store.upsert_run(
+                run_id=run["run_id"],
+                project_id=prof.id,
+                board_id=run["board_id"],
+                task_key=run["task_key"],
+                task_version=run["task_version"],
+                work_type=run["work_type"],
+                complexity=run["complexity"],
+                status="merged",
+                branch=run.get("branch") or "",
+                repos=run.get("repos") or {},
+                pr_urls=pr_urls,
+                diff_text=run.get("diff_text") or "",
+                summary=run.get("summary") or "",
+                tokens_used=int(run.get("tokens_used", 0)),
+                cost_usd=float(run.get("cost_usd", 0.0)),
+                is_backlog=bool(run.get("is_backlog", False)),
+            )
+            post_merge: dict[str, Any] = {}
+            if self.merge_post_hook is not None:
+                try:
+                    post_merge = self.merge_post_hook(prof.id, str(run["task_key"]), pr_urls, auth.actor)
+                except Exception as exc:
+                    post_merge = {"error": redact_text(str(exc))[:200]}
+
+            self.journal.emit(
+                str(uuid4()),
+                "pr_merged",
+                "confirmed",
+                {
+                    "actor": auth.actor,
+                    "order": order,
+                    "results": merge_results,
+                    **({"post_merge": post_merge} if post_merge else {}),
+                },
+                project_id=prof.id,
+                run_id=run["run_id"],
+                task_key=run["task_key"],
+                task_version=run["task_version"],
+            )
+            return {
+                "confirmed": True,
+                "merged": True,
+                "ready": True,
+                "run_id": run["run_id"],
+                "project_id": prof.id,
+                "task_key": run["task_key"],
+                "branch": run.get("branch") or "",
+                "order": order,
+                "results": merge_results,
+                "post_merge": post_merge,
+                "blockers": [],
+            }
+
+        return self._run_idempotent(f"merge:{run_id}", idempotency_key, _do)
 
     def release_quarantine(
         self,

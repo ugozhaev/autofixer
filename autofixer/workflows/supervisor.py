@@ -70,6 +70,7 @@ class SupervisorEngine:
         intake_handler: Callable[..., dict[str, Any]] | None = None,
         notify_fn: Callable[[str], None] | None = None,
         notify_approval_fn: Callable[[str, str], None] | None = None,
+        notify_merge_fn: Callable[[str, str], None] | None = None,
         investigator: IncidentInvestigator | None = None,
     ):
         self.store = store
@@ -80,6 +81,7 @@ class SupervisorEngine:
         self.intake_handler = intake_handler
         self.notify_fn = notify_fn
         self.notify_approval_fn = notify_approval_fn
+        self.notify_merge_fn = notify_merge_fn
         self.investigator = investigator
 
     def _invoke_intake(
@@ -101,13 +103,23 @@ class SupervisorEngine:
             kwargs["idempotency_key"] = idempotency_key
         return self.intake_handler("supervisor", "supervisor", project_id, text, **kwargs)
 
-    def _notify_once(self, flag_key: str, message: str, *, apply: bool, approval_id: str = "") -> bool:
+    def _notify_once(
+        self,
+        flag_key: str,
+        message: str,
+        *,
+        apply: bool,
+        approval_id: str = "",
+        merge_run_id: str = "",
+    ) -> bool:
         if self.store.get_flag(flag_key) is not None:
             return False
         if apply:
             clean = redact_text(message)
             if approval_id and self.notify_approval_fn is not None:
                 self.notify_approval_fn(approval_id, clean)
+            elif merge_run_id and self.notify_merge_fn is not None:
+                self.notify_merge_fn(merge_run_id, clean)
             elif self.notify_fn is not None:
                 self.notify_fn(clean)
             self.store.set_flag(flag_key, "1")
@@ -755,7 +767,7 @@ class SupervisorEngine:
                 f"Что будет дальше: изменения ждут ручного ревью и мержа.\n"
                 f"Что делать тебе: {you_line}"
             )
-            if self._notify_once(flag, msg, apply=apply):
+            if self._notify_once(flag, msg, apply=apply, merge_run_id=(rid if pr_map else "")):
                 report["notifications"].append({"type": "published", "run_id": rid, "project_id": run["project_id"], "task_key": run["task_key"], "branch": run["branch"], "pr_urls": pr_map})
 
         return report
