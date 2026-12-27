@@ -99,6 +99,23 @@ class LocalLease:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         return meta.get("token") == self.token and meta.get("epoch") == self.epoch
 
+    def is_held(self, key: str) -> bool:
+        """Non-blocking OS-level probe: True iff a live process currently holds the exclusive flock for key."""
+        safe = self._safe_key(key)
+        lock_path = self.directory / f"{safe}.lease.lock"
+        if not lock_path.is_file():
+            return False
+        fh = lock_path.open("a+", encoding="utf-8")
+        try:
+            flock(fh.fileno(), LOCK_EX | LOCK_NB)
+        except BlockingIOError:
+            return True
+        else:
+            flock(fh.fileno(), LOCK_UN)
+            return False
+        finally:
+            fh.close()
+
 
 class KeeperLease:
     """Distributed lease backed by ClickHouse Keeper via docker/keeper.compose.yaml."""

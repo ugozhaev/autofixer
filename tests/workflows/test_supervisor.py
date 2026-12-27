@@ -364,6 +364,37 @@ class TestSupervisor(unittest.TestCase):
 
                 res_repeat = sup.sweep(apply=True)
                 self.assertEqual(res_repeat["pr_conflicts"], [])
+
+                # Real OS lease liveness: held lock protects long-running task forever; released lock recovers crashed task in >2 min
+                from autofixer.core.lease import LocalLease
+
+                lease_dir = root / "leases"
+                holder = LocalLease(lease_dir)
+                probe = LocalLease(lease_dir)
+                old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+                try:
+                    holder.acquire("b-app:ALIVE-1", str(uuid4()))
+                    store.upsert_run(run_id="run-alive", project_id="app", board_id="b-app", task_key="ALIVE-1", task_version=1, status="running")
+                    store.upsert_run(run_id="run-dead", project_id="app", board_id="b-app", task_key="DEAD-1", task_version=1, status="running")
+                    with store._lock:
+                        store._conn.execute("UPDATE runs SET updated_at=? WHERE run_id IN ('run-alive', 'run-dead')", (old_ts,))
+                        store._conn.commit()
+                    sup_live = SupervisorEngine(
+                        store=store,
+                        journal=journal,
+                        budgets=budgets,
+                        profiles=[prof],
+                        trackers_by_board={"b-app": board},
+                        is_run_active_fn=lambda r: probe.is_held(f"{r['board_id']}:{r['task_key']}"),
+                    )
+                    res_live = sup_live.sweep(apply=True)
+                    stale_keys = [s["task_key"] for s in res_live["stale_runs"]]
+                    self.assertNotIn("ALIVE-1", stale_keys)
+                    self.assertIn("DEAD-1", stale_keys)
+                    self.assertEqual(store.get_run("run-alive")["status"], "running")
+                    self.assertEqual(store.get_run("run-dead")["status"], "failed")
+                finally:
+                    holder.close()
             finally:
                 store.close()
 

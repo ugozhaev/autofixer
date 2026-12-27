@@ -72,6 +72,7 @@ class SupervisorEngine:
         notify_approval_fn: Callable[[str, str], None] | None = None,
         notify_merge_fn: Callable[[str, str], None] | None = None,
         investigator: IncidentInvestigator | None = None,
+        is_run_active_fn: Callable[[dict[str, Any]], bool] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -83,6 +84,7 @@ class SupervisorEngine:
         self.notify_approval_fn = notify_approval_fn
         self.notify_merge_fn = notify_merge_fn
         self.investigator = investigator
+        self.is_run_active_fn = is_run_active_fn
 
     def _invoke_intake(
         self,
@@ -148,16 +150,45 @@ class SupervisorEngine:
             "errors": [],
         }
 
-        # 1. Recover stale running runs so panels and queues never stay wedged.
+        # 1. Recover dead/abandoned running runs using real liveness (lease lock) + latest event activity.
         cutoff_stale = now - timedelta(minutes=stale_run_minutes)
+        cutoff_dead_grace = now - timedelta(minutes=2)
         for run in self.store.list_runs(limit=100):
             if run.get("status") != "running":
                 continue
-            updated = _parse_iso(str(run.get("updated_at", "")))
-            if updated is None or updated > cutoff_stale:
+            last_activity = _parse_iso(str(run.get("updated_at", "")))
+            run_events = self.store.list_events(run_id=str(run["run_id"]), limit=5)
+            for ev in run_events:
+                ev_dt = _parse_iso(str(ev.get("occurred_at", "")))
+                if ev_dt is not None and (last_activity is None or ev_dt > last_activity):
+                    last_activity = ev_dt
+            if last_activity is None:
                 continue
-            age_min = max(1, int((now - updated).total_seconds() // 60))
-            item = {"run_id": run["run_id"], "project_id": run["project_id"], "task_key": run["task_key"], "age_min": age_min}
+
+            if self.is_run_active_fn is not None:
+                try:
+                    if self.is_run_active_fn(run):
+                        # A live worker process holds the exclusive lease — never kill an active run on wall time.
+                        continue
+                except Exception:
+                    pass
+                # No live worker holds the lease: recover promptly after a short 2-min startup/shutdown grace window.
+                if last_activity > cutoff_dead_grace:
+                    continue
+                stale_reason = "No active worker holds task lease (process exited unexpectedly)"
+            else:
+                if last_activity > cutoff_stale:
+                    continue
+                stale_reason = f"No activity recorded for {max(1, int((now - last_activity).total_seconds() // 60))} min"
+
+            age_min = max(1, int((now - last_activity).total_seconds() // 60))
+            item = {
+                "run_id": run["run_id"],
+                "project_id": run["project_id"],
+                "task_key": run["task_key"],
+                "age_min": age_min,
+                "reason": stale_reason,
+            }
             report["stale_runs"].append(item)
             if apply:
                 self.store.upsert_run(
@@ -169,7 +200,7 @@ class SupervisorEngine:
                     work_type=run["work_type"],
                     complexity=run["complexity"],
                     status="failed",
-                    summary=f"Marked stale by supervisor after {age_min} min without progress",
+                    summary=f"Recovered by supervisor: {stale_reason}",
                     tokens_used=int(run.get("tokens_used", 0)),
                     cost_usd=float(run.get("cost_usd", 0.0)),
                     is_backlog=bool(run.get("is_backlog", False)),

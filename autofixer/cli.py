@@ -986,6 +986,17 @@ def main(argv: list[str] | None = None) -> int:
                         tier_name=diag_tier,
                         log_reader=read_systemd_worker_log_tail,
                     )
+            lease_probe = LocalLease(sdir / "leases") if lease_backend != "keeper" else None
+
+            def _is_run_active(run_row: dict[str, Any]) -> bool:
+                if lease_probe is None:
+                    return False
+                bid = str(run_row.get("board_id") or "").strip()
+                tk = str(run_row.get("task_key") or "").strip()
+                if not bid or not tk:
+                    return False
+                return lease_probe.is_held(f"{bid}:{tk}")
+
             sup = SupervisorEngine(
                 store=store,
                 journal=journal,
@@ -997,6 +1008,7 @@ def main(argv: list[str] | None = None) -> int:
                 notify_approval_fn=notify_approval_fn,
                 notify_merge_fn=notify_merge_fn,
                 investigator=investigator,
+                is_run_active_fn=_is_run_active if lease_probe is not None else None,
             )
             res = sup.sweep(
                 apply=bool(args.apply),
