@@ -1,0 +1,120 @@
+"""Secret and PII detection, redaction, and safe source validation across boundaries."""
+from pathlib import Path
+import re
+from typing import Any
+
+SECRET_KEY_NAME = (
+    r"(?:[\w.-]{1,48}[_-])?(?:(?:access|refresh|auth|session|id|client|private|api|bot)[_-]?)?"
+    r"(?:token|password|passwd|пароль|secret(?:[_-]?key)?|(?:api|private)[_-]?key|authorization|cookie)"
+)
+SECRET_FIELD_RE = re.compile(SECRET_KEY_NAME + r"$", re.I)
+
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+TOKEN_RE = re.compile(
+    r"\b(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|basic\s+[A-Za-z0-9+/=]{16,}"
+    r"|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{16,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b"
+    r"|\b\d{6,}:[A-Za-z0-9_-]{24,}\b",
+    re.I,
+)
+ASSIGNED_SECRET_RE = re.compile(
+    r"(\b" + SECRET_KEY_NAME + r"""["']?\s*[:=]\s*["'`]?)([^\s"',;}\]]+)""",
+    re.I,
+)
+URL_WITH_SECRET_RE = re.compile(r"https?://[^\s]*(?:@|\?[^\s]*(?:token|key|secret|auth|pass)[^\s]*)", re.I)
+PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\s().-]*){10,15}(?!\w)")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+FORBIDDEN_PATH_RE = re.compile(
+    r"(?:^|/)(?:\.git|\.env(?:\..*)?|secrets?|credentials?|private[_-]?keys?|node_modules)(?:/|$)",
+    re.I,
+)
+
+# Machine identifiers (SHA-256 digests, UUIDs) that should not trigger phone false positives.
+_MACHINE_ID_RE = re.compile(
+    r"\b[a-f0-9]{40,64}\b|\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b",
+    re.I,
+)
+
+
+def contains_sensitive(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            (isinstance(k, str) and bool(SECRET_FIELD_RE.fullmatch(k.strip())))
+            or contains_sensitive(k)
+            or contains_sensitive(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(contains_sensitive(item) for item in value)
+    if isinstance(value, str):
+        cleaned = _MACHINE_ID_RE.sub("", value)
+        return bool(
+            PRIVATE_KEY_HEADER_RE.search(cleaned)
+            or TOKEN_RE.search(cleaned)
+            or ASSIGNED_SECRET_RE.search(cleaned)
+            or URL_WITH_SECRET_RE.search(cleaned)
+            or PHONE_RE.search(cleaned)
+            or EMAIL_RE.search(cleaned)
+        )
+    return type(value) is int and abs(value) >= 10**9
+
+
+def redact_text(text: str) -> str:
+    result = PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    result = PRIVATE_KEY_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", result)
+    result = TOKEN_RE.sub("[REDACTED_TOKEN]", result)
+    result = ASSIGNED_SECRET_RE.sub(r"\1[REDACTED]", result)
+    result = URL_WITH_SECRET_RE.sub("[REDACTED_URL]", result)
+    result = EMAIL_RE.sub("[REDACTED_EMAIL]", result)
+
+    def _redact_phone(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        if _MACHINE_ID_RE.fullmatch(raw.strip()):
+            return raw
+        return "[REDACTED_PHONE]"
+
+    return PHONE_RE.sub(_redact_phone, result)
+
+
+def redact_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        sanitized: dict[Any, Any] = {}
+        for key, item in value.items():
+            if isinstance(key, str) and SECRET_FIELD_RE.fullmatch(key.strip()):
+                sanitized[key] = "[REDACTED]"
+            else:
+                sanitized[key] = redact_value(item)
+        return sanitized
+    if isinstance(value, list):
+        return [redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [redact_value(item) for item in value]
+    if isinstance(value, str):
+        return redact_text(value)
+    return value
+
+
+def validate_source_text(text: str, *, strict_pii: bool = False) -> None:
+    if "\0" in text:
+        raise ValueError("binary or null-byte content rejected")
+    if PRIVATE_KEY_HEADER_RE.search(text) or TOKEN_RE.search(text) or ASSIGNED_SECRET_RE.search(text):
+        raise ValueError("credential detected in source content")
+    if strict_pii and (PHONE_RE.search(_MACHINE_ID_RE.sub("", text)) or EMAIL_RE.search(text)):
+        raise ValueError("sensitive PII detected in source content")
+
+
+def is_safe_relative_path(raw: str) -> bool:
+    if not isinstance(raw, str) or not raw or "\0" in raw:
+        return False
+    path = Path(raw)
+    if path.is_absolute() or ".." in path.parts or ".git" in path.parts:
+        return False
+    if raw.startswith(("/", "\\")) or "\\" in raw:
+        return False
+    return True
+
+
+def is_forbidden_path(raw: str) -> bool:
+    return not is_safe_relative_path(raw) or bool(FORBIDDEN_PATH_RE.search(raw))

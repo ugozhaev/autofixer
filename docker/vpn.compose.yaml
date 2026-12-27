@@ -1,0 +1,46 @@
+# Optional VPN sidecar for LLM author egress with fail-closed isolation.
+# Mount operator VPN config externally via AUTOFIXER_VPN_CONFIG (never inside the repo).
+services:
+  autofixer-vpn:
+    image: ${AUTOFIXER_VPN_IMAGE:-ghcr.io/sagernet/sing-box:latest}
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    volumes:
+      - ${AUTOFIXER_VPN_CONFIG:-/dev/null}:/etc/vpn/config.json:ro
+    command: ["run", "-c", "/etc/vpn/config.json"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /etc/vpn/config.json"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  autofixer-author-vpn:
+    image: ${AUTOFIXER_IMAGE:-python:3.13-bookworm}
+    entrypoint: []
+    network_mode: "service:autofixer-vpn"
+    depends_on:
+      autofixer-vpn:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 96
+    mem_limit: 1g
+    cpus: 2
+    working_dir: /tmp
+    environment:
+      HUSKY: '0'
+      HOME: /tmp
+      CODEX_HOME: /tmp/.codex
+      DISABLE_AUTOUPDATER: '1'
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev,mode=1777
+    volumes:
+      - ../autofixer/llm/author_entry.py:/opt/author_entry.py:ro
+      - ../autofixer/llm/providers.py:/opt/providers.py:ro
+      - ../autofixer/core/json_utils.py:/opt/json_utils.py:ro

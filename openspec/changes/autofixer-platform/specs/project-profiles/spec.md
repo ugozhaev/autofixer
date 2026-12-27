@@ -1,0 +1,30 @@
+## ADDED Requirements
+
+### Requirement: External trusted multi-repo project profiles
+The system SHALL load project configurations exclusively from operator-controlled paths outside any target repository (for example via `--profile` or `--profiles-dir`). A project profile SHALL support one or more repositories (`1 project = N repositories`, where a single repository is `N = 1`), each identified by a unique repository alias with its own local path or remote URL, accepted base branch, allowed read/edit path patterns, forbidden path patterns, and delivery policy.
+
+#### Scenario: Valid multi-repo profile loads successfully
+- **WHEN** the operator loads a profile defining two repository aliases (`api` and `web`), each with a valid base branch, allowed edit globs, budget limits, and verification runner configuration
+- **THEN** the system validates the profile against the versioned profile schema and registers the project with both repositories under their respective aliases
+
+#### Scenario: Single-repo profile works as a special case
+- **WHEN** the operator loads a profile defining a single repository alias
+- **THEN** the system accepts and processes it through the same multi-repo pipeline without special-case branching
+
+#### Scenario: Target repository cannot alter trusted profile rules
+- **WHEN** a target repository contains files mimicking profile names, verification overrides, or broader path allowlists
+- **THEN** the system ignores all untrusted target-repo overrides and enforces only the operator-supplied profile
+
+### Requirement: Profile schema validation and fail-closed rejection
+The system SHALL validate every profile file before polling or executing work, including schema version, unique repository aliases, safe relative path patterns without path traversal (`..`, absolute paths, `.git`), distinct board column mappings when applicable, and valid budget/autonomy settings.
+
+#### Scenario: Unsafe path pattern or symlinked profile is rejected
+- **WHEN** a profile contains `..`, an absolute edit path, `.git` in allowed paths, or an unrecognized schema version
+- **THEN** the system refuses to start processing for that project and reports a clear validation error without mutating any repository or board
+
+### Requirement: Repository and secret isolation in public codebase
+The `autofixer` repository SHALL contain zero internal company URLs, private project profiles, credentials, VPN keys, or project-specific domain logic. All credentials and project-specific plugins SHALL be referenced by external path or environment variable from outside the repository.
+
+#### Scenario: Clean open-source repository check
+- **WHEN** the repository is inspected or tested in an isolated container without external operator profiles
+- **THEN** all built-in tests pass using synthetic fixtures and no external private endpoints or secrets are referenced

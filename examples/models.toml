@@ -1,0 +1,36 @@
+schema_version = 1
+
+[network]
+mode = "proxy"
+require_vpn = true
+proxy_url = "http://host.docker.internal:7890"
+no_proxy = "localhost,127.0.0.1"
+healthcheck_url = "https://api.openai.com/v1/models"
+
+[tiers.fast-default]
+provider = "deepseek"
+model = "deepseek-chat"
+effort = "low"
+cost_per_1k_input_usd = 0.0005
+cost_per_1k_output_usd = 0.0015
+
+[tiers.balanced-default]
+provider = "codex"
+model = "codex-balanced"
+effort = "medium"
+cost_per_1k_input_usd = 0.003
+cost_per_1k_output_usd = 0.012
+
+[tiers.strong-default]
+provider = "claude"
+model = "claude-sonnet"
+effort = "high"
+cost_per_1k_input_usd = 0.006
+cost_per_1k_output_usd = 0.024
+
+[tiers.strong-reviewer]
+provider = "claude"
+model = "claude-opus"
+effort = "high"
+cost_per_1k_input_usd = 0.015
+cost_per_1k_output_usd = 0.075

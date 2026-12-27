@@ -1,0 +1,92 @@
+schema_version = 1
+
+[project]
+id = "commerce-suite"
+mode = "standard"
+max_concurrency = 2
+
+[project.autonomy]
+auto_bugfix = true
+approve_features = true
+approve_ambiguous_triage = true
+approve_monitors = true
+
+[tracker]
+board_id = "shared-board"
+type = "forgejo"
+endpoint = "https://git.example.com"
+repo = "org/tracker"
+labels = ["autofix"]
+todo = "todo"
+progress = "in-progress"
+review = "code-review"
+rework = "rework"
+poll_interval_s = 60
+
+[repos.api]
+path = "/srv/repos/commerce-api"
+base = "main"
+read_paths = ["src/**", "openapi.yaml", "AGENTS.md"]
+edit_paths = ["src/**/*.py"]
+forbidden_paths = [".git/**", "tests/**", "deploy/**", ".env*"]
+max_file_bytes = 262144
+max_changed_files = 6
+candidate_image = "python:3.13-bookworm"
+verify_commands = ["python3 -m unittest discover -s tests"]
+
+[repos.api.delivery]
+mode = "draft_pr"
+provider = "forgejo"
+remote = "origin"
+repo = "org/commerce-api"
+merge_order = 1
+
+[repos.web]
+path = "/srv/repos/commerce-web"
+base = "main"
+read_paths = ["src/**", "package.json"]
+edit_paths = ["src/**/*.ts", "src/**/*.tsx"]
+forbidden_paths = [".git/**", "tests/**", ".env*"]
+max_file_bytes = 262144
+max_changed_files = 6
+candidate_image = "node:22-bookworm"
+verify_commands = ["npm test -- --run"]
+
+[repos.web.delivery]
+mode = "draft_pr"
+provider = "forgejo"
+remote = "origin"
+repo = "org/commerce-web"
+merge_order = 2
+
+[cross_repo]
+merge_order = ["api", "web"]
+integration_command = "python3 -m unittest discover -s integration"
+candidate_image = "python:3.13-bookworm"
+
+[runner]
+kind = "docker"
+
+[models]
+low = "fast-default"
+medium = "balanced-default"
+high = "strong-default"
+reviewer = "strong-reviewer"
+triage = "fast-default"
+escalation = true
+max_attempts = 3
+
+[budgets]
+max_tokens_per_task = 250000
+max_cost_usd_per_task = 5.0
+daily_tokens = 2000000
+daily_cost_usd = 40.0
+
+[monitors.api_errors]
+source = "file_tail"
+path = "/var/log/commerce-api/error.log"
+pattern = "ERROR|Traceback|UnhandledException"
+interval_s = 30
+dedup_cooldown_s = 3600
+storm_limit_per_hour = 10
+intake_mode = "confirm"

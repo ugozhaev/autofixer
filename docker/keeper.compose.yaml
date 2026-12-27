@@ -1,0 +1,39 @@
+services:
+  autofixer-keeper:
+    image: clickhouse/clickhouse-server:26.6
+    entrypoint: [clickhouse, keeper, --config-file, /etc/autofixer-keeper.xml]
+    volumes:
+      - ./keeper/keeper.xml:/etc/autofixer-keeper.xml:ro
+      - autofixer-coordination:/var/lib/clickhouse
+    networks: [coordination]
+    mem_limit: 512m
+    cpus: 0.5
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'clickhouse', 'keeper-client', '-q', 'ls /']
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+  autofixer-lease:
+    image: ${AUTOFIXER_LEASE_IMAGE:-autofixer-lease:latest}
+    build:
+      context: ./keeper
+      dockerfile: lease.Dockerfile
+    networks: [coordination]
+    read_only: true
+    mem_limit: 128m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "65534:65534"
+    volumes:
+      - ./keeper/lease.py:/lease.py:ro
+    entrypoint: [python3, -B, -u, /lease.py]
+
+networks:
+  coordination:
+    internal: true
+
+volumes:
+  autofixer-coordination:

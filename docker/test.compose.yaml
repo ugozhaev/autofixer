@@ -1,0 +1,17 @@
+services:
+  autofixer-checks:
+    image: ${AUTOFIXER_IMAGE:-python:3.13-bookworm}
+    entrypoint: []
+    working_dir: /checks
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    volumes:
+      - ..:/checks:ro
+    environment:
+      HUSKY: '0'
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: /checks
+    command: ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v']

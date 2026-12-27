@@ -1,0 +1,138 @@
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from autofixer.core.json_utils import canonical, digest, loads_strict
+from autofixer.core.profiles import load_profile, load_profiles_dir, profile_json_schema, validate_profile_dict
+from autofixer.core.receipts import ReceiptStore, finish_material, require_access, task_fingerprint
+from autofixer.core.security import contains_sensitive, is_forbidden_path, redact_text, redact_value, validate_source_text
+
+
+class TestProfilesAndSecurity(unittest.TestCase):
+    def test_example_profiles_load_cleanly(self):
+        root = Path(__file__).resolve().parents[2]
+        single = load_profile(root / "examples/profile.single-repo.toml")
+        multi = load_profile(root / "examples/profile.multi-repo.toml")
+        self.assertEqual(single.id, "sample-service")
+        self.assertEqual(tuple(single.repos), ("app",))
+        self.assertEqual(multi.id, "commerce-suite")
+        self.assertEqual(set(multi.repos), {"api", "web"})
+        self.assertEqual(multi.cross_repo.merge_order, ("api", "web"))
+        schema = profile_json_schema()
+        self.assertEqual(schema["properties"]["schema_version"]["const"], 1)
+
+    def test_profile_rejects_traversal_symlink_and_profile_inside_target_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo_dir = base / "repo"
+            repo_dir.mkdir()
+            inside_profile = repo_dir / "evil.toml"
+            inside_profile.write_text(
+                f"""
+schema_version = 1
+[project]
+id = "demo"
+[tracker]
+board_id = "b1"
+type = "github"
+[repos.main]
+path = "{repo_dir}"
+edit_paths = ["src/**"]
+""",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_profile(inside_profile)
+
+            link = base / "link.toml"
+            link.symlink_to(inside_profile)
+            with self.assertRaises(ValueError):
+                load_profile(link)
+
+            with self.assertRaises(ValueError):
+                validate_profile_dict(
+                    {
+                        "schema_version": 1,
+                        "project": {"id": "demo"},
+                        "tracker": {"board_id": "b1", "type": "github"},
+                        "repos": {"app": {"path": str(repo_dir), "edit_paths": ["../escape.py"]}},
+                    }
+                )
+
+    def test_profiles_dir_rejects_duplicate_project_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo_dir = base / "target"
+            repo_dir.mkdir()
+            pdir = base / "profiles"
+            pdir.mkdir()
+            body = f"""
+schema_version = 1
+[project]
+id = "dup"
+[tracker]
+board_id = "b1"
+type = "github"
+[repos.app]
+path = "{repo_dir}"
+edit_paths = ["src/**"]
+"""
+            (pdir / "a.toml").write_text(body, encoding="utf-8")
+            (pdir / "b.toml").write_text(body, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_profiles_dir(pdir)
+
+    def test_security_redacts_secrets_and_pii_while_preserving_hashes(self):
+        sha = "a" * 64
+        self.assertFalse(contains_sensitive(f"commit {sha} ok"))
+        self.assertTrue(contains_sensitive("Authorization: Bearer sk-1234567890abcdef"))
+        self.assertTrue(contains_sensitive("call +7 (999) 123-45-67"))
+        self.assertTrue(contains_sensitive("email user@example.com"))
+        self.assertTrue(contains_sensitive({"api_token": "plain"}))
+
+        redacted = redact_text("token=mysecret123 user@example.com +7 999 123-45-67")
+        self.assertNotIn("mysecret123", redacted)
+        self.assertNotIn("user@example.com", redacted)
+        self.assertNotIn("123-45-67", redacted)
+
+        nested = redact_value({"password": "xyz", "note": "Bearer ghp_1234567890abcdef1234"})
+        self.assertEqual(nested["password"], "[REDACTED]")
+        self.assertNotIn("ghp_", nested["note"])
+
+        with self.assertRaises(ValueError):
+            validate_source_text("api_key = 'secret123'")
+        self.assertTrue(is_forbidden_path(".git/config"))
+        self.assertTrue(is_forbidden_path("a/../b.py"))
+        self.assertTrue(is_forbidden_path("config/.env.prod"))
+        self.assertFalse(is_forbidden_path("src/app/service.py"))
+
+    def test_strict_json_and_receipts_quarantine(self):
+        with self.assertRaises(ValueError):
+            loads_strict('{"a": 1, "a": 2}')
+        with self.assertRaises(ValueError):
+            loads_strict('{"x": NaN}')
+        self.assertEqual(digest({"b": 1, "a": 2}), digest({"a": 2, "b": 1}))
+        self.assertEqual(canonical({"b": 1, "a": 2}), b'{"a":2,"b":1}')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ReceiptStore(Path(tmp) / "proj.json")
+            fp = task_fingerprint("Fix crash", "Null pointer", ["bug"])
+            store.write({"status": "claimed", "key": "PROJ-1", "fingerprint": fp, "bases": {"api": "a" * 40}})
+            loaded = store.read()
+            self.assertEqual(loaded["schema_version"], 2)
+            self.assertEqual(loaded["bases"]["api"], "a" * 40)
+
+            store.quarantine("PROJ-1", loaded, "base_changed")
+            self.assertTrue(store.is_quarantined("PROJ-1"))
+            self.assertTrue(store.release_quarantine("PROJ-1"))
+            self.assertFalse(store.is_quarantined("PROJ-1"))
+
+            mat = Path(tmp) / "mat"
+            finish_material(mat)
+            require_access(mat)
+
+
+if __name__ == "__main__":
+    unittest.main()

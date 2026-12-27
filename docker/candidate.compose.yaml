@@ -1,0 +1,20 @@
+# Strictly offline candidate verification container.
+# VPN and proxy settings MUST NEVER be attached here.
+services:
+  autofixer-candidate:
+    image: ${AUTOFIXER_CANDIDATE_IMAGE:-python:3.13-bookworm}
+    entrypoint: []
+    user: "65534:65534"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 256m
+    cpus: 1
+    ulimits:
+      cpu: 30
+      fsize: 4194304
+    working_dir: /tmp
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev,mode=1777

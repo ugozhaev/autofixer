@@ -1,0 +1,31 @@
+schema: spec-driven
+
+context: |
+  Project: autofixer — an open-source, universal autonomous multi-repo development and repair platform.
+  Repository policy:
+  - Public GitHub repository; zero internal company URLs, credentials, PII, or project-specific domain logic in code, tests, docs, or specs.
+  - All project profiles, credentials, VPN configs, and custom oracle plugins live strictly outside the autofixer repository.
+  - Code in English; user-facing summaries and communication in Russian.
+  Architecture constraints:
+  - Multi-repo project model: 1 project = N repositories (single repo is N=1); all file paths are addressed as <repo_alias>/<path>.
+  - Two-container security isolation: `author` container (network/optional VPN or proxy, no repo checkout, no tool execution) vs `candidate` container (strictly network_mode=none, no credentials, verification only).
+  - Target repositories cannot weaken trusted profiles, allowed edit paths, budgets, or verification gates.
+  - Local Git publication via commit-tree + update-ref (repair/<key>-v<version>) with two-phase multi-repo coordination; optional draft PR/MR only when explicitly enabled by project policy; never auto-merge or auto-deploy.
+  - Self-repair mode operates only on an isolated copy of autofixer, never auto-deploys, never restarts itself, and cannot weaken its own safety invariants or frozen test gate.
+  - Tracker-agnostic core (parallel polling across heterogeneous boards: Vibe, GitHub Issues, Forgejo/Gitea Issues, etc.) backed by internal lease coordination.
+  - Unified Service API (Command/Query) -> thin HTTP /api/v1 + OpenAPI 3.1 + SSE Control API -> built-in Web UI, optional Herdr desktop mod, messengers, and MCP server adapter.
+  - Zero-dependency default observability: structured JSON logs to stdout + SQLite (WAL) append-only journal/state; optional sinks for ClickHouse, OTLP (Langfuse/Phoenix/Grafana), and Sentry.
+  - All verification checks run in Docker (`bash check.sh ...`), not relying on host Python packages.
+  - Git mutations (git init, commit, push, merge) are executed only on explicit user instruction.
+
+rules:
+  proposal:
+    - Keep concise and grounded in agreed user requirements and existing codebase findings.
+    - Explicitly state what is deferred or out of scope for each phase.
+  specs:
+    - Group capabilities cleanly so each spec stays focused, testable, and reusable as a main spec.
+    - Include security invariants and failure/recovery scenarios as explicit requirements.
+  design:
+    - Cover exact package layout, module contracts, data/storage schemas, and migration/cleanup from the legacy prototype.
+  tasks:
+    - Organize tasks by verifiable delivery phases (Echelon 1 -> Echelon 2 -> Echelon 3) so tests stay green in Docker after each phase.

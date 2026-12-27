@@ -1,0 +1,29 @@
+# Isolated LLM provider runner. No repository checkout, no tool execution.
+# Candidate code always runs separately offline in docker/candidate.compose.yaml.
+services:
+  autofixer-author:
+    image: ${AUTOFIXER_IMAGE:-python:3.13-bookworm}
+    entrypoint: []
+    network_mode: bridge
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 96
+    mem_limit: 1g
+    cpus: 2
+    working_dir: /tmp
+    environment:
+      HUSKY: '0'
+      HOME: /tmp
+      CODEX_HOME: /tmp/.codex
+      DISABLE_AUTOUPDATER: '1'
+      HTTP_PROXY: ${AUTOFIXER_HTTP_PROXY:-}
+      HTTPS_PROXY: ${AUTOFIXER_HTTPS_PROXY:-}
+      ALL_PROXY: ${AUTOFIXER_ALL_PROXY:-}
+      NO_PROXY: ${AUTOFIXER_NO_PROXY:-localhost,127.0.0.1}
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev,mode=1777
+    volumes:
+      - ../autofixer/llm/author_entry.py:/opt/author_entry.py:ro
+      - ../autofixer/llm/providers.py:/opt/providers.py:ro
+      - ../autofixer/core/json_utils.py:/opt/json_utils.py:ro

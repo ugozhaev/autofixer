@@ -1,0 +1,44 @@
+# Tasks
+
+## 1. Echelon 1 — Clean Package Layout, Public Repo Hygiene & Core Primitives
+
+- [x] 1.1 Create `pyproject.toml`, `autofixer/` package skeleton, `docker/` compose layout (`author.compose.yaml`, `candidate.compose.yaml`, `vpn.compose.yaml`, `keeper.compose.yaml`, `test.compose.yaml`, `docker/keeper/`), and sanitized `examples/` (`profile.single-repo.toml`, `profile.multi-repo.toml`, `models.toml`, `execution.toml`); verify all Docker Compose files pass `docker compose -f <file> config -q`.
+- [x] 1.2 Implement `autofixer/core/security.py` (secret/PII detection & redaction), `autofixer/core/receipts.py` (atomic `fsync` + POSIX locks + versioned multi-repo receipt & quarantine), `autofixer/core/models.py`, and `autofixer/core/profiles.py` (versioned external multi-repo TOML loader, path-traversal/symlink rejection, JSON Schema export); verify unit tests in `tests/core/` pass in Docker.
+- [x] 1.3 Implement `autofixer/core/lease.py` (Lease protocol with local file/SQLite lease and Keeper backend) and `autofixer/core/budgets.py` (per-task, daily per-project/global limits, concurrency caps, and kill-switch state); verify lease contention, budget exhaustion, and kill-switch tests pass in Docker.
+- [x] 1.4 Implement `autofixer/observability/logging.py` (sanitized JSON logs to stdout), `autofixer/observability/store.py` (SQLite WAL schema for events, runs, budgets, fingerprints, approvals, idempotency, ideas), and `autofixer/observability/journal.py` (append-only journal + EventSink fan-out); verify crash-safe write, idempotent emit, and PII redaction tests pass in Docker.
+- [x] 1.5 Remove legacy single-project/internal files (`cases.py`, `repair_cases.py`, `reporting.py`, `vibe_client.py`, `journal.py`, `receipts.py`, `sensitive.py`, `worker/`, legacy root compose files, `infra/`), clean internal paths from `AGENTS.md`/`README.md`, update `check.sh`, and add an automated repository cleanliness test (`tests/test_repo_hygiene.py`) verifying zero internal URLs/paths or domain-specific symbols remain; verify `bash check.sh tests` passes in Docker.
+
+## 2. Echelon 1 — Multi-Repo VCS, Heterogeneous Trackers & Isolated LLM/VPN Layer
+
+- [ ] 2.1 Implement `autofixer/vcs/workspace.py` (coordinated multi-repo detached `--no-checkout` worktrees exporting `<repo_alias>/<path>` with base SHA pinning and integrity re-verification) and `autofixer/vcs/patch.py` (cross-repo path validation, unique-context replacement, unified diff builder); verify single-repo and 2-repo synthetic git tests pass in Docker.
+- [ ] 2.2 Implement `autofixer/vcs/publish.py` (two-phase `commit-tree` -> durable `publishing` receipt -> `update-ref` across N repos with crash recovery and quarantine on drift); verify partial-crash resume, base-drift quarantine, and ref-collision tests pass in Docker.
+- [ ] 2.3 Implement `autofixer/trackers/base.py`, `autofixer/trackers/poller.py` (concurrent multi-board polling with isolated error backoff), `autofixer/trackers/vibe.py` (configurable endpoint/auth, no hardcoded URLs), `autofixer/trackers/github_issues.py`, and `autofixer/trackers/forgejo_issues.py`; verify parallel polling, lease-backed claim on lockless boards, and retry tests pass in Docker.
+- [ ] 2.4 Implement `autofixer/llm/providers.py`, `autofixer/llm/author_entry.py`, `autofixer/llm/store.py`, `autofixer/llm/executor.py` (isolated `autofixer-author` container invocation + `proxy` and `vpn_sidecar` transport modes with fail-closed `preflight`), and `autofixer/llm/router.py` (per-project model policies, complexity tiering, escalation, separate stronger reviewer); verify mock-provider, schema-rejection, escalation, and fail-closed VPN preflight tests pass in Docker.
+
+## 3. Echelon 1 — Offline Candidate Runner, Core Bugfix Engine & Base Control API
+
+- [ ] 3.1 Implement `autofixer/runners/base.py` and `autofixer/runners/docker_runner.py` (offline `autofixer-candidate` container with `network_mode: none`, reproduction check before/after patch, per-repo regression commands, and optional cross-repo check); verify offline execution and network-isolation contract tests pass in Docker.
+- [ ] 3.2 Implement `autofixer/workflows/stages.py`, `autofixer/workflows/reviewer.py` (independent stronger-model review over unified multi-repo diff), and `autofixer/workflows/engine.py` (core `bugfix` workflow with budget enforcement, review feedback loop, and two-phase publish); verify end-to-end synthetic single-repo and multi-repo bugfix tests pass in Docker.
+- [ ] 3.3 Implement `autofixer/control/service.py` (typed Command/Query Service API with scopes `read`/`intake`/`control` and SQLite `idempotency_key` deduplication), `autofixer/control/http.py` (versioned `/api/v1/*`, auto-generated `/openapi.json`, `/api/v1/events` SSE stream), and `autofixer/cli.py` (`run`, `control`, `validate-profile`, `status`); verify API auth scopes, idempotency, OpenAPI schema, and SSE tests pass in Docker.
+
+## 4. Echelon 2 — Triage, Large-Repo Exploration, Features, PR/Rework, Runners, Monitors & Self-Repair
+
+- [ ] 4.1 Implement `autofixer/triage/classifier.py` (shared-board project routing, work-type classification `bug`/`feature`/`chore`/`research`/`needs_info`/`manual`, complexity estimation, low-confidence pause) and `autofixer/triage/formalizer.py`; verify high-confidence routing and ambiguous-pause tests pass in Docker.
+- [ ] 4.2 Implement `autofixer/workflows/explorer.py` (bounded read-only repo tree map and approved file fetcher for large repos) and extend `autofixer/workflows/engine.py` with `feature` (plan generation -> `awaiting_approval` HITL gate -> implementation), `chore`, and `research` workflows; verify exploration bounds, forbidden-path rejection, and feature approval gate tests pass in Docker.
+- [ ] 4.3 Implement `autofixer/vcs/hosting/` (`base.py`, `github.py`, `forgejo.py`, `bitbucket.py`) for policy-gated draft PR/MR creation with multi-repo cross-links and human rework comment ingestion; verify mock-API draft PR creation, no-auto-merge guarantee, and rework loop tests pass in Docker.
+- [ ] 4.4 Implement `autofixer/runners/plugin_runner.py` (external operator-supplied oracle plugin loader outside repo) and `autofixer/runners/remote_runner.py` (remote runner transport with strict verdict validation); verify external plugin and fake remote runner tests pass in Docker.
+- [ ] 4.5 Implement `autofixer/monitors/` (`base.py`, `dedup.py`, `intake.py`, and sources `file_tail`, `docker_logs`, `clickhouse_logs`, `sentry_issues`) with normalized fingerprinting, active/cooldown dedup, storm circuit breaker, PII redaction, and `auto`/`confirm` intake modes; verify dedup, storm-breaker, and sanitization tests pass in Docker.
+- [ ] 4.6 Implement `autofixer/workflows/self_repair.py` enforcing isolated-copy execution, frozen base security/test gate, and branch/draft-PR-only output (forbidding live self-mutation, self-restart, or gate weakening); verify self-repair guardrail tests pass in Docker.
+
+## 5. Echelon 3 — Embedded Web UI, Messengers, MCP Server, Herdr Mod & Optional Telemetry Sinks
+
+- [ ] 5.1 Implement embedded Web UI under `autofixer/control/web/` served by `autofixer control` over `/api/v1/*` and SSE (project/board status, live runs, budgets, quarantine, multi-repo diff viewer, pause/kill-switch, approve/reject controls); verify HTTP serving and API integration tests pass in Docker.
+- [ ] 5.2 Implement `autofixer/messengers/base.py` and `autofixer/messengers/telegram.py` with strict `allowed_user_ids`/`allowed_chat_ids` allowlist, status/pause/approval commands, idea inbox, and formalization to board tickets via `ControlService`; verify unauthorized-sender rejection and authorized command/intake tests pass in Docker.
+- [ ] 5.3 Implement `autofixer/control/mcp.py` (`autofixer mcp` stdio/HTTP MCP server exposing scoped Service API tools with JSON Schema) and create standalone optional `clients/herdr-mod/` (`gpui-kit` mod consuming `/api/v1/*` + README); verify MCP tool-call contract tests pass in Docker.
+- [ ] 5.4 Implement fail-safe optional telemetry sinks under `autofixer/observability/sinks/` (`clickhouse.py` configurable durable spool, `otlp.py` GenAI traces for self-hosted Langfuse v3 / Phoenix / Grafana metadata-only by default, and `sentry.py` scrubbed crash hook); verify sink failure isolation and payload sanitization tests pass in Docker.
+- [ ] 5.5 Update `README.md`, `AGENTS.md`, `STATE.md`, and `check.sh` with full usage/architecture documentation and run full end-to-end verification (`bash check.sh tests` + `docker compose config -q` across all `docker/*.compose.yaml` + repo-hygiene check); verify 100% pass in Docker.
+
+## Workflow follow-up
+
+- After implementation and verification of the change, run `openspec verify` and archive the change on user instruction.
+- Initialize local Git and perform the first clean commit/push to `https://github.com/ugozhaev/autofixer` only on explicit user instruction.
