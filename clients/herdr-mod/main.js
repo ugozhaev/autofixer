@@ -1,24 +1,9 @@
-// Optional standalone Herdr Desktop (gpui-kit) panel consuming Autofixer Control API (/api/v1/*).
+// Native Herdr Desktop (gpui-kit) panel consuming Autofixer Control API (/api/v1/*).
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, home, props, readTextFile, theme } from "herdr";
+import { checking, exec, props, theme } from "herdr";
 
 const DEFAULT_URL = "http://127.0.0.1:8420";
-
-function parseControlToken(text) {
-  if (!text) return "";
-  let control = "";
-  let read = "";
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (line.startsWith("AUTOFIXER_CONTROL_TOKEN=")) {
-      control = line.slice("AUTOFIXER_CONTROL_TOKEN=".length).trim();
-    } else if (line.startsWith("AUTOFIXER_READ_TOKEN=")) {
-      read = line.slice("AUTOFIXER_READ_TOKEN=".length).trim();
-    }
-  }
-  return control || read;
-}
 
 export default class AutofixerPanel extends View {
   constructor() {
@@ -28,50 +13,49 @@ export default class AutofixerPanel extends View {
     this.events = [];
     this.approvals = [];
     this.error = null;
-    this.token = "";
     this.loading = false;
-    this._timer = null;
-    if (!checking()) {
-      this.bootstrap();
-    }
+    this._loopTask = null;
+    this._actionTask = null;
   }
 
   baseUrl() {
     return (props()?.url || DEFAULT_URL).replace(/\/$/, "");
   }
 
-  async bootstrap() {
-    const pToken = props()?.token;
-    if (pToken) {
-      this.token = String(pToken);
-    } else {
-      try {
-        const envText = await readTextFile(`${home()}/.config/autofixer/control.env`);
-        this.token = parseControlToken(envText);
-      } catch (_) {}
-    }
-    await this.refresh();
-    this._timer = setInterval(() => {
-      this.refresh();
-    }, 10000);
+  init(_p, cx) {
+    if (checking()) return;
+    this._loopTask = cx.spawn(async (taskCx) => {
+      while (true) {
+        await this.refresh(taskCx);
+        await taskCx.sleep(10000);
+      }
+    });
   }
 
   async api(path, method = "GET", body = null) {
-    const headers = { Authorization: `Bearer ${this.token}` };
-    if (body !== null) headers["Content-Type"] = "application/json";
-    if (method === "POST") headers["Idempotency-Key"] = `herdr-${Date.now()}`;
-    const res = await fetch(`${this.baseUrl()}${path}`, {
-      method,
-      headers,
-      body: body !== null ? JSON.stringify(body) : undefined,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+    const url = `${this.baseUrl()}${path}`;
+    const bodyJson = body !== null ? JSON.stringify(body) : "";
+    const script =
+      'set -e; ' +
+      'if [ -f "$HOME/.config/autofixer/control.env" ]; then . "$HOME/.config/autofixer/control.env"; fi; ' +
+      'TOK="${AUTOFIXER_CONTROL_TOKEN:-${AUTOFIXER_READ_TOKEN:-}}"; ' +
+      'METHOD="$1"; URL="$2"; BODY="$3"; ' +
+      'if [ "$METHOD" = "POST" ]; then ' +
+      '  IDEM="herdr-$(date +%s%N)"; ' +
+      '  exec curl -fsS --max-time 8 -X POST -H "Authorization: Bearer $TOK" -H "Content-Type: application/json" -H "Idempotency-Key: $IDEM" --data "$BODY" "$URL"; ' +
+      'else ' +
+      '  exec curl -fsS --max-time 8 -H "Authorization: Bearer $TOK" "$URL"; ' +
+      'fi';
+    const res = await exec("sh", ["-c", script, "autofixer-herdr", method, url, bodyJson], { timeout: 12000 });
+    if (res.code !== 0) {
+      throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim().slice(0, 120));
+    }
+    return JSON.parse(res.stdout);
   }
 
-  async refresh() {
+  async refresh(cx) {
     this.loading = true;
-    this.notify();
+    cx.notify();
     try {
       const [status, runsData, ap, ev] = await Promise.all([
         this.api("/api/v1/status"),
@@ -88,21 +72,23 @@ export default class AutofixerPanel extends View {
       this.error = String(err);
     } finally {
       this.loading = false;
-      this.notify();
+      cx.notify();
     }
   }
 
-  async postAndRefresh(path, body = {}) {
-    try {
-      await this.api(path, "POST", body);
-      await this.refresh();
-    } catch (err) {
-      this.error = String(err);
-      this.notify();
-    }
+  triggerAction(cx, path, body = {}) {
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        await this.api(path, "POST", body);
+        await this.refresh(taskCx);
+      } catch (err) {
+        this.error = String(err);
+        taskCx.notify();
+      }
+    });
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     const paused = Boolean(this.status?.budgets?.global_paused);
     const cost = Number(this.status?.budgets?.global_daily_cost_usd ?? 0).toFixed(3);
@@ -134,13 +120,24 @@ export default class AutofixerPanel extends View {
           .items_center()
           .child(div().text_size(14).child(`Autofixer · ${paused ? "PAUSED" : "ACTIVE"} · $${cost}`))
           .child(div().flex_1())
-          .child(btn("af-refresh", this.loading ? "..." : "Refresh", () => this.refresh()))
-          .child(btn("af-poll", "Poll", () => this.postAndRefresh("/api/v1/control/poll")))
+          .child(
+            btn("af-refresh", this.loading ? "..." : "Refresh", (_ev, clickCx) => {
+              this._actionTask = clickCx.spawn(async (taskCx) => {
+                await this.refresh(taskCx);
+              });
+            })
+          )
+          .child(btn("af-poll", "Poll", (_ev, clickCx) => this.triggerAction(clickCx, "/api/v1/control/poll")))
           .child(
             btn(
               "af-toggle-pause",
               paused ? "Resume" : "Pause",
-              () => this.postAndRefresh(paused ? "/api/v1/control/resume" : "/api/v1/control/pause", { reason: "herdr" }),
+              (_ev, clickCx) =>
+                this.triggerAction(
+                  clickCx,
+                  paused ? "/api/v1/control/resume" : "/api/v1/control/pause",
+                  { reason: "herdr" }
+                ),
               !paused
             )
           )
@@ -172,7 +169,7 @@ export default class AutofixerPanel extends View {
           .gap(4)
           .child(div().text_size(11).text_color(t.muted).child(`Recent Runs (${this.runs.length})`))
           .children(
-            this.runs.map((r) =>
+            this.runs.slice(0, 6).map((r) =>
               h_flex()
                 .gap(8)
                 .px(8)
@@ -182,7 +179,7 @@ export default class AutofixerPanel extends View {
                 .child(div().text_size(11.5).child(`${r.project_id}/${r.task_key}`))
                 .child(div().text_size(11).text_color(t.muted).child(`[${r.status}]`))
                 .child(div().flex_1())
-                .child(div().text_size(11).text_color(t.muted).child(r.branch || ""))
+                .child(div().text_size(11).text_color(t.muted).child(r.branch || `$${Number(r.cost_usd || 0).toFixed(2)}`))
             )
           )
       )
@@ -218,8 +215,19 @@ export default class AutofixerPanel extends View {
                 .bg(t.raised)
                 .child(div().text_size(12).child(`${ap.project_id}: ${ap.kind}`))
                 .child(div().flex_1())
-                .child(btn(`ap-ok-${ap.approval_id}`, "Approve", () => this.postAndRefresh(`/api/v1/approvals/${ap.approval_id}/approve`)))
-                .child(btn(`ap-no-${ap.approval_id}`, "Reject", () => this.postAndRefresh(`/api/v1/approvals/${ap.approval_id}/reject`), true))
+                .child(
+                  btn(`ap-ok-${ap.approval_id}`, "Approve", (_ev, clickCx) =>
+                    this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/approve`)
+                  )
+                )
+                .child(
+                  btn(
+                    `ap-no-${ap.approval_id}`,
+                    "Reject",
+                    (_ev, clickCx) => this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/reject`),
+                    true
+                  )
+                )
             )
           )
       );
