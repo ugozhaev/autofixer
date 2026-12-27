@@ -2,24 +2,23 @@
 
 ## Назначение
 
-Универсальная открытая мульти-репо платформа автономной разработки и автопочинки (`https://github.com/ugozhaev/autofixer`). Ядро не содержит доменной логики, внутренних URL или секретов; все рабочие профили, ключи, VPN-конфиги и оракулы подключаются снаружи.
+Универсальная открытая мульти-репо платформа автономной разработки и автопочинки (`https://github.com/ugozhaev/autofixer`). Ядро не содержит доменной логики, внутренних URL или секретов; все рабочие профили, ключи, VPN-конфиги и оракулы подключаются снаружи (`~/.config/autofixer/`).
 
 ## Текущий этап
 
-**Реализованы все 3 эшелона OpenSpec change `autofixer-platform` (23/23 задач), все изменения запушены в `https://github.com/ugozhaev/autofixer` (`main`), проверки в Docker (`bash check.sh all`) зелёные (`33/33 OK` + 5/5 compose-файлов + repo-hygiene).**
+**Все 3 эшелона `autofixer-platform` реализованы (`23/23` задач OpenSpec) и проверены вживую на первом внешнем проекте. Встроенная веб-панель (`autofixer-control.service`) и воркер (`autofixer-worker.timer`) работают на dev-сервере; все изменения запушены в `main`.**
 
-### Что реализовано
+### Что проверено
 
-- **Эшелон 1 (ядро):** чистый пакет `autofixer/`, мульти-репо профили (`core/profiles.py`, JSON Schema), санитайз секретов/ПДн (`core/security.py`), квитанции/карантин (`core/receipts.py`), локальный/Keeper `lease`, бюджеты и kill-switch (`core/budgets.py`), SQLite WAL журнал и JSON-логи (`observability/`), координированный мульти-репо VCS + двухфазная публикация с восстановлением (`vcs/`), параллельный опрос досок Vibe/GitHub/Forgejo (`trackers/`), роутинг и эскалация моделей + раздельный сильный ревьюер + штатный VPN (`proxy` / `vpn_sidecar`, fail-closed `preflight`) (`llm/`), офлайн `candidate` runner (`runners/`), багфикс-движок (`workflows/`), Service API + HTTP `/api/v1` + OpenAPI 3.1 + SSE (`control/`), CLI (`cli.py`).
-- **Эшелон 2 (интеллект и процессы):** автоклассификатор проектов/типов/сложности и формализатор (`triage/`), ограниченная read-only навигация по большим репо (`workflows/explorer.py`), пайплайны `feature` (с HITL-одобрением плана), `chore`, `research`, `self-repair` (`workflows/self_repair.py`), draft PR/MR + rework для GitHub/Forgejo/Bitbucket (`vcs/hosting/`), внешние плагины-оракулы и удалённый runner (`runners/`), мониторинг логов (`monitors/` — `file_tail`, `docker_logs`, `clickhouse_logs`, `sentry_issues`, дедупликация, анти-шторм, санитайз).
-- **Эшелон 3 (интерфейсы и телеметрия):** встроенный Web UI (`control/web/`), Telegram-шлюз с whitelist и инбоксом идей (`messengers/`), MCP-сервер (`control/mcp.py`), опциональный клиент-мод `clients/herdr-mod/`, fail-safe синки (`observability/sinks/` — ClickHouse со спулом, OTLP для Langfuse v3/Phoenix/Grafana, Sentry).
-
-### Что проверено vs не запускалось вживую
-
-- **Проверено в Docker (`bash check.sh all`):** 33/33 unit/integration тестов на синтетических мульти-репо Git, SQLite WAL, HTTP/SSE, MCP, Telegram, мониторах, синках и `test_repo_hygiene.py`; валидация всех 5 `docker/*.compose.yaml`; CLI `validate-profile` в Docker.
-- **Не запускалось вживую:** боевые вызовы реальных LLM-провайдеров через `autofixer-author` / `autofixer-vpn`, живой опрос боевой доски Vibe/GitHub/Forgejo, реальный Telegram Bot API и `herdr-app check` на хосте.
+- **Docker suite (`bash check.sh all`):** `34/34 OK`, 5/5 `docker/*.compose.yaml` валидны, `test_repo_hygiene.py` подтверждает 0 внутренних URL/секретов в публичном репо.
+- **Живой контур на внешнем профиле (через `~/.config/autofixer/`):**
+  - Внешняя доска Vibe (MCP-over-HTTP + SSE) — живой опрос через `autofixer run --once`, `autofixer-worker.timer` и `POST /api/v1/control/poll` (`200 OK`).
+  - VPN/proxy `preflight` и контейнер `autofixer-author` — живые пробы `codex-cli 0.180.0` и `claude 2.1.312` (`OK`).
+  - Офлайн `DockerCandidateRunner` (`autofixer-candidate`, `network_mode: none`) — живой экспорт approved-файлов и прогон 59 тестов целевого проекта офлайн (`OK`).
+  - Веб-пульт `autofixer-control.service` на `:8420` — проверены `GET /`, `/openapi.json`, `/api/v1/status`, `/api/v1/control/poll`, `/api/v1/events/recent` и доступность по Tailscale.
+- **Не проверялось вживую:** реальное исправление боевой задачи end-to-end (очередь сейчас `pending: 0`), реальный Telegram Bot API и `herdr-app check` на хосте.
 
 ### Следующий шаг
 
-1. Выполнить `openspec archive` для `autofixer-platform` (синхронизировать главные спецификации в `openspec/specs/`), если ревью плана/кода устраивает.
-2. Подключить первый внешний профиль реального проекта (вне репо) и прогнать живой smoke-тест с реальным `autofixer-author` (через `proxy` или `vpn_sidecar`) и доской в read-only режиме.
+1. При появлении первой задачи в `TO DO` наблюдать первый боевой end-to-end цикл починки и ревью (или создать тестовую карточку для сквозной проверки).
+2. По команде архивировать OpenSpec change `autofixer-platform` (`openspec archive`) и подключить следующие внешние проекты в `~/.config/autofixer/profiles/`.
