@@ -42,7 +42,10 @@ class ClickHouseSink:
         self._http_post = http_post
 
     def _deliver(self, row: dict[str, Any]) -> None:
-        payload = f"INSERT INTO {self.database}.{self.table} FORMAT JSONEachRow\n".encode("utf-8") + canonical(row)
+        encoded = dict(row)
+        if isinstance(encoded.get("details"), (dict, list)):
+            encoded["details"] = json.dumps(encoded["details"], ensure_ascii=False, sort_keys=True)
+        payload = f"INSERT INTO {self.database}.{self.table} FORMAT JSONEachRow\n".encode("utf-8") + canonical(encoded)
         if self._http_post is not None:
             self._http_post(self.url, payload, dict(self.headers))
             return
