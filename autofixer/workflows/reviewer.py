@@ -131,7 +131,7 @@ class IndependentReviewer:
                             workspace_dir=review_dir,
                             mode="review",
                             mcp_servers=profile.mcp_servers,
-                            timeout_s=300,
+                            timeout_s=600,
                         )
                         res, cost = self.router.invoke(
                             project_id=profile.id,

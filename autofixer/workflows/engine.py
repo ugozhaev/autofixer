@@ -516,7 +516,7 @@ class WorkflowEngine:
                                                 seed_overlay=step_patch.files_by_repo if step_patch is not None else None,
                                                 investigation=phase1_investigation,
                                                 active_subtask=sub_label,
-                                                timeout_s=240,
+                                                timeout_s=900,
                                             )
                                             total_tokens += tok_c
                                             total_cost += cost_c

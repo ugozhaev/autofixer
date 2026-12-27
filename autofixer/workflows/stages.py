@@ -383,7 +383,7 @@ class StageController:
                 workspace_dir=work_dir,
                 mode="review",
                 mcp_servers=profile.mcp_servers,
-                timeout_s=300,
+                timeout_s=600,
             )
             res, cost = self.router.invoke(
                 project_id=profile.id,
@@ -431,7 +431,7 @@ class StageController:
         seed_overlay: dict[str, dict[str, str]] | None = None,
         investigation: dict[str, Any] | None = None,
         active_subtask: str = "",
-        timeout_s: int = 420,
+        timeout_s: int = 1200,
     ) -> tuple[PatchSet, int, float, str, dict[str, Any]]:
         """Run an isolated agentic coding session over a sanitized multi-repo copy and diff edits on the host."""
         tier = self.router.select_executor_tier(profile.models, complexity, attempt)

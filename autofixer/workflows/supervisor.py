@@ -116,7 +116,7 @@ class SupervisorEngine:
         self,
         *,
         apply: bool = False,
-        stale_run_minutes: int = 20,
+        stale_run_minutes: int = 45,
         failure_threshold: int = 2,
         lookback_hours: int = 24,
         max_self_repair_per_day: int = 3,
