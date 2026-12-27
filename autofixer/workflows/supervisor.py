@@ -73,6 +73,7 @@ class SupervisorEngine:
         notify_merge_fn: Callable[[str, str], None] | None = None,
         investigator: IncidentInvestigator | None = None,
         is_run_active_fn: Callable[[dict[str, Any]], bool] | None = None,
+        hosting_factory: Callable[[str], Any] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -85,6 +86,7 @@ class SupervisorEngine:
         self.notify_merge_fn = notify_merge_fn
         self.investigator = investigator
         self.is_run_active_fn = is_run_active_fn
+        self.hosting_factory = hosting_factory
 
     def _invoke_intake(
         self,
@@ -474,40 +476,127 @@ class SupervisorEngine:
                 )
                 self._notify_once(flag, msg, apply=True)
 
-        # 3. Unblock waiting tasks once their blocker ticket reaches a Done status or all blocker PRs are merged.
+        # 3. Unblock waiting tasks once their blocker ticket/PR resolves.
+        merged_prs_by_task: dict[tuple[str, str], dict[str, str]] = {}
+        for run in self.store.list_runs(limit=100):
+            if run.get("status") == "merged" and run.get("project_id") and run.get("task_key"):
+                pair = (str(run["project_id"]), str(run["task_key"]))
+                if pair not in merged_prs_by_task and isinstance(run.get("pr_urls"), dict):
+                    merged_prs_by_task[pair] = dict(run["pr_urls"])
+
         for dep in self.store.list_dependencies(status="waiting"):
             pid = str(dep["project_id"])
             prof = self.profiles.get(pid)
             tracker = self.trackers_by_board.get(str(dep["board_id"]))
             if prof is None or tracker is None:
                 continue
-            try:
-                blocker = tracker.get_task(str(dep["blocker_key"]))
-            except Exception as exc:
-                report["errors"].append(f"dep_check:{dep['blocker_key']}: {redact_text(str(exc))}")
+            reason = str(dep.get("reason") or "")
+            blocker_raw = str(dep.get("blocker_key") or "")
+
+            # 3a. External open PR dependency: poll PR status via hosting_factory.
+            if reason == "covered_by_open_pr" and blocker_raw.startswith("pr:"):
+                if self.hosting_factory is None:
+                    continue
+                spec_part, _, pr_url = blocker_raw.partition("|")
+                parts = spec_part.split(":")
+                repo_alias = parts[1] if len(parts) >= 3 else ""
+                repo_cfg = prof.repos.get(repo_alias)
+                if repo_cfg is None or not repo_cfg.delivery.provider or not pr_url:
+                    continue
+                try:
+                    provider = self.hosting_factory(repo_cfg.delivery.provider)
+                    pr_st = provider.get_pr_status(repo_cfg=repo_cfg, pr_url=pr_url)
+                except Exception as exc:
+                    report["errors"].append(f"ext_pr_check:{blocker_raw}: {redact_text(str(exc))[:180]}")
+                    continue
+                pr_state = (pr_st.state or "").strip().lower()
+                if not pr_st.merged and pr_state not in ("closed", "declined", "superseded"):
+                    continue
+                target_col = prof.tracker.review if pr_st.merged else prof.tracker.todo
+                comment_txt = (
+                    f"Внешний PR {repo_alias} #{pr_st.number} смерджен ({pr_url}); перевожу {dep['blocked_key']} в «{target_col}» для проверки."
+                    if pr_st.merged
+                    else f"Внешний PR {repo_alias} #{pr_st.number} закрыт без мерджа ({pr_url}, статус: {pr_state}); возвращаю {dep['blocked_key']} в «{target_col}»."
+                )
+                entry = {
+                    "dep_id": dep["dep_id"],
+                    "project_id": pid,
+                    "blocked_key": dep["blocked_key"],
+                    "blocker_key": blocker_raw,
+                    "blocker_status": "merged" if pr_st.merged else pr_state,
+                    "moved_to": target_col,
+                }
+                if apply:
+                    try:
+                        blocked = tracker.get_task(str(dep["blocked_key"]))
+                        tracker.post_comment(
+                            blocked.key,
+                            comment_txt,
+                            idempotency_key=f"supervisor-extpr-comment-{dep['dep_id']}-{entry['blocker_status']}",
+                        )
+                        if blocked.status.strip().lower() != target_col.strip().lower():
+                            tracker.transition(
+                                blocked,
+                                target_col,
+                                idempotency_key=f"supervisor-extpr-move-{dep['dep_id']}-{entry['blocker_status']}",
+                            )
+                        self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                        self.journal.emit(
+                            str(uuid4()),
+                            "supervisor_unblock",
+                            "confirmed",
+                            entry,
+                            project_id=pid,
+                            task_key=blocked.key,
+                        )
+                    except Exception as exc:
+                        report["errors"].append(f"ext_pr_unblock:{dep['blocked_key']}: {redact_text(str(exc))[:180]}")
+                        continue
+                report["unblocked_tasks"].append(entry)
                 continue
-            blocker_merged = (pid, str(dep["blocker_key"])) in merged_task_keys
+
+            # 3b. Internal blocker ticket (mcp_capability_needed -> todo; duplicate_of -> review).
+            try:
+                blocker = tracker.get_task(blocker_raw)
+            except Exception as exc:
+                report["errors"].append(f"dep_check:{blocker_raw}: {redact_text(str(exc))}")
+                continue
+            blocker_merged = (pid, blocker_raw) in merged_task_keys
             if blocker.status.strip().lower() not in DONE_STATUSES and not blocker_merged:
                 continue
+            is_dup = reason == "duplicate_of"
+            target_col = prof.tracker.review if is_dup else prof.tracker.todo
+            pr_map = merged_prs_by_task.get((pid, blocker_raw), {})
+            pr_suffix = (
+                "\n" + "\n".join(f"- {a}: {u}" for a, u in sorted(pr_map.items()))
+                if pr_map
+                else ""
+            )
+            comment_txt = (
+                f"Общее исправление по связанной задаче {blocker.key} смерджено{pr_suffix}\nПеревожу {dep['blocked_key']} в «{target_col}» для проверки."
+                if is_dup
+                else f"Blocker {blocker.key} is now {blocker.status}; returning {dep['blocked_key']} to {target_col} for retry."
+            )
             entry = {
                 "dep_id": dep["dep_id"],
                 "project_id": pid,
                 "blocked_key": dep["blocked_key"],
-                "blocker_key": dep["blocker_key"],
-                "blocker_status": blocker.status,
+                "blocker_key": blocker_raw,
+                "blocker_status": "merged" if blocker_merged else blocker.status,
+                "moved_to": target_col,
             }
             if apply:
                 try:
                     blocked = tracker.get_task(str(dep["blocked_key"]))
                     tracker.post_comment(
                         blocked.key,
-                        f"Blocker {blocker.key} is now {blocker.status}; returning {blocked.key} to {prof.tracker.todo} for retry.",
+                        comment_txt,
                         idempotency_key=f"supervisor-unblock-comment-{dep['dep_id']}",
                     )
-                    if blocked.status.strip().lower() != prof.tracker.todo.strip().lower():
+                    if blocked.status.strip().lower() != target_col.strip().lower():
                         tracker.transition(
                             blocked,
-                            prof.tracker.todo,
+                            target_col,
                             idempotency_key=f"supervisor-unblock-move-{dep['dep_id']}",
                         )
                     self.store.mark_dependency_unblocked(str(dep["dep_id"]))

@@ -19,6 +19,7 @@ from ..llm.router import ModelRouter
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..runners.base import VerificationRunner
+from ..vcs.hosting.base import OpenPR, collect_open_prs, find_open_pr_file_overlaps
 from ..vcs.publish import PublishResult, check_patch_merge_conflicts, publish_multi_repo
 from ..vcs.workspace import open_multi_repo_workspace
 from .auditor import TicketAuditor, compute_effective_complexity, find_risk_paths
@@ -88,6 +89,7 @@ class WorkflowEngine:
         can_publish: Callable[[], bool] | None = None,
         approved_plan: dict[str, Any] | None = None,
         is_backlog: bool = False,
+        tracker: Any | None = None,
     ) -> WorkflowOutcome:
         base_run_id = str(uuid5(NAMESPACE_URL, f"autofixer/{profile.id}/{task.board_id}/{task.key}/{task.version}"))
         existing_run = self.store.get_run(base_run_id)
@@ -165,6 +167,80 @@ class WorkflowEngine:
         risk_approved = (approved_plan is not None) or ("risk_path" in prior_approved)
         audit_approved = (approved_plan is not None) or ("audit_confirm" in prior_approved)
         plan_policy_approved = "plan_review_rejected" in prior_approved
+        open_pr_approved = (
+            ("covered_by_open_pr" in prior_approved)
+            or ("open_pr_overlap" in prior_approved)
+            or ("duplicate_of" in prior_approved)
+        )
+        open_prs: list[OpenPR] = collect_open_prs(profile, self.hosting_factory, exclude_task_key=task.key)
+        open_prs_prompt = [pr.to_prompt_dict() for pr in open_prs]
+        related_tasks = self.store.list_active_project_tasks(profile.id, exclude_task_key=task.key, limit=25)
+        related_by_key = {str(t["task_key"]).upper(): t for t in related_tasks}
+        covered_duplicate_tasks: list[str] = []
+
+        def _pause_dedup(
+            *,
+            kind: str,
+            summary: str,
+            payload: dict[str, Any],
+            blocker_key: str = "",
+            dep_reason: str = "",
+            attempt_num: int = 0,
+        ) -> WorkflowOutcome:
+            if blocker_key and dep_reason:
+                self.store.add_dependency(
+                    project_id=profile.id,
+                    board_id=task.board_id,
+                    blocked_key=task.key,
+                    blocker_key=blocker_key,
+                    reason=dep_reason,
+                )
+            approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/{kind}"))
+            self.store.create_approval(
+                approval_id,
+                run_id,
+                profile.id,
+                kind,
+                {
+                    "task_key": task.key,
+                    "task_title": redact_text(task.title),
+                    **payload,
+                },
+            )
+            self.journal.emit(
+                run_id,
+                "dedup",
+                "paused",
+                {"kind": kind, "approval_id": approval_id, "blocker_key": blocker_key, "summary": summary[:240]},
+                project_id=profile.id,
+                run_id=run_id,
+                task_key=task.key,
+                task_version=task.version,
+                attempt=attempt_num,
+            )
+            self.store.upsert_run(
+                run_id=run_id,
+                project_id=profile.id,
+                board_id=task.board_id,
+                task_key=task.key,
+                task_version=task.version,
+                work_type=work_type,
+                complexity=complexity,
+                status="awaiting_approval",
+                summary=summary,
+                tokens_used=total_tokens,
+                cost_usd=total_cost,
+                is_backlog=is_backlog,
+            )
+            return WorkflowOutcome(
+                run_id=run_id,
+                status="awaiting_approval",
+                summary=summary,
+                attempts=attempt_num,
+                approval_id=approval_id,
+                tokens_used=total_tokens,
+                cost_usd=total_cost,
+            )
 
         try:
             with self.budgets.acquire_slot(profile.id, profile.max_concurrency):
@@ -364,6 +440,8 @@ class WorkflowEngine:
                                 workspace=ws,
                                 run_id=run_id,
                                 task=working_task,
+                                open_prs=open_prs_prompt or None,
+                                related_tasks=related_tasks or None,
                             )
                             total_tokens += tok_i
                             total_cost += cost_i
@@ -384,6 +462,81 @@ class WorkflowEngine:
                                 attempt=0,
                             )
 
+                            # Check if Phase 1 detected an open unmerged PR already solving this task.
+                            cov_pr = phase1_investigation.get("covered_by_open_pr")
+                            if isinstance(cov_pr, dict) and not open_pr_approved:
+                                cov_repo = str(cov_pr.get("repo") or "").strip()
+                                cov_num = int(cov_pr.get("number") or 0)
+                                cov_url = str(cov_pr.get("url") or "").strip()
+                                matched_pr = next(
+                                    (p for p in open_prs if p.repo_alias == cov_repo and p.number == cov_num),
+                                    None,
+                                )
+                                if matched_pr is not None and not cov_url:
+                                    cov_url = matched_pr.url
+                                if cov_repo and cov_num > 0 and cov_url:
+                                    cov_reason = redact_text(str(cov_pr.get("reason") or "")).strip()
+                                    summary = (
+                                        f"Задача уже решается в открытом неслитом PR {cov_repo} #{cov_num}: {cov_url}"
+                                        + (f" — {cov_reason}" if cov_reason else "")
+                                    )
+                                    return _pause_dedup(
+                                        kind="covered_by_open_pr",
+                                        summary=summary,
+                                        payload={
+                                            "pr_repo": cov_repo,
+                                            "pr_number": cov_num,
+                                            "pr_url": cov_url,
+                                            "reason": cov_reason,
+                                        },
+                                        blocker_key=f"pr:{cov_repo}:{cov_num}|{cov_url}",
+                                        dep_reason="covered_by_open_pr",
+                                    )
+
+                            # Check duplicate sibling tasks in the same project.
+                            raw_dups = [
+                                str(k).strip()
+                                for k in (phase1_investigation.get("duplicate_of_tasks") or [])
+                                if str(k).strip() and str(k).strip().lower() != task.key.lower()
+                            ]
+                            matched_siblings = [
+                                related_by_key[k.upper()]
+                                for k in raw_dups
+                                if k.upper() in related_by_key
+                            ]
+                            in_flight_sibling = next(
+                                (s for s in matched_siblings if s.get("status") in ("running", "published")),
+                                None,
+                            )
+                            if in_flight_sibling is not None and not open_pr_approved:
+                                sib_key = str(in_flight_sibling["task_key"])
+                                sib_prs = in_flight_sibling.get("pr_urls") or {}
+                                pr_hint = (
+                                    " (" + ", ".join(f"{a}: {u}" for a, u in sorted(sib_prs.items())) + ")"
+                                    if isinstance(sib_prs, dict) and sib_prs
+                                    else ""
+                                )
+                                summary = (
+                                    f"Дубль задачи {sib_key} (статус: {in_flight_sibling.get('status')})"
+                                    f"{pr_hint}. Ожидает завершения/мерджа общего исправления."
+                                )
+                                return _pause_dedup(
+                                    kind="duplicate_of",
+                                    summary=summary,
+                                    payload={
+                                        "primary_task_key": sib_key,
+                                        "primary_status": in_flight_sibling.get("status", ""),
+                                        "primary_pr_urls": sib_prs,
+                                    },
+                                    blocker_key=sib_key,
+                                    dep_reason="duplicate_of",
+                                )
+                            covered_duplicate_tasks = [
+                                str(s["task_key"])
+                                for s in matched_siblings
+                                if s.get("status") not in ("merged",)
+                            ]
+
                             # Independent pre-edit plan review (with at most 1 bounded revision cycle).
                             for plan_rev_round in range(2):
                                 try:
@@ -392,6 +545,8 @@ class WorkflowEngine:
                                         run_id=run_id,
                                         task=working_task,
                                         investigation=phase1_investigation,
+                                        open_prs=open_prs_prompt or None,
+                                        related_tasks=related_tasks or None,
                                     )
                                     total_tokens += plan_verdict.tokens
                                     total_cost += plan_verdict.cost_usd
@@ -478,6 +633,8 @@ class WorkflowEngine:
                                         run_id=run_id,
                                         task=working_task,
                                         plan_feedback=feedback_items,
+                                        open_prs=open_prs_prompt or None,
+                                        related_tasks=related_tasks or None,
                                     )
                                     total_tokens += tok_i2
                                     total_cost += cost_i2
@@ -504,6 +661,37 @@ class WorkflowEngine:
                                     phase1_investigation = dict(phase1_investigation)
                                     phase1_investigation["plan_review_notes"] = list(plan_verdict.findings)
                                 break
+                            # Deterministic file-overlap gate against open external PRs before Phase 2 edits.
+                            if open_prs and not open_pr_approved and isinstance(phase1_investigation, dict):
+                                target_by_repo: dict[str, list[str]] = {}
+                                for qpath in phase1_investigation.get("target_files") or []:
+                                    raw_qp = str(qpath).strip().lstrip("/")
+                                    if "/" in raw_qp:
+                                        r_alias, r_rel = raw_qp.split("/", 1)
+                                        if r_alias in profile.repos and r_rel:
+                                            target_by_repo.setdefault(r_alias, []).append(r_rel)
+                                overlaps = find_open_pr_file_overlaps(profile, open_prs, target_by_repo, self.hosting_factory)
+                                if overlaps:
+                                    ov_pr, common_files = overlaps[0]
+                                    summary = (
+                                        f"Планируемые правки пересекаются с открытым PR {ov_pr.repo_alias} #{ov_pr.number} "
+                                        f"({ov_pr.author or 'разработчик'}, ветка {ov_pr.source_branch}): {ov_pr.url} "
+                                        f"— общие файлы: {', '.join(common_files[:8])}"
+                                    )
+                                    return _pause_dedup(
+                                        kind="open_pr_overlap",
+                                        summary=summary,
+                                        payload={
+                                            "pr_repo": ov_pr.repo_alias,
+                                            "pr_number": ov_pr.number,
+                                            "pr_url": ov_pr.url,
+                                            "pr_branch": ov_pr.source_branch,
+                                            "pr_author": ov_pr.author,
+                                            "overlapping_files": common_files[:20],
+                                        },
+                                        blocker_key=f"pr:{ov_pr.repo_alias}:{ov_pr.number}|{ov_pr.url}",
+                                        dep_reason="covered_by_open_pr",
+                                    )
                         except MissingMcpCapabilitiesError as exc:
                             total_tokens += exc.tokens
                             total_cost += exc.cost_usd
@@ -941,6 +1129,37 @@ class WorkflowEngine:
                             )
                             continue
 
+                        # Deterministic file-overlap gate against open external PRs before publishing.
+                        if open_prs and not open_pr_approved:
+                            patch_by_repo = {
+                                alias: sorted(files.keys())
+                                for alias, files in patch.files_by_repo.items()
+                                if files
+                            }
+                            pub_overlaps = find_open_pr_file_overlaps(profile, open_prs, patch_by_repo, self.hosting_factory)
+                            if pub_overlaps:
+                                ov_pr, common_files = pub_overlaps[0]
+                                summary = (
+                                    f"Патч пересекается с открытым PR {ov_pr.repo_alias} #{ov_pr.number} "
+                                    f"({ov_pr.author or 'разработчик'}, ветка {ov_pr.source_branch}): {ov_pr.url} "
+                                    f"— общие файлы: {', '.join(common_files[:8])}"
+                                )
+                                return _pause_dedup(
+                                    kind="open_pr_overlap",
+                                    summary=summary,
+                                    payload={
+                                        "pr_repo": ov_pr.repo_alias,
+                                        "pr_number": ov_pr.number,
+                                        "pr_url": ov_pr.url,
+                                        "pr_branch": ov_pr.source_branch,
+                                        "pr_author": ov_pr.author,
+                                        "overlapping_files": common_files[:20],
+                                    },
+                                    blocker_key=f"pr:{ov_pr.repo_alias}:{ov_pr.number}|{ov_pr.url}",
+                                    dep_reason="covered_by_open_pr",
+                                    attempt_num=attempt,
+                                )
+
                         # All gates passed -> two-phase publication
                         ws.verify()
                         pub: PublishResult = publish_multi_repo(
@@ -960,6 +1179,11 @@ class WorkflowEngine:
 
                         pr_urls: dict[str, str] = {}
                         pr_errors: dict[str, str] = {}
+                        covered_suffix = (
+                            "\n\nCovers related tasks: " + ", ".join(covered_duplicate_tasks)
+                            if covered_duplicate_tasks
+                            else ""
+                        )
                         if self.hosting_factory is not None:
                             ordered_aliases = [
                                 a for a in profile.cross_repo.merge_order if a in pub.commits
@@ -973,7 +1197,7 @@ class WorkflowEngine:
                                             repo_cfg=profile.repos[alias],
                                             branch=pub.branch,
                                             title=f"[{task.key}] {redact_text(task.title)}",
-                                            body=f"Automated draft PR for {task.key}.\n\n{review.summary}",
+                                            body=f"Automated draft PR for {task.key}.\n\n{review.summary}{covered_suffix}",
                                             sibling_prs=dict(pr_urls),
                                             merge_order=profile.cross_repo.merge_order,
                                         )
@@ -985,6 +1209,26 @@ class WorkflowEngine:
                                             {"repo": alias, "branch": pub.branch, "error": err_s},
                                             project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                                         )
+
+                        # Record duplicate_of links and cross-link PR URLs onto covered sibling tickets.
+                        for dup_key in covered_duplicate_tasks:
+                            self.store.add_dependency(
+                                project_id=profile.id,
+                                board_id=task.board_id,
+                                blocked_key=dup_key,
+                                blocker_key=task.key,
+                                reason="duplicate_of",
+                            )
+                            if tracker is not None and pr_urls:
+                                try:
+                                    pr_lines = "\n".join(f"- {a}: {u}" for a, u in sorted(pr_urls.items()))
+                                    tracker.post_comment(
+                                        dup_key,
+                                        f"Связанный фикс открыт в рамках {task.key}:\n{pr_lines}",
+                                        idempotency_key=f"autofixer-dup-pr-{task.key}-{dup_key}-{pub.branch}",
+                                    )
+                                except Exception:
+                                    pass
 
                         self.journal.emit(
                             run_id, "publish", "confirmed",

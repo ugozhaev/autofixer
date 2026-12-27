@@ -742,6 +742,287 @@ class TestBugfixEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_open_pr_dedup_file_overlap_and_duplicate_sibling_linking(self):
+        from autofixer.core.models import DeliveryPolicy
+        from autofixer.vcs.hosting.base import OpenPR
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root / "api", {"src/a.py": "VAL_A = 1\n", "src/b.py": "VAL_B = 1\n"})
+            profile = ProjectProfile(
+                id="suite-dedup",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                        delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/api", target_branch="main"),
+                    ),
+                },
+                models=ModelPolicy(
+                    low="fast",
+                    medium="mid",
+                    high="strong",
+                    planner="strong",
+                    reviewer="rev",
+                    escalation=True,
+                    max_attempts=1,
+                    agentic_executor=True,
+                    investigate_first=True,
+                ),
+            )
+            catalog = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "fast": TierSpec("fast", "fake", "model-fast"),
+                    "mid": TierSpec("mid", "fake", "model-mid"),
+                    "strong": TierSpec("strong", "fake", "model-strong"),
+                    "rev": TierSpec("rev", "fake", "model-reviewer"),
+                },
+            )
+            opened_pr_bodies: list[str] = []
+
+            class _FakeHosting:
+                def list_open_prs(self, *, repo_cfg, limit=30):
+                    return [
+                        OpenPR(
+                            repo_alias=repo_cfg.alias,
+                            number=99,
+                            title="Fix filter pagination",
+                            source_branch="fix/filter-pagination",
+                            target_branch="main",
+                            author="Dev One",
+                            updated_at="2026-12-27T20:46:00Z",
+                            url="https://bitbucket.org/org/api/pull-requests/99",
+                            description="Pagination fix",
+                        )
+                    ]
+
+                def list_pr_files(self, *, repo_cfg, pr_number):
+                    return ["src/b.py"] if pr_number == 99 else []
+
+                def open_draft_pr(self, *, repo_cfg, branch, title, body, sibling_prs=None, merge_order=()):
+                    opened_pr_bodies.append(body)
+                    return f"https://bitbucket.org/org/api/pull-requests/{200 + len(opened_pr_bodies)}"
+
+            tracker_comments: list[tuple[str, str]] = []
+
+            class _FakeTracker:
+                def post_comment(self, task_key, body, *, idempotency_key=None):
+                    tracker_comments.append((task_key, body))
+
+            scenario = ["covered_by_pr"]
+            seen_inv_open_prs: list[list[dict]] = []
+            seen_plan_review_tasks: list[list[dict]] = []
+
+            class _DedupRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                    from autofixer.llm.providers import ProviderResult
+
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = data["context"]
+                    if "subtasks" in schema["properties"]:
+                        seen_inv_open_prs.append(data.get("open_prs", []))
+                        if scenario[0] == "covered_by_pr":
+                            return ProviderResult(
+                                reply={
+                                    "context": ctx,
+                                    "cause": "Already fixed in open PR #99",
+                                    "plan": "Wait for PR #99 merge",
+                                    "target_files": [],
+                                    "subtasks": [],
+                                    "can_edit_now": False,
+                                    "needs_info": False,
+                                    "missing_mcp_capabilities": [],
+                                    "covered_by_open_pr": {
+                                        "repo": "api",
+                                        "number": 99,
+                                        "url": "https://bitbucket.org/org/api/pull-requests/99",
+                                        "reason": "PR #99 fixes the same filter pagination bug",
+                                    },
+                                    "duplicate_of_tasks": [],
+                                },
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=10,
+                            ), 0.0
+                        if scenario[0] == "file_overlap":
+                            return ProviderResult(
+                                reply={
+                                    "context": ctx,
+                                    "cause": "Edit src/b.py",
+                                    "plan": "Update VAL_B",
+                                    "target_files": ["api/src/b.py"],
+                                    "subtasks": ["Update VAL_B"],
+                                    "can_edit_now": True,
+                                    "needs_info": False,
+                                    "missing_mcp_capabilities": [],
+                                    "covered_by_open_pr": None,
+                                    "duplicate_of_tasks": [],
+                                },
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=10,
+                            ), 0.0
+                        if scenario[0] == "primary_with_dup":
+                            return ProviderResult(
+                                reply={
+                                    "context": ctx,
+                                    "cause": "VAL_A bug shared with SUITE-201",
+                                    "plan": "Set VAL_A = 2",
+                                    "target_files": ["api/src/a.py"],
+                                    "subtasks": ["Set VAL_A = 2"],
+                                    "can_edit_now": True,
+                                    "needs_info": False,
+                                    "missing_mcp_capabilities": [],
+                                    "covered_by_open_pr": None,
+                                    "duplicate_of_tasks": ["SUITE-201"],
+                                },
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=10,
+                            ), 0.0
+                        # secondary_dup sees SUITE-202 already published
+                        return ProviderResult(
+                            reply={
+                                "context": ctx,
+                                "cause": "Same bug as SUITE-202",
+                                "plan": "Wait for SUITE-202 PR",
+                                "target_files": ["api/src/a.py"],
+                                "subtasks": ["Wait"],
+                                "can_edit_now": True,
+                                "needs_info": False,
+                                "missing_mcp_capabilities": [],
+                                "covered_by_open_pr": None,
+                                "duplicate_of_tasks": ["SUITE-202"],
+                            },
+                            metadata={},
+                            input_tokens=10,
+                            output_tokens=10,
+                        ), 0.0
+                    if "verdict" in schema["properties"]:
+                        seen_plan_review_tasks.append(data.get("related_project_tasks", []))
+                        return ProviderResult(
+                            reply={"context": ctx, "verdict": "approved", "summary": "OK", "findings": [], "policy_flags": []},
+                            metadata={},
+                            input_tokens=5,
+                            output_tokens=5,
+                        ), 0.0
+                    if "approved" in schema["properties"]:
+                        return ProviderResult(
+                            reply={"context": ctx, "approved": True, "summary": "Looks good", "findings": []},
+                            metadata={},
+                            input_tokens=5,
+                            output_tokens=5,
+                        ), 0.0
+                    assert agentic is not None
+                    if scenario[0] == "file_overlap":
+                        (agentic.workspace_dir / "api/src/b.py").write_text("VAL_B = 2\n", encoding="utf-8")
+                        edited = ["api/src/b.py"]
+                    else:
+                        (agentic.workspace_dir / "api/src/a.py").write_text("VAL_A = 2\n", encoding="utf-8")
+                        edited = ["api/src/a.py"]
+                    return ProviderResult(
+                        reply={
+                            "context": ctx,
+                            "cause": "Updated",
+                            "summary": "Done",
+                            "edited_files": edited,
+                            "missing_mcp_capabilities": [],
+                        },
+                        metadata={},
+                        input_tokens=10,
+                        output_tokens=10,
+                    ), 0.0
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                router = _DedupRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets)
+                engine = WorkflowEngine(
+                    router=router,
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    hosting_factory=lambda name: _FakeHosting(),
+                )
+
+                # Seed an active sibling task SUITE-201 in StateStore
+                store.upsert_run(
+                    run_id="r-sib-201",
+                    project_id="suite-dedup",
+                    board_id="b1",
+                    task_key="SUITE-201",
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="needs_info",
+                    summary="Filter last seen bug",
+                )
+                active_tasks = store.list_active_project_tasks("suite-dedup", exclude_task_key="SUITE-202")
+                self.assertEqual([t["task_key"] for t in active_tasks], ["SUITE-201"])
+
+                # 1) Phase 1 covered_by_open_pr pauses cleanly and records dependency
+                t1 = Task(board_id="b1", key="SUITE-200", version=1, title="Filter broken", description="Pagination", status="IN PROGRESS")
+                out1 = engine.execute(profile, t1, work_type="bug", complexity="low")
+                self.assertEqual(out1.status, "awaiting_approval")
+                self.assertEqual(out1.attempts, 0)
+                self.assertIn("https://bitbucket.org/org/api/pull-requests/99", out1.summary)
+                self.assertEqual(len(seen_inv_open_prs[-1]), 1)
+                deps = store.list_dependencies(status="waiting", project_id="suite-dedup")
+                self.assertTrue(any(d["blocked_key"] == "SUITE-200" and d["reason"] == "covered_by_open_pr" for d in deps))
+
+                # 2) Deterministic file overlap with open PR #99 pauses; operator approval overrides & publishes
+                scenario[0] = "file_overlap"
+                t_ov = Task(board_id="b1", key="SUITE-205", version=1, title="Touch B", description="Edit b.py", status="IN PROGRESS")
+                out_ov = engine.execute(profile, t_ov, work_type="bug", complexity="low")
+                self.assertEqual(out_ov.status, "awaiting_approval")
+                self.assertIn("src/b.py", out_ov.summary)
+                store.decide_approval(out_ov.approval_id, "approved", "op")
+                out_ov2 = engine.execute(
+                    profile,
+                    Task(board_id="b1", key="SUITE-205", version=2, title="Touch B", description="Edit b.py", status="IN PROGRESS"),
+                    work_type="bug",
+                    complexity="low",
+                    receipt_store=ReceiptStore(root / "ov.json"),
+                )
+                self.assertTrue(out_ov2.success)
+
+                # 3) Primary task SUITE-202 covers sibling SUITE-201 -> PR body lists SUITE-201, dependency + comment added
+                scenario[0] = "primary_with_dup"
+                t2 = Task(board_id="b1", key="SUITE-202", version=1, title="Filter days bug", description="Update VAL_A", status="IN PROGRESS")
+                out2 = engine.execute(
+                    profile,
+                    t2,
+                    work_type="bug",
+                    complexity="low",
+                    receipt_store=ReceiptStore(root / "dup.json"),
+                    tracker=_FakeTracker(),
+                )
+                self.assertTrue(out2.success)
+                self.assertTrue(any("Covers related tasks: SUITE-201" in b for b in opened_pr_bodies))
+                self.assertTrue(any(tk == "SUITE-201" and "SUITE-202" in body for tk, body in tracker_comments))
+                self.assertTrue(any(t["task_key"] == "SUITE-201" for t in seen_plan_review_tasks[-1]))
+                deps2 = store.list_dependencies(status="waiting", project_id="suite-dedup")
+                self.assertTrue(
+                    any(d["blocked_key"] == "SUITE-201" and d["blocker_key"] == "SUITE-202" and d["reason"] == "duplicate_of" for d in deps2)
+                )
+
+                # 4) Another duplicate SUITE-203 sees published SUITE-202 -> pauses as duplicate_of without editing
+                scenario[0] = "secondary_dup"
+                t3 = Task(board_id="b1", key="SUITE-203", version=1, title="Another filter bug", description="Same bug", status="IN PROGRESS")
+                out3 = engine.execute(profile, t3, work_type="bug", complexity="low")
+                self.assertEqual(out3.status, "awaiting_approval")
+                self.assertEqual(out3.attempts, 0)
+                self.assertIn("SUITE-202", out3.summary)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -127,6 +127,11 @@ class LLMProvider(Protocol):
 def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "$") -> None:
     """Lightweight strict JSON Schema validator for structured LLM replies."""
     stype = schema.get("type")
+    if isinstance(stype, list):
+        if data is None and "null" in stype:
+            return
+        non_null = [t for t in stype if t != "null"]
+        stype = non_null[0] if non_null else None
     if stype == "object":
         if not isinstance(data, dict):
             raise ValueError(f"{path}: expected object")
@@ -505,7 +510,7 @@ class AgyProvider:
         raw = re.sub(r"\\\r?\n", " ", cmd_line).strip()
         if not raw:
             return False
-        for forbidden in ("`", "$(", "/run", "/tmp/.gemini", "/etc/", "/proc/", "/sys/"):
+        for forbidden in ("`", "$(", "/run", "/etc/", "/proc/", "/sys/"):
             if forbidden in raw:
                 return False
         # Treat newlines as command separators rather than hard failures.
@@ -518,6 +523,15 @@ class AgyProvider:
             return False
         if not tokens:
             return False
+        # Allow read-only inspection of generated MCP tool schemas under /tmp/.gemini/antigravity-cli/mcp/,
+        # while keeping all other /tmp/.gemini paths and path-traversal attempts blocked.
+        allowed_gemini_prefix = "/tmp/.gemini/antigravity-cli/mcp"
+        for tok in tokens:
+            if "/tmp/.gemini" in tok:
+                if ".." in tok:
+                    return False
+                if not (tok == allowed_gemini_prefix or tok.startswith(allowed_gemini_prefix + "/")):
+                    return False
 
         segments: list[list[str]] = [[]]
         i = 0
@@ -566,7 +580,11 @@ class AgyProvider:
             if first == "find" and any(arg in forbidden_find_flags for arg in seg[1:]):
                 return False
             for arg in seg[1:]:
-                if arg.startswith(("/run", "/tmp/.gemini", "/etc", "/proc", "/sys", "/root")):
+                if arg.startswith(("/run", "/etc", "/proc", "/sys", "/root")):
+                    return False
+                if arg.startswith("/tmp/.gemini") and not (
+                    arg == allowed_gemini_prefix or arg.startswith(allowed_gemini_prefix + "/")
+                ):
                     return False
         return True
 

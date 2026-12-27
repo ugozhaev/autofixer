@@ -395,6 +395,78 @@ class TestSupervisor(unittest.TestCase):
                     self.assertEqual(store.get_run("run-dead")["status"], "failed")
                 finally:
                     holder.close()
+
+                # Duplicate and external open-PR dependency reconciliation:
+                # 1) duplicate_of -> moves to CODE REVIEW (not TO DO) with merged PR link
+                # 2) covered_by_open_pr (merged) -> moves to CODE REVIEW
+                # 3) covered_by_open_pr (declined) -> returns to TO DO
+                from autofixer.core.models import DeliveryPolicy
+                from autofixer.vcs.hosting.base import PRStatus
+
+                prof_pr = ProjectProfile(
+                    id="app",
+                    tracker=TrackerConfig(board_id="b-app", type="memory"),
+                    repos={
+                        "app": RepoConfig(
+                            alias="app",
+                            path=repo_cfg.path,
+                            base="main",
+                            edit_paths=("src/**",),
+                            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/app", target_branch="main"),
+                        )
+                    },
+                )
+                t_dup = board.create_task(title="Duplicate of blocker", description="Same bug")
+                board.transition(t_dup, "APPROVAL", idempotency_key="mv-dup")
+                t_ext_merged = board.create_task(title="Covered by merged ext PR", description="Fixed externally")
+                board.transition(t_ext_merged, "APPROVAL", idempotency_key="mv-ext-m")
+                t_ext_declined = board.create_task(title="Covered by declined ext PR", description="Not merged")
+                board.transition(t_ext_declined, "APPROVAL", idempotency_key="mv-ext-d")
+
+                store.add_dependency(
+                    project_id="app",
+                    board_id="b-app",
+                    blocked_key=t_dup.key,
+                    blocker_key=t_blocker.key,
+                    reason="duplicate_of",
+                )
+                store.add_dependency(
+                    project_id="app",
+                    board_id="b-app",
+                    blocked_key=t_ext_merged.key,
+                    blocker_key="pr:app:901|https://bitbucket.org/org/app/pull-requests/901",
+                    reason="covered_by_open_pr",
+                )
+                store.add_dependency(
+                    project_id="app",
+                    board_id="b-app",
+                    blocked_key=t_ext_declined.key,
+                    blocker_key="pr:app:902|https://bitbucket.org/org/app/pull-requests/902",
+                    reason="covered_by_open_pr",
+                )
+
+                class _ExtHosting:
+                    def get_pr_status(self, *, repo_cfg, pr_url):
+                        if pr_url.endswith("/901"):
+                            return PRStatus(state="merged", mergeable=False, merged=True, number=901, title="Ext fix")
+                        return PRStatus(state="declined", mergeable=False, merged=False, number=902, title="Abandoned")
+
+                sup_dedup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[prof_pr],
+                    trackers_by_board={"b-app": board},
+                    hosting_factory=lambda name: _ExtHosting(),
+                )
+                res_dedup = sup_dedup.sweep(apply=True)
+                self.assertEqual(board.get_task(t_dup.key).status, "CODE REVIEW")
+                self.assertTrue(any("pull-requests/11" in c for c in board.get_task(t_dup.key).comments))
+                self.assertEqual(board.get_task(t_ext_merged.key).status, "CODE REVIEW")
+                self.assertTrue(any("pull-requests/901" in c for c in board.get_task(t_ext_merged.key).comments))
+                self.assertEqual(board.get_task(t_ext_declined.key).status, "TO DO")
+                self.assertTrue(any("pull-requests/902" in c for c in board.get_task(t_ext_declined.key).comments))
+                self.assertEqual(len(res_dedup["unblocked_tasks"]), 3)
             finally:
                 store.close()
 

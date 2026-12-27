@@ -614,3 +614,65 @@ class StateStore:
                 (_now_iso(), dep_id),
             )
             self._conn.commit()
+
+    def list_active_project_tasks(
+        self,
+        project_id: str,
+        *,
+        exclude_task_key: str = "",
+        limit: int = 25,
+        recent_merged_days: int = 7,
+    ) -> list[dict[str, Any]]:
+        """Return latest compact summary per active or recently merged task in the project."""
+        from datetime import timedelta
+
+        cutoff_merged = (datetime.now(timezone.utc) - timedelta(days=recent_merged_days)).isoformat().replace("+00:00", "Z")
+        excl = exclude_task_key.strip().lower()
+        active_statuses = {
+            "running",
+            "published",
+            "awaiting_approval",
+            "approved",
+            "needs_info",
+            "failed",
+            "budget_exhausted",
+            "paused",
+            "queued",
+        }
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?",
+                (project_id, max(limit * 5, 100)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for r in rows:
+            keys = set(r.keys())
+            tk = str(r["task_key"] or "").strip()
+            if not tk or tk.lower() == excl or tk in seen:
+                continue
+            seen.add(tk)
+            st = str(r["status"] or "")
+            upd = str(r["updated_at"] or "")
+            if st not in active_statuses and not (st == "merged" and upd >= cutoff_merged):
+                continue
+            pr_urls = json.loads(r["pr_urls_json"] or "{}")
+            title_val = str(r["task_title"] or "") if "task_title" in keys else ""
+            board_st = str(r["board_status"] or "") if "board_status" in keys else ""
+            entry: dict[str, Any] = {
+                "task_key": tk,
+                "title": redact_value(title_val)[:160],
+                "status": st,
+                "board_status": board_st,
+                "updated_at": upd[:20],
+            }
+            if r["branch"]:
+                entry["branch"] = str(r["branch"])
+            if pr_urls:
+                entry["pr_urls"] = pr_urls
+            if r["summary"]:
+                entry["summary"] = redact_value(str(r["summary"]))[:200]
+            out.append(entry)
+            if len(out) >= limit:
+                break
+        return out

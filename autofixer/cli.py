@@ -461,6 +461,7 @@ def _run_poll_cycle(
                     receipt_store=receipt_store,
                     can_publish=_check_owned,
                     is_backlog=is_stale,
+                    tracker=adapter,
                 )
                 _apply_outcome_to_board(adapter, profile, claimed, outcome)
                 summary["processed"].append(
@@ -692,17 +693,24 @@ def main(argv: list[str] | None = None) -> int:
             for dep in store.list_dependencies(status="waiting", project_id=project_id):
                 if str(dep.get("blocker_key") or "") != task_key:
                     continue
+                is_dup = str(dep.get("reason") or "") == "duplicate_of"
+                target_col = prof.tracker.review if is_dup else prof.tracker.todo
+                msg_txt = (
+                    f"Общее исправление по связанной задаче {task_key} смерджено оператором ({actor}):\n{pr_lines}\nПеревожу {dep['blocked_key']} в «{target_col}» для проверки."
+                    if is_dup
+                    else f"Блокер {task_key} смерджен; возвращаю {dep['blocked_key']} в «{target_col}» для продолжения."
+                )
                 try:
                     blocked = adapter.get_task(str(dep["blocked_key"]))
                     adapter.post_comment(
                         blocked.key,
-                        f"Блокер {task_key} смерджен; возвращаю {blocked.key} в «{prof.tracker.todo}» для продолжения.",
+                        msg_txt,
                         idempotency_key=f"autofixer-unblock-merge-comment-{dep['dep_id']}",
                     )
-                    if blocked.status.strip().lower() != prof.tracker.todo.strip().lower():
+                    if blocked.status.strip().lower() != target_col.strip().lower():
                         adapter.transition(
                             blocked,
-                            prof.tracker.todo,
+                            target_col,
                             idempotency_key=f"autofixer-unblock-merge-move-{dep['dep_id']}",
                         )
                     store.mark_dependency_unblocked(str(dep["dep_id"]))
@@ -1011,6 +1019,7 @@ def main(argv: list[str] | None = None) -> int:
                 notify_merge_fn=notify_merge_fn,
                 investigator=investigator,
                 is_run_active_fn=_is_run_active if lease_probe is not None else None,
+                hosting_factory=_hosting_factory,
             )
             res = sup.sweep(
                 apply=bool(args.apply),

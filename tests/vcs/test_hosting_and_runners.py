@@ -108,6 +108,125 @@ class TestHostingAndRunners(unittest.TestCase):
         self.assertEqual(fj_merge_calls[-1][0], "POST")
         self.assertIn("/pulls/42/merge", fj_merge_calls[-1][1])
 
+    def test_open_pr_discovery_changed_files_overlap_and_fail_open(self):
+        from autofixer.vcs.hosting.base import collect_open_prs, find_open_pr_file_overlaps
+
+        bb_repo = RepoConfig(
+            alias="backend",
+            path=Path("/tmp/backend"),
+            base="origin/master",
+            edit_paths=("src/**",),
+            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/backend", target_branch="master"),
+        )
+        fj_repo = RepoConfig(
+            alias="mcp",
+            path=Path("/tmp/mcp"),
+            base="origin/main",
+            edit_paths=("src/**",),
+            delivery=DeliveryPolicy(mode="draft_pr", provider="forgejo", endpoint="https://git.example.com", repo="org/mcp", target_branch="main"),
+        )
+        gh_repo = RepoConfig(
+            alias="web",
+            path=Path("/tmp/web"),
+            base="origin/main",
+            edit_paths=("src/**",),
+            delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/web", target_branch="main"),
+        )
+
+        def bb_http(method, path, body):
+            if "/diffstat" in path:
+                return {"values": [{"new": {"path": "src/filter.php"}}, {"old": {"path": "src/old.php"}}]}
+            return {
+                "values": [
+                    {
+                        "id": 101,
+                        "title": "Fix filter token=secret123",
+                        "description": "Solves filter pagination",
+                        "updated_on": "2026-12-27T20:46:00Z",
+                        "source": {"branch": {"name": "fix/filter-pagination"}},
+                        "destination": {"branch": {"name": "master"}},
+                        "author": {"display_name": "Dev One"},
+                        "links": {"html": {"href": "https://bitbucket.org/org/backend/pull-requests/101"}},
+                    },
+                    {
+                        "id": 102,
+                        "title": "[DRAFT] [PROJ-50] Own repair",
+                        "description": "",
+                        "updated_on": "2026-12-27T21:00:00Z",
+                        "source": {"branch": {"name": "repair/proj-50-v1"}},
+                        "destination": {"branch": {"name": "master"}},
+                        "author": {"display_name": "Bot"},
+                        "links": {"html": {"href": "https://bitbucket.org/org/backend/pull-requests/102"}},
+                    },
+                ]
+            }
+
+        def fj_http(method, path, body):
+            if "/files" in path:
+                return [{"filename": "src/tool.ts"}]
+            return [
+                {
+                    "number": 12,
+                    "title": "MCP tool fix",
+                    "body": "Body",
+                    "updated_at": "2026-12-27T19:00:00Z",
+                    "head": {"ref": "feat/mcp-fix"},
+                    "base": {"ref": "main"},
+                    "user": {"login": "alice"},
+                    "html_url": "https://git.example.com/org/mcp/pulls/12",
+                }
+            ]
+
+        def gh_http(method, path, body):
+            raise OSError("github unreachable")
+
+        providers = {
+            "bitbucket": BitbucketHostingProvider(http_call=bb_http),
+            "forgejo": ForgejoHostingProvider(http_call=fj_http),
+            "github": GitHubHostingProvider(http_call=gh_http),
+        }
+        profile = ProjectProfile(
+            id="demo",
+            tracker=TrackerConfig(board_id="b1", type="memory"),
+            repos={"backend": bb_repo, "mcp": fj_repo, "web": gh_repo},
+        )
+        prs = collect_open_prs(profile, lambda name: providers[name], exclude_task_key="PROJ-50")
+        # Own repair/proj-50-* excluded; GitHub outage failed open; Bitbucket secret redacted
+        self.assertEqual([(p.repo_alias, p.number) for p in prs], [("backend", 101), ("mcp", 12)])
+        self.assertNotIn("secret123", prs[0].title)
+
+        overlaps = find_open_pr_file_overlaps(
+            profile,
+            prs,
+            {"backend": ["src/filter.php", "src/other.php"]},
+            lambda name: providers[name],
+        )
+        self.assertEqual(len(overlaps), 1)
+        self.assertEqual(overlaps[0][0].number, 101)
+        self.assertEqual(overlaps[0][1], ["src/filter.php"])
+
+        # GitHub adapter list_open_prs & list_pr_files contract when reachable
+        gh_ok = GitHubHostingProvider(
+            http_call=lambda m, p, b: [{"filename": "src/app.js"}]
+            if "/files" in p
+            else [
+                {
+                    "number": 7,
+                    "title": "UI fix",
+                    "body": "Details",
+                    "updated_at": "2026-12-27T18:00:00Z",
+                    "head": {"ref": "fix/ui"},
+                    "base": {"ref": "main"},
+                    "user": {"login": "bob"},
+                    "html_url": "https://github.com/org/web/pull/7",
+                }
+            ]
+        )
+        gh_prs = gh_ok.list_open_prs(repo_cfg=gh_repo)
+        self.assertEqual(len(gh_prs), 1)
+        self.assertEqual(gh_prs[0].number, 7)
+        self.assertEqual(gh_ok.list_pr_files(repo_cfg=gh_repo, pr_number=7), ["src/app.js"])
+
     def test_external_plugin_runner_and_remote_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

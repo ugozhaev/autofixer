@@ -3,9 +3,10 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import shlex
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
-from ...core.models import RepoConfig
+from ...core.models import ProjectProfile, RepoConfig
+from ...core.security import redact_text
 from ..workspace import git_run
 
 _PR_NUM_RE = re.compile(r"/(?:pull-requests|pulls|pull)/(\d+)(?:[/?#]|$)")
@@ -19,6 +20,38 @@ class PRStatus:
     number: int
     title: str = ""
     draft: bool = False
+
+
+@dataclass(frozen=True)
+class OpenPR:
+    repo_alias: str
+    number: int
+    title: str
+    source_branch: str
+    target_branch: str
+    author: str
+    updated_at: str
+    url: str
+    description: str = ""
+    changed_files: tuple[str, ...] = ()
+
+    def to_prompt_dict(self) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "repo": self.repo_alias,
+            "number": self.number,
+            "title": redact_text(self.title)[:160],
+            "source_branch": redact_text(self.source_branch)[:120],
+            "target_branch": redact_text(self.target_branch)[:80],
+            "author": redact_text(self.author)[:80],
+            "updated_at": self.updated_at[:20],
+            "url": self.url,
+        }
+        desc = redact_text(self.description).strip()
+        if desc:
+            item["description"] = desc[:240]
+        if self.changed_files:
+            item["changed_files"] = list(self.changed_files[:25])
+        return item
 
 
 def parse_pr_number(pr_url: str) -> int:
@@ -115,3 +148,76 @@ class HostingProvider(Protocol):
     def get_pr_status(self, *, repo_cfg: RepoConfig, pr_url: str) -> PRStatus: ...
 
     def merge_pr(self, *, repo_cfg: RepoConfig, pr_url: str) -> dict[str, Any]: ...
+
+    def list_open_prs(self, *, repo_cfg: RepoConfig, limit: int = 30) -> list[OpenPR]: ...
+
+    def list_pr_files(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]: ...
+
+
+def collect_open_prs(
+    profile: ProjectProfile,
+    hosting_factory: Callable[[str], HostingProvider] | None,
+    *,
+    exclude_task_key: str = "",
+    limit_per_repo: int = 20,
+    max_total: int = 30,
+) -> list[OpenPR]:
+    """Fail-open discovery of open PRs across all project repositories with configured delivery hosts."""
+    if hosting_factory is None:
+        return []
+    excl_prefix = f"repair/{exclude_task_key.strip().lower()}-" if exclude_task_key.strip() else ""
+    found: list[OpenPR] = []
+    for alias in sorted(profile.repos):
+        repo_cfg = profile.repos[alias]
+        prov_name = (repo_cfg.delivery.provider or "").strip().lower()
+        if not prov_name or not (repo_cfg.delivery.repo or "").strip():
+            continue
+        try:
+            provider = hosting_factory(prov_name)
+            list_fn = getattr(provider, "list_open_prs", None)
+            if list_fn is None:
+                continue
+            prs = list_fn(repo_cfg=repo_cfg, limit=limit_per_repo)
+        except Exception:
+            continue
+        for pr in prs:
+            branch_low = (pr.source_branch or "").strip().lower()
+            if excl_prefix and branch_low.startswith(excl_prefix):
+                continue
+            found.append(pr)
+    found.sort(key=lambda p: (p.updated_at or "", p.repo_alias, p.number), reverse=True)
+    return found[:max_total]
+
+
+def find_open_pr_file_overlaps(
+    profile: ProjectProfile,
+    open_prs: list[OpenPR],
+    target_files_by_repo: dict[str, list[str]],
+    hosting_factory: Callable[[str], HostingProvider] | None,
+) -> list[tuple[OpenPR, list[str]]]:
+    """Deterministically detect exact file overlaps between planned/candidate edits and open external PRs."""
+    if not open_prs or not target_files_by_repo:
+        return []
+    overlaps: list[tuple[OpenPR, list[str]]] = []
+    for pr in open_prs:
+        if (pr.source_branch or "").strip().lower().startswith("repair/"):
+            continue
+        wanted = {p.strip().lstrip("/") for p in target_files_by_repo.get(pr.repo_alias, []) if p.strip()}
+        if not wanted:
+            continue
+        pr_files: list[str] = list(pr.changed_files)
+        if not pr_files and hosting_factory is not None:
+            repo_cfg = profile.repos.get(pr.repo_alias)
+            if repo_cfg is not None and repo_cfg.delivery.provider:
+                try:
+                    provider = hosting_factory(repo_cfg.delivery.provider)
+                    files_fn = getattr(provider, "list_pr_files", None)
+                    if files_fn is not None:
+                        pr_files = files_fn(repo_cfg=repo_cfg, pr_number=pr.number)
+                except Exception:
+                    pr_files = []
+        norm_pr_files = {p.strip().lstrip("/") for p in pr_files if p.strip()}
+        common = sorted(wanted & norm_pr_files)
+        if common:
+            overlaps.append((pr, common))
+    return overlaps
