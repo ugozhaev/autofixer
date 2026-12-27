@@ -8,7 +8,7 @@ from autofixer.trackers.base import InMemoryTracker, TrackerError
 from autofixer.trackers.forgejo_issues import ForgejoIssuesTracker
 from autofixer.trackers.github_issues import GitHubIssuesTracker
 from autofixer.trackers.poller import MultiBoardPoller
-from autofixer.trackers.vibe import VibeTracker
+from autofixer.trackers.vibe import VibeTracker, resolve_vibe_authorization
 
 
 class FailingBoard(InMemoryTracker):
@@ -75,6 +75,21 @@ class TestTrackersAndPoller(unittest.TestCase):
             http_call=lambda method, path, body: [{"number": 9, "title": "FJ 9", "body": "Body", "labels": []}],
         )
         self.assertEqual(fj.list_pending()[0].key, "FJ-9")
+
+    def test_vibe_authorization_matches_only_exact_endpoint_from_codex_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".codex").mkdir()
+            (home / ".codex/config.toml").write_text(
+                '[mcp_servers.board]\nurl = "https://board.example.com/api/mcp"\n'
+                '[mcp_servers.board.http_headers]\nAuthorization = "Bearer tok-xyz"\n',
+                encoding="utf-8",
+            )
+            cfg_ok = TrackerConfig(board_id="v1", type="vibe", endpoint="https://board.example.com/api/mcp")
+            self.assertEqual(resolve_vibe_authorization(cfg_ok, home=home), "Bearer tok-xyz")
+            cfg_other = TrackerConfig(board_id="v2", type="vibe", endpoint="https://other.example.com/api/mcp")
+            with self.assertRaises(TrackerError):
+                resolve_vibe_authorization(cfg_other, home=home)
 
 
 if __name__ == "__main__":

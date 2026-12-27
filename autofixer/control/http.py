@@ -34,7 +34,9 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/v1/approvals/{approval_id}/approve": {"post": {"summary": "Approve pending step", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals/{approval_id}/reject": {"post": {"summary": "Reject pending step", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/ideas": {"get": {"summary": "List intake ideas", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/events/recent": {"get": {"summary": "List recent journal events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/intake": {"post": {"summary": "Submit idea or task intake", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/control/poll": {"post": {"summary": "Trigger immediate read-only board poll", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/control/pause": {"post": {"summary": "Pause globally or per project", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/control/resume": {"post": {"summary": "Resume globally or per project", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/quarantine/{project_id}/{task_key}/release": {"post": {"summary": "Release task from quarantine", "responses": {"200": {"description": "OK"}}}},
@@ -168,6 +170,17 @@ class ControlHttpServer:
                         self._send_json(200, {"approvals": outer.service.list_approvals(auth, status=st or None)})
                     elif path == "/api/v1/ideas":
                         self._send_json(200, {"ideas": outer.service.list_ideas(auth)})
+                    elif path == "/api/v1/events/recent":
+                        self._send_json(
+                            200,
+                            {
+                                "events": outer.service.list_events(
+                                    auth,
+                                    project_id=qs.get("project_id", [None])[0],
+                                    limit=int(qs.get("limit", ["50"])[0]),
+                                )
+                            },
+                        )
                     elif path == "/api/v1/events":
                         max_events = int(qs.get("max_events", ["0"])[0])
                         self._stream_sse(auth, max_events=max_events)
@@ -222,7 +235,10 @@ class ControlHttpServer:
                 idem = self.headers.get("Idempotency-Key")
                 try:
                     body = self._read_json_body()
-                    if path == "/api/v1/control/pause":
+                    if path == "/api/v1/control/poll":
+                        res = outer.service.trigger_poll(auth, idempotency_key=idem)
+                        self._send_json(200, res)
+                    elif path == "/api/v1/control/pause":
                         res = outer.service.pause(
                             auth,
                             project_id=body.get("project_id"),

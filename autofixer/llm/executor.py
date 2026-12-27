@@ -3,13 +3,15 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import platform
+import shutil
 import subprocess
 from typing import Any, Callable, Literal
 import urllib.error
 import urllib.request
 
 from ..core.json_utils import loads_strict
-from .providers import ProviderResult, RejectedReply
+from .providers import LLMProvider, ProviderResult, RejectedReply
 
 NetworkMode = Literal["direct", "proxy", "vpn_sidecar"]
 
@@ -26,6 +28,33 @@ class NetworkConfig:
     no_proxy: str = "localhost,127.0.0.1"
     vpn_service: str = "autofixer-vpn"
     healthcheck_url: str = ""
+
+
+def native_cli(name: str) -> Path:
+    executable = shutil.which(name)
+    if not executable:
+        raise OSError(f"missing CLI binary on host: {name}")
+    path = Path(executable).resolve(strict=True)
+    if name == "codex" and path.name == "codex.js":
+        arch = {"x86_64": "x64", "aarch64": "arm64"}[platform.machine()]
+        package = path.parents[1] / "node_modules" / "@openai" / ("codex-linux-" + arch)
+        path = package / "vendor" / (platform.machine() + "-unknown-linux-musl") / "bin/codex"
+    with path.open("rb") as fh:
+        if fh.read(4) != b"\x7fELF" or not os.access(path, os.X_OK):
+            raise OSError(f"native Linux ELF executable required for {name}: {path}")
+    return path
+
+
+def default_auth_file(provider: str) -> Path | None:
+    home = Path.home()
+    if provider == "codex":
+        return Path(os.environ.get("CODEX_HOME", str(home / ".codex"))) / "auth.json"
+    if provider == "claude":
+        return home / ".claude/.credentials.json"
+    if provider in ("deepseek", "openai-compat"):
+        env_path = os.environ.get("AUTOFIXER_PROVIDER_AUTH_FILE", "").strip()
+        return Path(env_path) if env_path else None
+    return None
 
 
 class AuthorExecutor:
@@ -82,6 +111,17 @@ class AuthorExecutor:
         ]
         return cmd, env
 
+    def _provider_mounts(self, provider: str, auth_file: Path | None = None) -> list[str]:
+        mounts: list[str] = []
+        cred = auth_file or default_auth_file(provider)
+        if cred is None or cred.is_symlink() or not cred.is_file() or not cred.stat().st_size:
+            raise OSError(f"provider auth file missing or invalid for {provider}")
+        mounts.extend(["-v", f"{cred.resolve()}:/run/provider-auth:ro"])
+        if provider in ("codex", "claude"):
+            binary = native_cli(provider)
+            mounts.extend(["-v", f"{binary}:/usr/local/bin/{provider}:ro"])
+        return mounts
+
     def preflight(self) -> None:
         """Fail closed when VPN/proxy is required and unreachable."""
         net = self.network
@@ -99,14 +139,19 @@ class AuthorExecutor:
             return
 
         if net.mode == "proxy" and net.healthcheck_url:
+            proxy_host_url = net.proxy_url.replace("host.docker.internal", "127.0.0.1")
             opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": net.proxy_url, "https": net.proxy_url})
+                urllib.request.ProxyHandler({"http": proxy_host_url, "https": proxy_host_url})
             )
-            req = urllib.request.Request(net.healthcheck_url, method="HEAD")
+            req = urllib.request.Request(net.healthcheck_url, method="GET")
             try:
                 with opener.open(req, timeout=10) as resp:
                     if resp.status >= 500:
                         raise VpnPreflightError(f"proxy healthcheck HTTP {resp.status}")
+            except urllib.error.HTTPError as exc:
+                # 401/403 from an API endpoint still proves the proxy and TLS tunnel reached the upstream.
+                if exc.code >= 500:
+                    raise VpnPreflightError(f"proxy healthcheck HTTP {exc.code}") from exc
             except (urllib.error.URLError, OSError) as exc:
                 raise VpnPreflightError(f"proxy healthcheck unreachable: {exc}") from exc
         elif net.mode == "vpn_sidecar":
@@ -120,6 +165,26 @@ class AuthorExecutor:
             if proc.returncode != 0 or not proc.stdout.strip():
                 raise VpnPreflightError(f"VPN sidecar {net.vpn_service} is not running")
 
+    def probe_provider(self, provider: str, *, auth_file: Path | None = None) -> str:
+        self.preflight()
+        mounts = self._provider_mounts(provider, auth_file)
+        cmd, env = self.build_compose_command(mounts)
+        packet = json.dumps({"provider": provider, "probe": True})
+        if self._run_fn is not None:
+            raw = self._run_fn(cmd, packet, env)
+        else:
+            raw = subprocess.check_output(
+                cmd,
+                cwd=self.compose_root,
+                env=env,
+                input=packet,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=45,
+            )
+        parsed = loads_strict(raw)
+        return str(parsed["version"])
+
     def invoke(
         self,
         *,
@@ -132,11 +197,9 @@ class AuthorExecutor:
         endpoint: str = "",
     ) -> ProviderResult:
         self.preflight()
-        mounts: list[str] = []
-        if auth_file is not None:
-            if auth_file.is_symlink() or not auth_file.is_file():
-                raise OSError("provider auth file missing or symlinked")
-            mounts.extend(["-v", f"{auth_file.resolve()}:/run/provider-auth:ro"])
+        mounts = self._provider_mounts(provider, auth_file) if self._run_fn is None else (
+            ["-v", f"{auth_file.resolve()}:/run/provider-auth:ro"] if auth_file else []
+        )
         cmd, env = self.build_compose_command(mounts)
         packet = json.dumps(
             {
@@ -169,4 +232,25 @@ class AuthorExecutor:
             metadata=parsed["metadata"],
             input_tokens=int(parsed.get("input_tokens", 0)),
             output_tokens=int(parsed.get("output_tokens", 0)),
+        )
+
+
+class ContainerLLMProvider:
+    """Adapter presenting AuthorExecutor as an LLMProvider for ModelRouter."""
+
+    def __init__(self, executor: AuthorExecutor, *, name: str, model: str, effort: str, endpoint: str = ""):
+        self.executor = executor
+        self.name = name
+        self.model = model
+        self.effort = effort
+        self.endpoint = endpoint
+
+    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
+        return self.executor.invoke(
+            provider=self.name,
+            model=self.model,
+            effort=self.effort,
+            prompt=prompt,
+            schema=schema,
+            endpoint=self.endpoint,
         )

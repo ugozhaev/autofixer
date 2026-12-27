@@ -40,6 +40,7 @@ class ControlService:
         profiles: list[ProjectProfile] | None = None,
         receipt_stores: dict[str, ReceiptStore] | None = None,
         intake_handler: Callable[[str, str, str, str], dict[str, Any]] | None = None,
+        poll_handler: Callable[[], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -47,6 +48,7 @@ class ControlService:
         self.profiles = {p.id: p for p in (profiles or [])}
         self.receipt_stores = dict(receipt_stores or {})
         self.intake_handler = intake_handler
+        self.poll_handler = poll_handler
 
     @staticmethod
     def _require_scope(auth: AuthContext, required: TokenScope) -> None:
@@ -151,6 +153,20 @@ class ControlService:
     def list_ideas(self, auth: AuthContext, *, limit: int = 50) -> list[dict[str, Any]]:
         self._require_scope(auth, "read")
         return self.store.list_ideas(limit=min(max(1, limit), 200))
+
+    def list_events(self, auth: AuthContext, *, project_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        self._require_scope(auth, "read")
+        return self.store.list_events(project_id=project_id, limit=min(max(1, limit), 200))
+
+    def trigger_poll(self, auth: AuthContext, *, idempotency_key: str | None = None) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+
+        def _do() -> dict[str, Any]:
+            if self.poll_handler is None:
+                return {"polled": False, "reason": "no poll handler configured"}
+            return {"polled": True, "result": self.poll_handler()}
+
+        return self._run_idempotent("poll", idempotency_key, _do)
 
     # -- Intake operations (scope >= intake) --
 
