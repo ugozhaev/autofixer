@@ -12,13 +12,20 @@ from .control.http import ControlHttpServer
 from .control.service import AuthContext, ControlService, TokenScope
 from .core.budgets import BudgetManager, GlobalLimits
 from .core.lease import KeeperLease, LocalLease
-from .core.models import ProjectProfile
+from .core.models import MonitorConfig, ProjectProfile
 from .core.profiles import load_profile, load_profiles_dir, profile_json_schema
 from .core.receipts import ReceiptStore
 from .llm.executor import AuthorExecutor, ContainerLLMProvider
 from .llm.router import ModelCatalog, ModelRouter, TierSpec
-from .observability.journal import EventJournal
+from .monitors.base import LogMonitorSource
+from .monitors.dedup import ErrorDeduplicator
+from .monitors.intake import MonitorIntakePipeline
+from .monitors.sources.builtin import ClickHouseLogsSource, DockerLogsSource, FileTailSource, SentryIssuesSource
+from .observability.journal import EventJournal, EventSink
 from .observability.logging import configure_logging
+from .observability.sinks.clickhouse import ClickHouseSink
+from .observability.sinks.otlp import OtlpSink
+from .observability.sinks.sentry import SentryHook
 from .observability.store import StateStore
 from .runners.docker_runner import DockerCandidateRunner
 from .runners.plugin_runner import ExternalPluginRunner
@@ -28,10 +35,12 @@ from .trackers.forgejo_issues import ForgejoIssuesTracker
 from .trackers.github_issues import GitHubIssuesTracker
 from .trackers.poller import MultiBoardPoller
 from .trackers.vibe import VibeTracker
+from .triage.classifier import TaskClassifier
 from .vcs.hosting.bitbucket import BitbucketHostingProvider
 from .vcs.hosting.forgejo import ForgejoHostingProvider
 from .vcs.hosting.github import GitHubHostingProvider
 from .workflows.engine import WorkflowEngine
+from .workflows.explorer import RepoExplorer
 from .workflows.self_repair import SelfRepairGuard
 
 
@@ -61,6 +70,64 @@ def _state_dir(args: argparse.Namespace, exec_cfg: dict[str, Any] | None = None)
         or "~/.local/state/autofixer"
     )
     return Path(raw).expanduser()
+
+
+def build_observability_sinks(exec_cfg: dict[str, Any], state_dir: Path) -> tuple[list[EventSink], SentryHook | None]:
+    obs = exec_cfg.get("observability") or {}
+    sinks: list[EventSink] = []
+
+    ch_cfg = obs.get("clickhouse") or {}
+    if ch_cfg.get("enabled") and ch_cfg.get("url"):
+        user = str(ch_cfg.get("username", ""))
+        pw_env = str(ch_cfg.get("password_env", ""))
+        pw = os.environ.get(pw_env, "") if pw_env else str(ch_cfg.get("password", ""))
+        sinks.append(
+            ClickHouseSink(
+                spool_dir=state_dir / "spool/clickhouse",
+                url=str(ch_cfg["url"]),
+                database=str(ch_cfg.get("database", "autofixer")),
+                table=str(ch_cfg.get("table", "operation_events")),
+                username=user,
+                password=pw,
+            )
+        )
+
+    otlp_cfg = obs.get("otlp") or {}
+    if otlp_cfg.get("enabled") and otlp_cfg.get("endpoint"):
+        headers: dict[str, str] = {}
+        auth_env = str(otlp_cfg.get("auth_header_env", "")).strip()
+        if auth_env and os.environ.get(auth_env):
+            headers["Authorization"] = os.environ[auth_env].strip()
+        sinks.append(
+            OtlpSink(
+                endpoint=str(otlp_cfg["endpoint"]),
+                service_name=str(otlp_cfg.get("service_name", "autofixer")),
+                headers=headers,
+                include_sanitized_prompts=bool(otlp_cfg.get("include_sanitized_prompts", False)),
+            )
+        )
+
+    sentry_hook: SentryHook | None = None
+    sentry_cfg = obs.get("sentry") or {}
+    if sentry_cfg.get("enabled"):
+        dsn_env = str(sentry_cfg.get("dsn_env", "AUTOFIXER_SENTRY_DSN")).strip()
+        dsn = os.environ.get(dsn_env, "").strip() if dsn_env else ""
+        if dsn:
+            sentry_hook = SentryHook(dsn, environment=str(sentry_cfg.get("environment", "production")))
+
+    return sinks, sentry_hook
+
+
+def _build_monitor_source(cfg: MonitorConfig) -> LogMonitorSource:
+    if cfg.source == "file_tail":
+        return FileTailSource()
+    if cfg.source == "docker_logs":
+        return DockerLogsSource()
+    if cfg.source == "clickhouse_logs":
+        return ClickHouseLogsSource()
+    if cfg.source == "sentry_issues":
+        return SentryIssuesSource()
+    raise ValueError(f"unsupported monitor source: {cfg.source!r}")
 
 
 def _build_tracker(profile: ProjectProfile) -> TrackerAdapter:
@@ -110,14 +177,35 @@ def _run_poll_cycle(
     apply: bool = False,
     catalog: ModelCatalog | None = None,
 ) -> dict[str, Any]:
-    by_board = {p.tracker.board_id: p for p in profiles}
+    by_board: dict[str, list[ProjectProfile]] = {}
+    for p in profiles:
+        by_board.setdefault(p.tracker.board_id, []).append(p)
+
     pending = poller.poll_once()
-    summary: dict[str, Any] = {"boards": {}, "processed": []}
+    summary: dict[str, Any] = {"boards": {}, "monitors": {}, "processed": []}
+
+    # Run configured log monitors (deduped & sanitized)
+    monitor_pipe = MonitorIntakePipeline(store=store, journal=journal, dedup=ErrorDeduplicator(store))
+    for profile in profiles:
+        if not profile.monitors or budgets.is_paused(profile.id):
+            continue
+        adapter = poller.adapters[profile.tracker.board_id]
+        for mcfg in profile.monitors:
+            try:
+                mres = monitor_pipe.process_monitor(profile, mcfg, _build_monitor_source(mcfg), adapter)
+                summary["monitors"][f"{profile.id}:{mcfg.name}"] = {
+                    "created": list(mres.created_tickets),
+                    "proposed": list(mres.proposed_approvals),
+                    "suppressed": mres.suppressed,
+                    "storm_tripped": mres.storm_tripped,
+                }
+            except Exception as exc:
+                summary["monitors"][f"{profile.id}:{mcfg.name}"] = {"error": f"{type(exc).__name__}: {exc}"}
 
     for bid, tasks in pending.items():
-        profile = by_board[bid]
+        board_profiles = by_board[bid]
         summary["boards"][bid] = {
-            "project_id": profile.id,
+            "projects": [p.id for p in board_profiles],
             "pending": len(tasks),
             "keys": [t.key for t in tasks],
         }
@@ -126,14 +214,14 @@ def _run_poll_cycle(
             "board_poll",
             "confirmed",
             {"board_id": bid, "pending": len(tasks), "keys": [t.key for t in tasks[:20]]},
-            project_id=profile.id,
+            project_id=board_profiles[0].id,
         )
 
     for bid, health in poller.health.items():
         if bid not in summary["boards"]:
-            profile = by_board[bid]
+            board_profiles = by_board[bid]
             summary["boards"][bid] = {
-                "project_id": profile.id,
+                "projects": [p.id for p in board_profiles],
                 "error": health.last_error or "backoff",
             }
 
@@ -155,21 +243,43 @@ def _run_poll_cycle(
         )
 
     router = ModelRouter(catalog, provider_factory, budgets=budgets)
+    classifier = TaskClassifier(router)
+    explorer = RepoExplorer(router)
     guard = SelfRepairGuard()
 
     for bid, tasks in pending.items():
-        profile = by_board[bid]
-        if budgets.is_paused(profile.id) or not tasks:
+        board_profiles = by_board[bid]
+        if not tasks:
             continue
         adapter = poller.adapters[bid]
-        receipt_store = ReceiptStore(state_dir / "receipts" / f"{profile.id}.json")
         for candidate in tasks:
+            profile = board_profiles[0]
+            work_type = "bug"
+            complexity = "low"
+            if len(board_profiles) > 1 or profile.tracker.shared_board:
+                decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
+                if decision.needs_confirmation:
+                    store.create_approval(
+                        f"triage-{bid}-{candidate.key}",
+                        run_id=f"triage-{bid}-{candidate.key}",
+                        project_id=decision.project_id or profile.id,
+                        kind="triage_confirm",
+                        payload={"task_key": candidate.key, "decision": decision.project_id, "work_type": decision.work_type, "confidence": decision.confidence},
+                    )
+                    continue
+                profile = next(p for p in board_profiles if p.id == decision.project_id)
+                work_type = decision.work_type
+                complexity = decision.complexity
+
+            if budgets.is_paused(profile.id):
+                continue
+            receipt_store = ReceiptStore(state_dir / "receipts" / f"{profile.id}.json")
             if receipt_store.is_quarantined(candidate.key):
                 continue
             claimed_tuple = poller.claim_with_lease(bid, candidate)
             if claimed_tuple is None:
                 continue
-            claimed, lease, claim_token = claimed_tuple
+            claimed, lease, _ = claimed_tuple
             try:
                 engine = WorkflowEngine(
                     router=router,
@@ -177,6 +287,7 @@ def _run_poll_cycle(
                     store=store,
                     journal=journal,
                     budgets=budgets,
+                    explorer=explorer,
                     hosting_factory=_hosting_factory,
                     self_repair_guard=guard,
                 )
@@ -184,22 +295,23 @@ def _run_poll_cycle(
                 outcome = engine.execute(
                     profile,
                     claimed,
-                    work_type="bug",
-                    complexity="low",
+                    work_type=work_type,  # type: ignore[arg-type]
+                    complexity=complexity,  # type: ignore[arg-type]
                     receipt_store=receipt_store,
                     can_publish=lambda lk=lease_key, l=lease: (l.owned(lk) if l is not None else True),
                 )
-                adapter.post_comment(
-                    claimed.key,
-                    outcome.summary,
-                    idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-comment",
-                )
-                target_col = profile.tracker.review if outcome.success else profile.tracker.rework
-                adapter.transition(
-                    claimed,
-                    target_col,
-                    idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-finish",
-                )
+                if outcome.status != "awaiting_approval":
+                    adapter.post_comment(
+                        claimed.key,
+                        outcome.summary,
+                        idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-comment",
+                    )
+                    target_col = profile.tracker.review if outcome.success else profile.tracker.rework
+                    adapter.transition(
+                        claimed,
+                        target_col,
+                        idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-finish",
+                    )
                 summary["processed"].append(
                     {"project_id": profile.id, "task_key": claimed.key, "status": outcome.status, "branch": outcome.branch}
                 )
@@ -252,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp.add_argument("--profile", type=Path)
     p_mcp.add_argument("--profiles-dir", type=Path)
     p_mcp.add_argument("--state-dir", type=Path)
+    p_mcp.add_argument("--execution", type=Path)
     p_mcp.add_argument("--scope", choices=("read", "intake", "control"), default="read")
 
     args = parser.parse_args(argv)
@@ -273,8 +386,9 @@ def main(argv: list[str] | None = None) -> int:
 
     profiles = _load_profiles(args)
     sdir = _state_dir(args, exec_cfg)
+    sinks, sentry_hook = build_observability_sinks(exec_cfg, sdir)
     store = StateStore(sdir / "state.db")
-    journal = EventJournal(store, component="worker" if args.command == "run" else "control")
+    journal = EventJournal(store, component="worker" if args.command == "run" else "control", sinks=sinks)
     rt = exec_cfg.get("runtime") or {}
     budgets = BudgetManager(
         store,
@@ -290,11 +404,16 @@ def main(argv: list[str] | None = None) -> int:
     def make_lease():
         return KeeperLease() if lease_backend == "keeper" else LocalLease(sdir / "leases")
 
-    poller = MultiBoardPoller([_build_tracker(p) for p in profiles], lease_factory=make_lease) if profiles else None
+    # Deduplicate trackers by board_id so shared boards are polled once
+    unique_trackers: dict[str, TrackerAdapter] = {}
+    for p in profiles:
+        if p.tracker.board_id not in unique_trackers:
+            unique_trackers[p.tracker.board_id] = _build_tracker(p)
+    poller = MultiBoardPoller(list(unique_trackers.values()), lease_factory=make_lease) if unique_trackers else None
 
     def poll_readonly() -> dict[str, Any]:
         if poller is None:
-            return {"boards": {}, "processed": []}
+            return {"boards": {}, "monitors": {}, "processed": []}
         return _run_poll_cycle(
             profiles=profiles,
             poller=poller,
@@ -361,8 +480,9 @@ def main(argv: list[str] | None = None) -> int:
                     while True:
                         try:
                             poll_readonly()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            if sentry_hook is not None:
+                                sentry_hook.capture_exception(exc, tags={"component": "control_poller"})
                         time.sleep(max(10, args.poll_interval))
 
                 threading.Thread(target=_bg_poll, daemon=True).start()
@@ -375,6 +495,10 @@ def main(argv: list[str] | None = None) -> int:
 
             run_stdio_mcp(service, AuthContext(actor="mcp", scope=args.scope))
             return 0
+    except Exception as exc:
+        if sentry_hook is not None:
+            sentry_hook.capture_exception(exc, tags={"command": args.command})
+        raise
     finally:
         store.close()
     return 0
