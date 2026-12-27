@@ -486,8 +486,6 @@ class AgyProvider:
             "bash",
             "shell",
             "read_url_content",
-            "invoke_subagent",
-            "define_subagent",
             "swarm",
         }
     )
@@ -781,10 +779,12 @@ class AgyProvider:
                         continue
                     stype = step.get("step_type")
                     if stype == "subagent":
-                        raise RejectedReply(
-                            {"provider": self.name, "model_requested": self.model},
-                            "disallowed subagent event from agy",
-                        )
+                        if not self.agentic_mode:
+                            raise RejectedReply(
+                                {"provider": self.name, "model_requested": self.model},
+                                "disallowed subagent event from agy",
+                            )
+                        continue
                     if stype in ("assistant", "planner_response", "message"):
                         cand_txt = str(step.get("response") or step.get("text") or step.get("content") or "").strip()
                         if not cand_txt:
