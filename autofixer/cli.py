@@ -564,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sup.add_argument("--profiles-dir", type=Path)
     p_sup.add_argument("--models", type=Path)
     p_sup.add_argument("--apply", action="store_true", help="Apply Level-1 actions and send Level-2 alerts (default is dry-run)")
-    p_sup.add_argument("--stale-minutes", type=int, default=20)
+    p_sup.add_argument("--stale-minutes", type=int, default=45)
     p_sup.add_argument("--failure-threshold", type=int, default=2)
     p_sup.add_argument("--state-dir", type=Path)
     p_sup.add_argument("--execution", type=Path)

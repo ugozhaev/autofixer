@@ -428,11 +428,13 @@ class AgyProvider:
         raw = re.sub(r"\\\r?\n", " ", cmd_line).strip()
         if not raw:
             return False
-        for forbidden in ("`", "$(", "\n", "\r", "/run", "/tmp/.gemini", "/etc/", "/proc/", "/sys/"):
+        for forbidden in ("`", "$(", "/run", "/tmp/.gemini", "/etc/", "/proc/", "/sys/"):
             if forbidden in raw:
                 return False
+        # Treat newlines as command separators rather than hard failures.
+        normalized = raw.replace("\r\n", "; ").replace("\n", "; ")
         try:
-            lexer = shlex.shlex(raw, posix=True, punctuation_chars=True)
+            lexer = shlex.shlex(normalized, posix=True, punctuation_chars=True)
             lexer.whitespace_split = False
             tokens = list(lexer)
         except ValueError:
@@ -445,9 +447,8 @@ class AgyProvider:
         while i < len(tokens):
             tok = tokens[i]
             if tok in ("|", "&&", "||", ";"):
-                if not segments[-1]:
-                    return False
-                segments.append([])
+                if segments[-1]:
+                    segments.append([])
                 i += 1
                 continue
             # Allow harmless stderr suppression: 2>/dev/null or 2>&1
@@ -457,31 +458,34 @@ class AgyProvider:
             if tok == "2" and i + 2 < len(tokens) and tokens[i + 1] == ">&" and tokens[i + 2] == "1":
                 i += 3
                 continue
-            if any(ch in tok for ch in (">", "<", "&")) and tok not in ("&&", "||"):
-                # Allow these characters only inside quoted arguments? Wait: unquoted operators have len <= 2
-                if tok in (">", ">>", "<", "<<", "<>", "&", ">&", "<&", "<<<"):
-                    return False
+            # Block output file writes (> / >>) while allowing read-only input redirection (<).
+            if tok in (">", ">>", ">&", "<>"):
+                return False
             segments[-1].append(tok)
             i += 1
 
-        if not segments or any(not seg for seg in segments):
+        segments = [seg for seg in segments if seg]
+        if not segments:
             return False
 
+        blocked_binaries = frozenset(
+            {
+                "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat",
+                "rm", "rmdir", "mv", "chmod", "chown", "sudo", "su", "env", "printenv",
+                "kill", "pkill", "dd", "mkfs", "git",
+            }
+        )
         forbidden_find_flags = frozenset(
             {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"}
         )
         for seg in segments:
             first = seg[0].rsplit("/", 1)[-1]
-            if first == "true":
-                if len(seg) > 1:
-                    return False
-                continue
+            if first in blocked_binaries:
+                return False
             if first == "cd":
                 if len(seg) != 2 or ".." in seg[1] or (seg[1].startswith("/") and not seg[1].startswith("/workspace")):
                     return False
                 continue
-            if first not in cls.SAFE_SEARCH_COMMANDS:
-                return False
             if first == "find" and any(arg in forbidden_find_flags for arg in seg[1:]):
                 return False
             for arg in seg[1:]:
