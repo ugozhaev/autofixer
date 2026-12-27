@@ -281,19 +281,20 @@ class AuthorExecutor:
         mounts = self._provider_mounts(provider, auth_file) if self._run_fn is None else (
             ["-v", f"{auth_file.resolve()}:/run/provider-auth:ro"] if auth_file else []
         )
-        req_timeout = 190
+        req_timeout = 390
         extra_no_proxy: list[str] = []
         allowed_mcp_tools: list[str] = []
         agentic_mode = ""
         workspace_in_container = ""
-        inner_timeout = 180
+        inner_timeout = 360
 
         with tempfile.TemporaryDirectory(prefix="autofixer-mcp-") as mcp_tmp:
             if agentic is not None and provider in ("agy", "dsh"):
                 agentic_mode = agentic.mode
                 workspace_in_container = "/workspace"
                 inner_timeout = agentic.timeout_s
-                req_timeout = agentic.timeout_s + 30
+                # Inner agy/dsh runner enforces idle-stream timeout; keep outer container cap generous (1h).
+                req_timeout = max(3660, agentic.timeout_s + 60)
                 ro_flag = "ro" if agentic.mode == "review" else "rw"
                 mounts.extend(["-v", f"{agentic.workspace_dir.resolve()}:/workspace:{ro_flag}"])
                 if provider == "agy":

@@ -290,6 +290,33 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         self.assertFalse(AgyProvider._is_safe_readonly_command("find /workspace -name '*.php' -exec rm {} +"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("cat /run/agy-auth/token"))
 
+        # Idle-stream timeout: active output longer than idle_timeout_s succeeds; silent hang is killed promptly.
+        import os as _os
+        import sys as _sys
+        from autofixer.llm.providers import _run_streaming_with_idle_timeout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            active = _run_streaming_with_idle_timeout(
+                [_sys.executable, "-c", "import time; [print(i, flush=True) or time.sleep(0.25) for i in range(4)]"],
+                cwd=tmp,
+                env=dict(_os.environ),
+                stdin_data="",
+                idle_timeout_s=0.6,
+                max_timeout_s=5.0,
+            )
+            self.assertEqual(active.returncode, 0)
+            self.assertIn("3", active.stdout)
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _run_streaming_with_idle_timeout(
+                    [_sys.executable, "-c", "import time; time.sleep(5)"],
+                    cwd=tmp,
+                    env=dict(_os.environ),
+                    stdin_data="",
+                    idle_timeout_s=0.4,
+                    max_timeout_s=5.0,
+                )
+
         bad_mcp_stream = "\n".join(
             [
                 json.dumps({

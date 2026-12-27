@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shlex
 import subprocess
 import tempfile
@@ -17,6 +18,84 @@ try:
     from ..core.json_utils import loads_strict
 except ImportError:
     from json_utils import loads_strict  # type: ignore[no-redef]
+
+
+def _run_streaming_with_idle_timeout(
+    cmd: list[str],
+    *,
+    cwd: Path | str,
+    env: dict[str, str],
+    stdin_data: str,
+    idle_timeout_s: float,
+    max_timeout_s: float = 3600.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run a streaming CLI subprocess, killing it only after true stream silence (idle_timeout_s) or max_timeout_s."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        if stdin_data:
+            proc.stdin.write(stdin_data.encode("utf-8"))
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    started = time.monotonic()
+    last_activity = started
+
+    try:
+        while sel.get_map():
+            now = time.monotonic()
+            idle_rem = idle_timeout_s - (now - last_activity)
+            max_rem = max_timeout_s - (now - started)
+            if idle_rem <= 0 or max_rem <= 0:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise subprocess.TimeoutExpired(cmd, idle_timeout_s if idle_rem <= 0 else max_timeout_s)
+            wait_s = min(0.5, idle_rem, max_rem)
+            events = sel.select(timeout=wait_s)
+            if not events:
+                if proc.poll() is not None:
+                    for key in list(sel.get_map().values()):
+                        chunk = os.read(key.fd, 65536)
+                        if chunk:
+                            (out_chunks if key.data == "stdout" else err_chunks).append(chunk)
+                        sel.unregister(key.fileobj)
+                    break
+                continue
+            for key, _ in events:
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                last_activity = time.monotonic()
+                (out_chunks if key.data == "stdout" else err_chunks).append(chunk)
+        rc = proc.wait(timeout=15)
+    finally:
+        sel.close()
+        try:
+            proc.stdout.close()
+            proc.stderr.close()
+        except OSError:
+            pass
+
+    return subprocess.CompletedProcess(
+        cmd,
+        rc,
+        stdout=b"".join(out_chunks).decode("utf-8", errors="replace"),
+        stderr=b"".join(err_chunks).decode("utf-8", errors="replace"),
+    )
 
 
 class RejectedReply(ValueError):
@@ -179,7 +258,7 @@ class OpenAICompatProvider:
         start = time.monotonic()
         opener = _proxy_opener(self.endpoint)
         try:
-            with opener.open(req, timeout=150) as resp:
+            with opener.open(req, timeout=360) as resp:
                 envelope = loads_strict(resp.read())
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise OSError(f"{self.name} request failed: {exc}") from exc
@@ -254,7 +333,7 @@ class CodexProvider:
                 "-",
             ]
             start = time.monotonic()
-            proc = subprocess.run(cmd, cwd=folder, env=env, timeout=150, input=prompt, capture_output=True, text=True)
+            proc = subprocess.run(cmd, cwd=folder, env=env, timeout=360, input=prompt, capture_output=True, text=True)
             if proc.returncode or result_file.is_symlink() or not result_file.is_file():
                 raise OSError("codex did not return a valid result")
             usage: dict[str, Any] = {}
@@ -320,7 +399,7 @@ class ClaudeProvider:
                 json.dumps(schema),
             ]
             start = time.monotonic()
-            proc = subprocess.run(cmd, cwd=folder, env=env, timeout=150, input=prompt, capture_output=True, text=True)
+            proc = subprocess.run(cmd, cwd=folder, env=env, timeout=360, input=prompt, capture_output=True, text=True)
             if proc.returncode or len(proc.stdout) > 262144:
                 raise OSError("unconfirmed claude result")
             envelope = loads_strict(proc.stdout)
@@ -646,8 +725,18 @@ class AgyProvider:
                 + "\n"
             )
             start = time.monotonic()
-            try:
-                proc = self._run_cmd(
+
+            def _exec_agy() -> subprocess.CompletedProcess[str]:
+                if self._run_cmd is subprocess.run:
+                    return _run_streaming_with_idle_timeout(
+                        cmd,
+                        cwd=work_cwd,
+                        env=env,
+                        stdin_data=stdin_payload,
+                        idle_timeout_s=float(self.timeout_s),
+                        max_timeout_s=3600.0,
+                    )
+                return self._run_cmd(
                     cmd,
                     cwd=work_cwd,
                     env=env,
@@ -656,22 +745,17 @@ class AgyProvider:
                     capture_output=True,
                     text=True,
                 )
+
+            try:
+                proc = _exec_agy()
             except subprocess.TimeoutExpired as exc:
-                raise OSError(f"agy timed out after {self.timeout_s}s") from exc
+                raise OSError(f"agy idle-timed out after {self.timeout_s}s without stream activity") from exc
             if proc.returncode and "authentication failed or timed out" in (proc.stderr or "").lower():
                 time.sleep(2)
                 try:
-                    proc = self._run_cmd(
-                        cmd,
-                        cwd=work_cwd,
-                        env=env,
-                        input=stdin_payload,
-                        timeout=self.timeout_s,
-                        capture_output=True,
-                        text=True,
-                    )
+                    proc = _exec_agy()
                 except subprocess.TimeoutExpired as exc:
-                    raise OSError(f"agy timed out after {self.timeout_s}s (retry)") from exc
+                    raise OSError(f"agy idle-timed out after {self.timeout_s}s without stream activity (retry)") from exc
             if proc.returncode:
                 err_tail = (proc.stderr or "").strip()[-400:]
                 raise OSError(f"agy exited with status {proc.returncode}: {err_tail}")
@@ -889,17 +973,27 @@ class DshProvider:
             )
             start = time.monotonic()
             try:
-                proc = self._run_cmd(
-                    cmd,
-                    cwd=work_cwd,
-                    env=env,
-                    input=full_prompt,
-                    timeout=self.timeout_s,
-                    capture_output=True,
-                    text=True,
-                )
+                if self._run_cmd is subprocess.run:
+                    proc = _run_streaming_with_idle_timeout(
+                        cmd,
+                        cwd=work_cwd,
+                        env=env,
+                        stdin_data=full_prompt,
+                        idle_timeout_s=float(self.timeout_s),
+                        max_timeout_s=3600.0,
+                    )
+                else:
+                    proc = self._run_cmd(
+                        cmd,
+                        cwd=work_cwd,
+                        env=env,
+                        input=full_prompt,
+                        timeout=self.timeout_s,
+                        capture_output=True,
+                        text=True,
+                    )
             except subprocess.TimeoutExpired as exc:
-                raise OSError(f"dsh timed out after {self.timeout_s}s") from exc
+                raise OSError(f"dsh idle-timed out after {self.timeout_s}s without stream activity") from exc
             if proc.returncode:
                 err_tail = (proc.stderr or "").strip()[-400:]
                 raise OSError(f"dsh exited with status {proc.returncode}: {err_tail}")
