@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from ..core.budgets import BudgetManager
 from ..core.models import BudgetPolicy, ComplexityTier, ModelPolicy
-from .executor import NetworkConfig
+from .executor import AgenticContext, ContainerLLMProvider, NetworkConfig
 from .providers import LLMProvider, ProviderResult, RejectedReply
 
 COMPLEXITY_LADDER: tuple[ComplexityTier, ...] = ("low", "medium", "high")
@@ -96,10 +96,20 @@ class ModelRouter:
             raise ValueError(f"unknown model tier {tier_name!r} in project policy")
         return self.catalog.tiers[tier_name]
 
+    def select_reviewer_tiers(self, policy: ModelPolicy) -> list[TierSpec]:
+        names: list[str] = [policy.reviewer]
+        for item in policy.reviewer_fallback:
+            if item and item not in names:
+                names.append(item)
+        tiers: list[TierSpec] = []
+        for name in names:
+            if name not in self.catalog.tiers:
+                raise ValueError(f"unknown reviewer tier {name!r}")
+            tiers.append(self.catalog.tiers[name])
+        return tiers
+
     def select_reviewer_tier(self, policy: ModelPolicy) -> TierSpec:
-        if policy.reviewer not in self.catalog.tiers:
-            raise ValueError(f"unknown reviewer tier {policy.reviewer!r}")
-        return self.catalog.tiers[policy.reviewer]
+        return self.select_reviewer_tiers(policy)[0]
 
     def select_triage_tiers(self, policy: ModelPolicy) -> list[TierSpec]:
         names: list[str] = [policy.triage]
@@ -168,6 +178,7 @@ class ModelRouter:
         prompt: str,
         schema: dict[str, Any],
         allow_project_paused: bool = False,
+        agentic: AgenticContext | None = None,
     ) -> tuple[ProviderResult, float]:
         if self.budgets is not None:
             self.budgets.check_allowed(
@@ -177,7 +188,10 @@ class ModelRouter:
                 allow_project_paused=allow_project_paused,
             )
         provider = self.provider_factory(tier)
-        result = provider.structured(prompt, schema)
+        if agentic is not None and isinstance(provider, ContainerLLMProvider):
+            result = provider.structured(prompt, schema, agentic=agentic)
+        else:
+            result = provider.structured(prompt, schema)
         cost = tier.estimate_cost(result.input_tokens, result.output_tokens)
         if self.budgets is not None:
             self.budgets.record_usage(project_id, run_id, result.total_tokens, cost)

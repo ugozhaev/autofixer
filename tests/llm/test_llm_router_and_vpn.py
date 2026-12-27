@@ -187,6 +187,165 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         with self.assertRaises(RejectedReply):
             p_bad.structured("Return ok=true", schema)
 
+    def test_agy_agentic_modes_enforce_tool_and_mcp_allowlists_and_reviewer_fallback(self):
+        import json
+        import subprocess
+        from autofixer.core.models import (
+            BudgetPolicy,
+            McpServerConfig,
+            ModelPolicy,
+            PatchSet,
+            ProjectProfile,
+            RepoConfig,
+            Task,
+            TrackerConfig,
+            VerificationResult,
+        )
+        from autofixer.llm.providers import FakeProvider
+        from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
+        from autofixer.vcs.patch import collect_patch_from_dir
+        from autofixer.workflows.reviewer import IndependentReviewer
+
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["ok"],
+            "properties": {"ok": {"type": "boolean"}},
+        }
+        # 1. Agentic edit mode allows read_file + allowlisted MCP tool, rejects run_command and non-allowlisted MCP tool
+        ok_agentic_stream = "\n".join(
+            [
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_file"}}),
+                json.dumps({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "tool",
+                        "state": "DONE",
+                        "tool_name": "call_mcp_tool",
+                        "tool_info": {"parameters": {"ServerName": "srv", "ToolName": "read_only"}},
+                    },
+                }),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": {"ok": True}}}),
+            ]
+        )
+        p_edit = AgyProvider(
+            model="gemini-4-neon-high",
+            effort="high",
+            agentic_mode="edit",
+            workspace_dir="/workspace",
+            allowed_mcp_tools=("srv/read_only",),
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=ok_agentic_stream, stderr=""),
+        )
+        res = p_edit.structured("Fix bug", schema)
+        self.assertEqual(res.reply, {"ok": True})
+        self.assertEqual(res.metadata["tools_used"], ["read_file", "call_mcp_tool"])
+
+        bad_mcp_stream = "\n".join(
+            [
+                json.dumps({
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "tool",
+                        "state": "DONE",
+                        "tool_name": "call_mcp_tool",
+                        "tool_info": {"parameters": {"ServerName": "srv", "ToolName": "write_all"}},
+                    },
+                }),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": {"ok": True}}}),
+            ]
+        )
+        p_bad_mcp = AgyProvider(
+            model="gemini-4-neon-high",
+            effort="high",
+            agentic_mode="edit",
+            workspace_dir="/workspace",
+            allowed_mcp_tools=("srv/read_only",),
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=bad_mcp_stream, stderr=""),
+        )
+        with self.assertRaises(RejectedReply):
+            p_bad_mcp.structured("Fix bug", schema)
+
+        # 2. Agentic review mode rejects write tools even if emitted
+        review_write_stream = "\n".join(
+            [
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "edit_file"}}),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": {"ok": True}}}),
+            ]
+        )
+        p_rev_write = AgyProvider(
+            model="claude-opus-5-5-high",
+            effort="high",
+            agentic_mode="review",
+            workspace_dir="/workspace",
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=review_write_stream, stderr=""),
+        )
+        with self.assertRaises(RejectedReply):
+            p_rev_write.structured("Review diff", schema)
+
+        # 3. Host-side collect_patch_from_dir validates edit_paths and rejects forbidden edits
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = Path(tmp)
+            (wdir / "app/src").mkdir(parents=True)
+            (wdir / "app/config").mkdir(parents=True)
+            (wdir / "app/src/a.php").write_text("<?php echo 2;\n", encoding="utf-8")
+            (wdir / "app/config/secret.php").write_text("<?php $k = 1;\n", encoding="utf-8")
+            prof = ProjectProfile(
+                id="demo",
+                tracker=TrackerConfig(board_id="b", type="memory"),
+                repos={
+                    "app": RepoConfig(
+                        alias="app",
+                        path=wdir / "app",
+                        edit_paths=("src/**/*.php",),
+                        forbidden_paths=("config/**",),
+                    )
+                },
+                models=ModelPolicy(
+                    low="m1", medium="m1", high="m1", reviewer="rev1", reviewer_fallback=("rev2",), triage="m1"
+                ),
+                mcp_servers=(McpServerConfig(name="srv", url="https://example.org/mcp", allowed_tools=("read_only",)),),
+            )
+            baseline = {"app": {"src/a.php": "<?php echo 1;\n", "config/secret.php": "<?php $k = 1;\n"}}
+            patch = collect_patch_from_dir(prof, baseline, wdir)
+            self.assertEqual(list(patch.files_by_repo["app"].keys()), ["src/a.php"])
+
+            (wdir / "app/config/secret.php").write_text("<?php $k = 2;\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                collect_patch_from_dir(prof, baseline, wdir)
+
+            # 4. IndependentReviewer falls back to rev2 when rev1 raises OSError (quota/rate limit)
+            cat = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "m1": TierSpec("m1", "fake", "m-exec"),
+                    "rev1": TierSpec("rev1", "fake", "m-opus"),
+                    "rev2": TierSpec("rev2", "fake", "m-astra"),
+                },
+            )
+            calls = []
+
+            def factory(tier: TierSpec):
+                def handle(prompt: str, sch: dict):
+                    calls.append(tier.name)
+                    if tier.name == "rev1":
+                        raise OSError("quota exhausted")
+                    ctx = json.loads(prompt.split("\nDATA\n", 1)[1])["context"]
+                    return {"context": ctx, "approved": True, "summary": "ok via fallback", "findings": []}
+
+                return FakeProvider(handle, model=tier.model)
+
+            router = ModelRouter(cat, factory)
+            verdict = IndependentReviewer(router).review(
+                profile=prof,
+                run_id="r-fb",
+                task=Task(board_id="b", key="D-1", version=1, title="Bug", description="Fix", status="IN PROGRESS"),
+                patch=patch,
+                verification=VerificationResult(passed=True, summary="ok"),
+            )
+            self.assertEqual(calls, ["rev1", "rev2"])
+            self.assertTrue(verdict.approved)
+            self.assertEqual(verdict.model, "m-astra")
+
 
 if __name__ == "__main__":
     unittest.main()

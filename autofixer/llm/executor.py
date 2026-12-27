@@ -6,15 +6,26 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import tempfile
 from typing import Any, Callable, Literal
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from ..core.json_utils import loads_strict
+from ..core.models import McpServerConfig
 from ..core.security import redact_text
 from .providers import LLMProvider, ProviderResult, RejectedReply
 
 NetworkMode = Literal["direct", "proxy", "vpn_sidecar"]
+
+
+@dataclass(frozen=True)
+class AgenticContext:
+    workspace_dir: Path
+    mode: Literal["edit", "review"]
+    mcp_servers: tuple[McpServerConfig, ...] = ()
+    timeout_s: int = 300
 
 
 class VpnPreflightError(OSError):
@@ -205,6 +216,43 @@ class AuthorExecutor:
         parsed = loads_strict(raw)
         return str(parsed["version"])
 
+    def _build_mcp_config_file(
+        self,
+        servers: tuple[McpServerConfig, ...],
+        tmp_dir: Path,
+    ) -> tuple[Path | None, list[str], list[str]]:
+        if not servers:
+            return None, [], []
+        mcp_map: dict[str, Any] = {}
+        allowed_tools: list[str] = []
+        hosts: list[str] = []
+        for srv in servers:
+            token = ""
+            if srv.auth_env:
+                token = os.environ.get(srv.auth_env, "").strip()
+            elif srv.auth_json_path:
+                auth_path = Path(srv.auth_json_path).expanduser()
+                if auth_path.is_file() and not auth_path.is_symlink():
+                    raw = json.loads(auth_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        token = str(raw.get(srv.auth_json_field, "")).strip()
+            entry: dict[str, Any] = {
+                "serverUrl": srv.url,
+                "timeoutSeconds": srv.timeout_s,
+            }
+            if token:
+                entry["headers"] = {"Authorization": f"Bearer {token}"}
+            mcp_map[srv.name] = entry
+            for tname in srv.allowed_tools:
+                allowed_tools.append(f"{srv.name}/{tname}")
+            host = (urllib.parse.urlparse(srv.url).hostname or "").strip()
+            if host and host not in hosts:
+                hosts.append(host)
+        cfg_file = tmp_dir / "mcp_config.json"
+        cfg_file.write_text(json.dumps({"mcpServers": mcp_map}), encoding="utf-8")
+        os.chmod(cfg_file, 0o600)
+        return cfg_file, allowed_tools, hosts
+
     def invoke(
         self,
         *,
@@ -215,39 +263,72 @@ class AuthorExecutor:
         schema: dict[str, Any],
         auth_file: Path | None = None,
         endpoint: str = "",
+        agentic: AgenticContext | None = None,
     ) -> ProviderResult:
         self.preflight()
         mounts = self._provider_mounts(provider, auth_file) if self._run_fn is None else (
             ["-v", f"{auth_file.resolve()}:/run/provider-auth:ro"] if auth_file else []
         )
-        cmd, env = self.build_compose_command(mounts)
-        packet = json.dumps(
-            {
-                "provider": provider,
-                "model": model,
-                "effort": effort,
-                "text": prompt,
-                "schema": schema,
-                "endpoint": endpoint,
-            },
-            allow_nan=False,
-        )
-        if self._run_fn is not None:
-            raw = self._run_fn(cmd, packet, env)
-        else:
-            try:
-                raw = subprocess.check_output(
-                    cmd,
-                    cwd=self.compose_root,
-                    env=env,
-                    input=packet,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=190,
+        req_timeout = 190
+        extra_no_proxy: list[str] = []
+        allowed_mcp_tools: list[str] = []
+        agentic_mode = ""
+        workspace_in_container = ""
+        inner_timeout = 180
+
+        with tempfile.TemporaryDirectory(prefix="autofixer-mcp-") as mcp_tmp:
+            if agentic is not None and provider == "agy":
+                agentic_mode = agentic.mode
+                workspace_in_container = "/workspace"
+                inner_timeout = agentic.timeout_s
+                req_timeout = agentic.timeout_s + 30
+                ro_flag = "ro" if agentic.mode == "review" else "rw"
+                mounts.extend(["-v", f"{agentic.workspace_dir.resolve()}:/workspace:{ro_flag}"])
+                cfg_file, allowed_mcp_tools, extra_no_proxy = self._build_mcp_config_file(
+                    agentic.mcp_servers, Path(mcp_tmp)
                 )
-            except subprocess.CalledProcessError as exc:
-                tail = redact_text((exc.stderr or "").strip())[-500:]
-                raise OSError(f"author container failed (rc={exc.returncode}): {tail}") from exc
+                if cfg_file is not None:
+                    mounts.extend(["-v", f"{cfg_file.resolve()}:/run/mcp-config.json:ro"])
+
+            cmd, env = self.build_compose_command(mounts)
+            if extra_no_proxy and "AUTOFIXER_NO_PROXY" in env:
+                existing_np = [x.strip() for x in env["AUTOFIXER_NO_PROXY"].split(",") if x.strip()]
+                for h in extra_no_proxy:
+                    if h not in existing_np:
+                        existing_np.append(h)
+                env["AUTOFIXER_NO_PROXY"] = ",".join(existing_np)
+
+            packet = json.dumps(
+                {
+                    "provider": provider,
+                    "model": model,
+                    "effort": effort,
+                    "text": prompt,
+                    "schema": schema,
+                    "endpoint": endpoint,
+                    "agentic_mode": agentic_mode,
+                    "workspace_dir": workspace_in_container,
+                    "allowed_mcp_tools": allowed_mcp_tools,
+                    "timeout_s": inner_timeout,
+                },
+                allow_nan=False,
+            )
+            if self._run_fn is not None:
+                raw = self._run_fn(cmd, packet, env)
+            else:
+                try:
+                    raw = subprocess.check_output(
+                        cmd,
+                        cwd=self.compose_root,
+                        env=env,
+                        input=packet,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=req_timeout,
+                    )
+                except subprocess.CalledProcessError as exc:
+                    tail = redact_text((exc.stderr or "").strip())[-500:]
+                    raise OSError(f"author container failed (rc={exc.returncode}): {tail}") from exc
         parsed = loads_strict(raw)
         if "rejected" in parsed:
             raise RejectedReply(parsed["rejected"])
@@ -269,7 +350,13 @@ class ContainerLLMProvider:
         self.effort = effort
         self.endpoint = endpoint
 
-    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
+    def structured(
+        self,
+        prompt: str,
+        schema: dict[str, Any],
+        *,
+        agentic: AgenticContext | None = None,
+    ) -> ProviderResult:
         return self.executor.invoke(
             provider=self.name,
             model=self.model,
@@ -277,4 +364,5 @@ class ContainerLLMProvider:
             prompt=prompt,
             schema=schema,
             endpoint=self.endpoint,
+            agentic=agentic,
         )

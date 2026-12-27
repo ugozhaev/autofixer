@@ -10,6 +10,7 @@ from .models import (
     BudgetPolicy,
     CrossRepoConfig,
     DeliveryPolicy,
+    McpServerConfig,
     ModelPolicy,
     MonitorConfig,
     ProjectProfile,
@@ -236,15 +237,25 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         triage_escalation = tuple(x.strip() for x in raw_triage_esc)
     else:
         raise ValueError("models.triage_escalation must be a tier name or list of tier names")
+    raw_rev_fb = mod_raw.get("reviewer_fallback", [])
+    if isinstance(raw_rev_fb, str):
+        reviewer_fallback = (raw_rev_fb.strip(),) if raw_rev_fb.strip() else ()
+    elif isinstance(raw_rev_fb, list) and all(isinstance(x, str) and x.strip() for x in raw_rev_fb):
+        reviewer_fallback = tuple(x.strip() for x in raw_rev_fb)
+    else:
+        raise ValueError("models.reviewer_fallback must be a tier name or list of tier names")
     models = ModelPolicy(
         low=str(mod_raw.get("low", "fast-default")).strip(),
         medium=str(mod_raw.get("medium", "balanced-default")).strip(),
         high=str(mod_raw.get("high", "strong-default")).strip(),
         reviewer=str(mod_raw.get("reviewer", "strong-reviewer")).strip(),
+        reviewer_fallback=reviewer_fallback,
         triage=str(mod_raw.get("triage", "fast-default")).strip(),
         triage_escalation=triage_escalation,
         escalation=bool(mod_raw.get("escalation", True)),
         max_attempts=_check_positive_int(mod_raw.get("max_attempts", 3), "models.max_attempts"),
+        agentic_executor=bool(mod_raw.get("agentic_executor", False)),
+        agentic_reviewer=bool(mod_raw.get("agentic_reviewer", False)),
     )
 
     bud_raw = raw.get("budgets", {})
@@ -321,6 +332,42 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
             )
         )
 
+    raw_mcp = raw.get("mcp_servers", [])
+    if not isinstance(raw_mcp, list):
+        raise ValueError("mcp_servers must be an array of tables")
+    mcp_servers: list[McpServerConfig] = []
+    seen_mcp: set[str] = set()
+    for entry in raw_mcp:
+        if not isinstance(entry, dict):
+            raise ValueError("each [[mcp_servers]] entry must be a table")
+        mname = str(entry.get("name", "")).strip()
+        if not mname or not ID_RE.fullmatch(mname) or mname in seen_mcp:
+            raise ValueError(f"invalid or duplicate mcp_servers.name: {mname!r}")
+        seen_mcp.add(mname)
+        murl = str(entry.get("url", "")).strip()
+        if not (murl.startswith("https://") or murl.startswith("http://")):
+            raise ValueError(f"mcp_servers.{mname}.url must be http(s):// URL")
+        raw_tools = entry.get("allowed_tools", [])
+        if (
+            not isinstance(raw_tools, list)
+            or not raw_tools
+            or not all(isinstance(t, str) and t.strip() and "*" not in t for t in raw_tools)
+        ):
+            raise ValueError(
+                f"mcp_servers.{mname}.allowed_tools must be a non-empty list of explicit tool names without wildcards"
+            )
+        mcp_servers.append(
+            McpServerConfig(
+                name=mname,
+                url=murl,
+                auth_env=str(entry.get("auth_env", "")).strip(),
+                auth_json_path=str(entry.get("auth_json_path", "")).strip(),
+                auth_json_field=str(entry.get("auth_json_field", "access_token")).strip() or "access_token",
+                allowed_tools=tuple(t.strip() for t in raw_tools),
+                timeout_s=_check_positive_int(entry.get("timeout_s", 30), f"mcp_servers.{mname}.timeout_s"),
+            )
+        )
+
     return ProjectProfile(
         id=project_id,
         repos=repos,
@@ -335,6 +382,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         backlog=backlog,
         sprint=sprint,
         monitors=tuple(monitors),
+        mcp_servers=tuple(mcp_servers),
         source_path=source_path,
     )
 

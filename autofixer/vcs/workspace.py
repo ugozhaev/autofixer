@@ -220,6 +220,28 @@ class MultiRepoWorkspace:
             for alias, blobs in self.expected_blobs.items()
         }
 
+    def export_sanitized_dir(
+        self,
+        dest: Path,
+        *,
+        overlay: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, dict[str, str]]:
+        """Export the already-sanitized multi-repo snapshot (plus optional overlay) into a clean directory."""
+        dest.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest, 0o755)
+        baseline = self.files_by_repo()
+        for alias, files in baseline.items():
+            repo_dir = dest / alias
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            merged = dict(files)
+            if overlay and alias in overlay:
+                merged.update(overlay[alias])
+            for rel, content in merged.items():
+                target = repo_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+        return baseline
+
     def tree_paths(self) -> list[str]:
         paths: list[str] = []
         for alias in sorted(self.bases):

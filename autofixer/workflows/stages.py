@@ -1,12 +1,28 @@
-"""Staged structured LLM controller (analysis -> plan -> repro_test -> edit -> decision)."""
+"""Staged structured LLM controller (analysis -> plan -> repro_test -> edit -> decision) and agentic edit mode."""
 import json
+from pathlib import Path
+import tempfile
 from typing import Any
 
 from ..core.json_utils import digest
 from ..core.models import ComplexityTier, FileEdit, PatchSet, ProjectProfile, Task
 from ..core.security import redact_text
+from ..llm.executor import AgenticContext
 from ..llm.router import ModelRouter
-from ..vcs.patch import apply_edits, parse_qualified_path, validate_edit_path
+from ..vcs.patch import apply_edits, collect_patch_from_dir, parse_qualified_path, validate_edit_path
+from ..vcs.workspace import MultiRepoWorkspace
+
+AGENTIC_EDIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["context", "cause", "summary", "edited_files"],
+    "properties": {
+        "context": {"type": "string"},
+        "cause": {"type": "string"},
+        "summary": {"type": "string"},
+        "edited_files": {"type": "array", "items": {"type": "string"}},
+    },
+}
 
 DECISIONS = ("RETRY_FIX", "REVISE_PLAN", "RETHINK_CAUSE", "INSUFFICIENT_DATA")
 
@@ -237,3 +253,73 @@ class StageController:
             total_cost,
             model_used,
         )
+
+    def run_agentic_edit(
+        self,
+        *,
+        profile: ProjectProfile,
+        workspace: MultiRepoWorkspace,
+        run_id: str,
+        task: Task,
+        complexity: ComplexityTier,
+        attempt: int,
+        history: list[dict[str, Any]] | None = None,
+    ) -> tuple[PatchSet, int, float, str, dict[str, Any]]:
+        """Run an isolated agentic coding session over a sanitized multi-repo copy and diff edits on the host."""
+        tier = self.router.select_executor_tier(profile.models, complexity, attempt)
+        with tempfile.TemporaryDirectory(prefix=f"autofixer-agent-{profile.id}-") as tmp:
+            work_dir = Path(tmp) / "workspace"
+            baseline = workspace.export_sanitized_dir(work_dir)
+            mcp_tools = [
+                f"{srv.name}/{tname}"
+                for srv in profile.mcp_servers
+                for tname in srv.allowed_tools
+            ]
+            body = {
+                "task": {
+                    "key": task.key,
+                    "title": redact_text(task.title),
+                    "description": redact_text(task.description),
+                    "comments": [redact_text(c) for c in task.comments],
+                },
+                "repos": {
+                    alias: {
+                        "path_in_workspace": f"/workspace/{alias}",
+                        "edit_paths": list(repo.edit_paths),
+                        "forbidden_paths": list(repo.forbidden_paths),
+                        "max_changed_files": repo.max_changed_files,
+                    }
+                    for alias, repo in sorted(profile.repos.items())
+                },
+                "read_only_mcp_tools": mcp_tools,
+                "history": history or [],
+            }
+            ctx = digest(body)
+            body["context"] = ctx
+            prompt = (
+                "You are an autonomous software engineer working inside a sanitized multi-repo copy at /workspace. "
+                "Investigate the bug using file search/read tools and any listed read-only MCP tools (if task IDs are present). "
+                "Make minimal, clean, backwards-compatible edits ONLY inside each repo's allowed edit_paths "
+                "(never touch forbidden_paths, never delete files, never add secrets). "
+                "Do not run shell commands. When edits are saved on disk in /workspace, echo context and return JSON matching schema.\nDATA\n"
+                + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            )
+            agentic = AgenticContext(
+                workspace_dir=work_dir,
+                mode="edit",
+                mcp_servers=profile.mcp_servers,
+                timeout_s=300,
+            )
+            res, cost = self.router.invoke(
+                project_id=profile.id,
+                run_id=run_id,
+                tier=tier,
+                budget_policy=profile.budgets,
+                prompt=prompt,
+                schema=AGENTIC_EDIT_SCHEMA,
+                agentic=agentic,
+            )
+            if res.reply.get("context") != ctx:
+                raise ValueError("stale context hash from agentic executor")
+            patch = collect_patch_from_dir(profile, baseline, work_dir)
+            return patch, res.total_tokens, cost, tier.model, res.reply

@@ -348,15 +348,48 @@ class AgyProvider:
 
     name = "agy"
 
+    DISALLOWED_AGENTIC_TOOLS = frozenset(
+        {
+            "run_command",
+            "send_command_input",
+            "command_status",
+            "bash",
+            "shell",
+            "read_url_content",
+            "search_web",
+            "invoke_subagent",
+            "define_subagent",
+            "swarm",
+        }
+    )
+    WRITE_TOOLS = frozenset(
+        {
+            "edit_file",
+            "write_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "delete_file",
+        }
+    )
+
     def __init__(
         self,
         model: str = "gemini-4-neon-high",
         effort: str = "high",
         *,
+        agentic_mode: str = "",
+        workspace_dir: str = "",
+        allowed_mcp_tools: tuple[str, ...] = (),
+        timeout_s: int = 180,
         run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ):
         self.model = model
         self.effort = effort
+        self.agentic_mode = agentic_mode
+        self.workspace_dir = workspace_dir
+        self.allowed_mcp_tools = tuple(allowed_mcp_tools)
+        self.timeout_s = timeout_s
         self._run_cmd = run_cmd or subprocess.run
 
     def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
@@ -379,11 +412,51 @@ class AgyProvider:
         with tempfile.TemporaryDirectory() as folder:
             schema_file = Path(folder) / "schema.json"
             schema_file.write_text(json.dumps(schema), encoding="utf-8")
-            settings_payload: dict[str, Any] = {
-                "toolPermission": "strict",
-                "allowNonWorkspaceAccess": False,
-                "enableTerminalSandbox": True,
-            }
+            work_cwd = self.workspace_dir if (self.agentic_mode and self.workspace_dir) else folder
+            if self.agentic_mode == "edit":
+                mcp_allows = [f"mcp({item})" for item in self.allowed_mcp_tools]
+                settings_payload: dict[str, Any] = {
+                    "agentMode": "accept-edits",
+                    "allowNonWorkspaceAccess": False,
+                    "enableTerminalSandbox": True,
+                    "permissions": {
+                        "allow": [f"read_file({work_cwd})", f"write_file({work_cwd})", *mcp_allows],
+                        "deny": [
+                            "command(*)",
+                            "read_url(*)",
+                            "execute_url(*)",
+                            "read_file(/run)",
+                            "write_file(/run)",
+                            "read_file(/tmp/.gemini)",
+                            "write_file(/tmp/.gemini)",
+                        ],
+                    },
+                }
+            elif self.agentic_mode == "review":
+                mcp_allows = [f"mcp({item})" for item in self.allowed_mcp_tools]
+                settings_payload = {
+                    "allowNonWorkspaceAccess": False,
+                    "enableTerminalSandbox": True,
+                    "permissions": {
+                        "allow": [f"read_file({work_cwd})", *mcp_allows],
+                        "deny": [
+                            "write_file(*)",
+                            "command(*)",
+                            "read_url(*)",
+                            "execute_url(*)",
+                            "read_file(/run)",
+                            "write_file(/run)",
+                            "read_file(/tmp/.gemini)",
+                            "write_file(/tmp/.gemini)",
+                        ],
+                    },
+                }
+            else:
+                settings_payload = {
+                    "toolPermission": "strict",
+                    "allowNonWorkspaceAccess": False,
+                    "enableTerminalSandbox": True,
+                }
             if env.get("GEMINI_API_KEY"):
                 settings_payload["modelProvider"] = "gemini"
             cmd = [
@@ -414,10 +487,10 @@ class AgyProvider:
             start = time.monotonic()
             proc = self._run_cmd(
                 cmd,
-                cwd=folder,
+                cwd=work_cwd,
                 env=env,
                 input=stdin_payload,
-                timeout=180,
+                timeout=self.timeout_s,
                 capture_output=True,
                 text=True,
             )
@@ -427,6 +500,8 @@ class AgyProvider:
 
             result_payload: dict[str, Any] | None = None
             usage: dict[str, Any] = {}
+            tools_used: list[str] = []
+            allowed_mcp_set = set(self.allowed_mcp_tools)
             for raw_line in proc.stdout.splitlines():
                 line = raw_line.strip()
                 if not line:
@@ -439,11 +514,44 @@ class AgyProvider:
                     continue
                 if ev.get("event") == "step_update":
                     step = ev.get("step_update") or {}
-                    if isinstance(step, dict) and step.get("step_type") in ("tool", "subagent"):
+                    if not isinstance(step, dict):
+                        continue
+                    stype = step.get("step_type")
+                    if stype == "subagent":
                         raise RejectedReply(
                             {"provider": self.name, "model_requested": self.model},
-                            f"disallowed {step.get('step_type')} event from agy",
+                            "disallowed subagent event from agy",
                         )
+                    if stype == "tool":
+                        if not self.agentic_mode:
+                            raise RejectedReply(
+                                {"provider": self.name, "model_requested": self.model},
+                                "disallowed tool event from agy",
+                            )
+                        tname = str(step.get("tool_name") or "")
+                        if tname in self.DISALLOWED_AGENTIC_TOOLS or tname.startswith("browser"):
+                            raise RejectedReply(
+                                {"provider": self.name, "model_requested": self.model, "tool": tname},
+                                f"disallowed agentic tool from agy: {tname}",
+                            )
+                        if self.agentic_mode == "review" and tname in self.WRITE_TOOLS:
+                            raise RejectedReply(
+                                {"provider": self.name, "model_requested": self.model, "tool": tname},
+                                f"disallowed write tool during review: {tname}",
+                            )
+                        if tname == "call_mcp_tool":
+                            tinfo = step.get("tool_info") or {}
+                            tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
+                            if isinstance(tparams, dict):
+                                srv = str(tparams.get("ServerName") or "")
+                                mtool = str(tparams.get("ToolName") or "")
+                                if srv and mtool and f"{srv}/{mtool}" not in allowed_mcp_set:
+                                    raise RejectedReply(
+                                        {"provider": self.name, "model_requested": self.model, "mcp": f"{srv}/{mtool}"},
+                                        f"disallowed MCP tool from agy: {srv}/{mtool}",
+                                    )
+                        if step.get("state") == "DONE" and tname:
+                            tools_used.append(tname)
                 elif ev.get("event") == "result":
                     res_obj = ev.get("result")
                     if isinstance(res_obj, dict):
@@ -456,10 +564,12 @@ class AgyProvider:
 
             in_tok = int(usage.get("input_tokens", 0))
             out_tok = int(usage.get("output_tokens", 0))
-            stats = {
+            stats: dict[str, Any] = {
                 "provider": self.name,
                 "model_requested": self.model,
                 "effort_requested": self.effort,
+                "agentic_mode": self.agentic_mode,
+                "tools_used": tools_used[:50],
                 "duration_ms": round((time.monotonic() - start) * 1000),
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,

@@ -73,15 +73,29 @@ class RunnerConfig:
 
 
 @dataclass(frozen=True)
+class McpServerConfig:
+    name: str
+    url: str
+    auth_env: str = ""
+    auth_json_path: str = ""
+    auth_json_field: str = "access_token"
+    allowed_tools: tuple[str, ...] = ()
+    timeout_s: int = 30
+
+
+@dataclass(frozen=True)
 class ModelPolicy:
     low: str = "fast-default"
     medium: str = "balanced-default"
     high: str = "strong-default"
     reviewer: str = "strong-reviewer"
+    reviewer_fallback: tuple[str, ...] = ()
     triage: str = "fast-default"
     triage_escalation: tuple[str, ...] = ()
     escalation: bool = True
     max_attempts: int = 3
+    agentic_executor: bool = False
+    agentic_reviewer: bool = False
 
 
 @dataclass(frozen=True)
@@ -175,6 +189,7 @@ class ProjectProfile:
     backlog: BacklogPolicy = field(default_factory=BacklogPolicy)
     sprint: SprintPolicy = field(default_factory=SprintPolicy)
     monitors: tuple[MonitorConfig, ...] = ()
+    mcp_servers: tuple[McpServerConfig, ...] = ()
     source_path: Path | None = None
 
 

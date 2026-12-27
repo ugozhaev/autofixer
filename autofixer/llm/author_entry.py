@@ -69,6 +69,11 @@ def main() -> None:
             auth_file = Path("/run/provider-auth")
             if auth_file.is_file() and auth_file.stat().st_size:
                 os.environ["GEMINI_API_KEY"] = auth_file.read_text(encoding="utf-8").strip()
+        mcp_cfg_src = Path("/run/mcp-config.json")
+        if mcp_cfg_src.is_file() and mcp_cfg_src.stat().st_size:
+            mcp_dst = Path("/tmp/.gemini/config/mcp_config.json")
+            mcp_dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copy2(mcp_cfg_src, mcp_dst)
         if request.get("probe"):
             version = subprocess.check_output(["agy", "--version"], timeout=10, text=True).strip()
             print(json.dumps({"version": version}))
@@ -77,6 +82,10 @@ def main() -> None:
             res = AgyProvider(
                 model=request["model"],
                 effort=request.get("effort", "high"),
+                agentic_mode=str(request.get("agentic_mode", "")),
+                workspace_dir=str(request.get("workspace_dir", "")),
+                allowed_mcp_tools=tuple(str(x) for x in request.get("allowed_mcp_tools", [])),
+                timeout_s=int(request.get("timeout_s", 180)),
             ).structured(request["text"], request["schema"])
         except RejectedReply as exc:
             print(json.dumps({"rejected": exc.metadata}))

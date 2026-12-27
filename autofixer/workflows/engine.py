@@ -300,52 +300,78 @@ class WorkflowEngine:
                     max_attempts = profile.models.max_attempts
                     for attempt in range(1, max_attempts + 1):
                         self.budgets.check_allowed(profile.id, profile.budgets, run_id=run_id)
-                        if approved_plan is not None and attempt == 1:
-                            analysis = approved_plan["analysis"]
-                            plan = approved_plan["plan"]
-                        else:
+                        if profile.models.agentic_executor:
                             try:
-                                analysis, plan, tok_p, cost_p = self.stages.generate_plan(
-                                    profile=profile, run_id=run_id, task=working_task, files_by_repo=files_by_repo,
-                                    complexity=complexity, attempt=attempt, history=history,
+                                patch, tok_c, cost_c, model_used, agent_meta = self.stages.run_agentic_edit(
+                                    profile=profile,
+                                    workspace=ws,
+                                    run_id=run_id,
+                                    task=working_task,
+                                    complexity=complexity,
+                                    attempt=attempt,
+                                    history=history,
                                 )
-                                total_tokens += tok_p
-                                total_cost += cost_p
+                                total_tokens += tok_c
+                                total_cost += cost_c
                             except (ValueError, OSError) as exc:
-                                history.append({"attempt": attempt, "stage": "plan", "failure": str(exc)})
+                                history.append({"attempt": attempt, "stage": "edit", "failure": str(exc)})
                                 self.journal.emit(
-                                    run_id, "plan", "rejected", {"error": str(exc)},
+                                    run_id, "edit", "rejected", {"error": str(exc)},
                                     project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                                 )
                                 continue
-
-                        self.journal.emit(
-                            run_id, "plan", "confirmed", {"paths": plan["paths"]},
-                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
-                        )
-
-                        try:
-                            patch, tok_c, cost_c, model_used = self.stages.generate_candidate(
-                                profile=profile,
-                                run_id=run_id,
-                                task=working_task,
-                                files_by_repo=files_by_repo,
-                                analysis=analysis,
-                                plan=plan,
-                                complexity=complexity,
-                                attempt=attempt,
-                                include_repro=(work_type == "bug"),
-                                history=history,
-                            )
-                            total_tokens += tok_c
-                            total_cost += cost_c
-                        except (ValueError, OSError) as exc:
-                            history.append({"attempt": attempt, "stage": "edit", "failure": str(exc)})
                             self.journal.emit(
-                                run_id, "edit", "rejected", {"error": str(exc)},
+                                run_id, "edit", "confirmed",
+                                {"model": model_used, "cause": agent_meta.get("cause", "")[:240], "files": sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)},
                                 project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                             )
-                            continue
+                        else:
+                            if approved_plan is not None and attempt == 1:
+                                analysis = approved_plan["analysis"]
+                                plan = approved_plan["plan"]
+                            else:
+                                try:
+                                    analysis, plan, tok_p, cost_p = self.stages.generate_plan(
+                                        profile=profile, run_id=run_id, task=working_task, files_by_repo=files_by_repo,
+                                        complexity=complexity, attempt=attempt, history=history,
+                                    )
+                                    total_tokens += tok_p
+                                    total_cost += cost_p
+                                except (ValueError, OSError) as exc:
+                                    history.append({"attempt": attempt, "stage": "plan", "failure": str(exc)})
+                                    self.journal.emit(
+                                        run_id, "plan", "rejected", {"error": str(exc)},
+                                        project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                    )
+                                    continue
+
+                            self.journal.emit(
+                                run_id, "plan", "confirmed", {"paths": plan["paths"]},
+                                project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                            )
+
+                            try:
+                                patch, tok_c, cost_c, model_used = self.stages.generate_candidate(
+                                    profile=profile,
+                                    run_id=run_id,
+                                    task=working_task,
+                                    files_by_repo=files_by_repo,
+                                    analysis=analysis,
+                                    plan=plan,
+                                    complexity=complexity,
+                                    attempt=attempt,
+                                    include_repro=(work_type == "bug"),
+                                    history=history,
+                                )
+                                total_tokens += tok_c
+                                total_cost += cost_c
+                            except (ValueError, OSError) as exc:
+                                history.append({"attempt": attempt, "stage": "edit", "failure": str(exc)})
+                                self.journal.emit(
+                                    run_id, "edit", "rejected", {"error": str(exc)},
+                                    project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                )
+                                continue
 
                         if profile.mode == "self_repair" and self.self_repair_guard is not None:
                             self.self_repair_guard.validate_patch(profile, patch)
@@ -373,7 +399,7 @@ class WorkflowEngine:
                             continue
 
                         review = self.reviewer.review(
-                            profile=profile, run_id=run_id, task=task, patch=patch, verification=verification
+                            profile=profile, run_id=run_id, task=task, patch=patch, verification=verification, workspace=ws
                         )
                         total_tokens += review.tokens
                         total_cost += review.cost_usd

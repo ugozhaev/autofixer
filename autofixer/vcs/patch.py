@@ -1,5 +1,6 @@
 """Cross-repo patch validation, exact unique-context edits, and unified diff generation."""
 import difflib
+from pathlib import Path
 from typing import Iterable
 
 from ..core.models import FileEdit, PatchSet, ProjectProfile, RepoConfig
@@ -101,3 +102,59 @@ def build_unified_diff(
             )
             chunks.append("".join(diff))
     return "".join(chunks)
+
+
+def collect_patch_from_dir(
+    profile: ProjectProfile,
+    originals_by_repo: dict[str, dict[str, str]],
+    workdir: Path,
+) -> PatchSet:
+    """Diff an agentic working directory against the sanitized baseline with strict host-side policy checks."""
+    changed_by_repo: dict[str, dict[str, str]] = {}
+    root = workdir.resolve()
+
+    for alias, repo_cfg in sorted(profile.repos.items()):
+        repo_dir = root / alias
+        if not repo_dir.is_dir() or repo_dir.is_symlink():
+            continue
+        orig_map = originals_by_repo.get(alias, {})
+        seen_rels: set[str] = set()
+        for entry in sorted(repo_dir.rglob("*")):
+            if entry.is_symlink():
+                raise ValueError(f"symlink created in workspace rejected: {alias}/{entry.relative_to(repo_dir)}")
+            if not entry.is_file():
+                continue
+            rel = entry.relative_to(repo_dir).as_posix()
+            # Ignore dotfiles created by agent tooling if outside repo paths
+            if rel.startswith(".agents/") or rel.startswith(".gemini/"):
+                continue
+            seen_rels.add(rel)
+            raw_bytes = entry.read_bytes()
+            if len(raw_bytes) > repo_cfg.max_file_bytes:
+                if rel in orig_map and orig_map[rel].encode("utf-8") == raw_bytes:
+                    continue
+                raise ValueError(f"edited file exceeds max_file_bytes: {alias}/{rel}")
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"non-UTF-8 file created in workspace: {alias}/{rel}") from exc
+            if rel in orig_map and orig_map[rel] == text:
+                continue
+            validate_edit_path(repo_cfg, rel)
+            validate_source_text(text)
+            changed_by_repo.setdefault(alias, {})[rel] = text
+
+        for orig_rel in orig_map:
+            if orig_rel not in seen_rels:
+                raise ValueError(f"file deletion rejected by patch policy: {alias}/{orig_rel}")
+
+        if alias in changed_by_repo and len(changed_by_repo[alias]) > repo_cfg.max_changed_files:
+            raise ValueError(
+                f"repo {alias} exceeds max_changed_files ({repo_cfg.max_changed_files})"
+            )
+
+    if not changed_by_repo:
+        raise ValueError("agentic run produced no file edits")
+
+    unified = build_unified_diff(originals_by_repo, changed_by_repo)
+    return PatchSet(files_by_repo=changed_by_repo, unified_diff=unified)
