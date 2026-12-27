@@ -315,13 +315,36 @@ class TestChannelsAndBackfill(unittest.TestCase):
                                     "from": "Carol",
                                     "text": ["The ", {"type": "bold", "text": "collector"}, " failed for user@example.com"],
                                 },
+                                {
+                                    "id": 5,
+                                    "type": "message",
+                                    "date": "2026-12-26T12:05:00",
+                                    "from": "Dave",
+                                    "reply_to_message_id": 4,
+                                    "text": "Still reproducing on collector worker 2",
+                                },
+                                {
+                                    "id": 6,
+                                    "type": "message",
+                                    "date": "2026-12-26T13:00:00",
+                                    "from": "Eve",
+                                    "text": "The collector crashed on empty payload",
+                                },
+                                {
+                                    "id": 7,
+                                    "type": "message",
+                                    "date": "2026-12-26T13:10:00",
+                                    "from": "Frank",
+                                    "reply_to_message_id": 6,
+                                    "text": "Поправил и выкатил на прод",
+                                },
                             ],
                         }
                     ),
                     encoding="utf-8",
                 )
 
-                # Dry run creates zero tickets and zero ideas
+                # Dry run creates zero tickets and skips already-resolved thread (#6+#7) and reply (#5)
                 dry = import_telegram_export(
                     export_path=export_file,
                     service=service,
@@ -330,6 +353,8 @@ class TestChannelsAndBackfill(unittest.TestCase):
                     apply=False,
                 )
                 self.assertEqual(dry["matched"], 1)
+                self.assertEqual(dry["skipped_resolved"], 1)
+                self.assertEqual(dry["items"][0]["reply_count"], 1)
                 self.assertEqual(dry["created"], 0)
                 self.assertNotIn("user@example.com", dry["items"][0]["preview"])
                 self.assertEqual(len(tr.list_pending()), 0)

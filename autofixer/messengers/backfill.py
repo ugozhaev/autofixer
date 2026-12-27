@@ -2,12 +2,22 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from ..control.service import AuthContext, ControlService
 from ..core.security import redact_text
 from .channels import ChannelMatcher, ChatChannelRule
 from .telegram import TelegramBotAdapter
+
+RESOLVED_THREAD_RE = re.compile(
+    r"(?iu)\b("
+    r"исправил[аи]?|поправил[аи]?|починил[аи]?|выкатил[аи]?|задеплоил[аи]?|деплойнул[аи]?|"
+    r"решено|решил[аи]?|заработало|заработала|заработали|уже\s+работает|уже\s+исправлен[оаы]?|"
+    r"уже\s+починил[аи]?|проблема\s+решена|принято\s+в\s+работу|тикет\s+создан|задача\s+создана|"
+    r"fixed|resolved|deployed|already\s+fixed|closing\s+this"
+    r")\b|\b[A-Z]{2,10}-\d+\b"
+)
 
 
 def extract_telegram_text(raw: Any) -> str:
@@ -69,6 +79,7 @@ def import_telegram_export(
     limit: int = 0,
     apply: bool = False,
     reply: bool = False,
+    skip_resolved_threads: bool = True,
     bot_adapter: TelegramBotAdapter | None = None,
 ) -> dict[str, Any]:
     target = Path(export_path)
@@ -92,8 +103,39 @@ def import_telegram_export(
         if not selected_rules:
             raise ValueError(f"no enabled channel rules found for chat_id={chat_id!r}")
 
+    # Index messages and reply chains to keep discussion context together and skip resolved threads
+    msg_ids: set[str] = set()
+    parent_by_id: dict[str, str] = {}
+    text_by_id: dict[str, str] = {}
+    for entry in data["messages"]:
+        if not isinstance(entry, dict) or entry.get("type") != "message":
+            continue
+        mid = str(entry.get("id", "")).strip()
+        if not mid:
+            continue
+        msg_ids.add(mid)
+        txt = extract_telegram_text(entry.get("text")) or extract_telegram_text(entry.get("caption"))
+        if txt:
+            text_by_id[mid] = txt
+        rep_id = str(entry.get("reply_to_message_id", "")).strip()
+        if rep_id:
+            parent_by_id[mid] = rep_id
+
+    replies_by_root: dict[str, list[str]] = {}
+    for mid, rep_id in parent_by_id.items():
+        if mid not in text_by_id:
+            continue
+        root = rep_id
+        seen = {mid}
+        while root in parent_by_id and root not in seen:
+            seen.add(root)
+            root = parent_by_id[root]
+        if root in msg_ids:
+            replies_by_root.setdefault(root, []).append(text_by_id[mid])
+
     scanned = 0
     skipped = 0
+    skipped_resolved = 0
     already_imported = 0
     matched_items: list[dict[str, Any]] = []
     created_items: list[dict[str, Any]] = []
@@ -108,6 +150,12 @@ def import_telegram_export(
             skipped += 1
             continue
 
+        # Skip replies whose root message is present in this export (folded into root thread)
+        rep_parent = parent_by_id.get(msg_id, "")
+        if rep_parent and rep_parent in msg_ids:
+            skipped += 1
+            continue
+
         msg_date_raw = str(entry.get("date", "")).strip()
         if since_dt is not None and msg_date_raw:
             msg_dt = _parse_iso_ts(msg_date_raw)
@@ -115,16 +163,26 @@ def import_telegram_export(
                 skipped += 1
                 continue
 
-        text = extract_telegram_text(entry.get("text")) or extract_telegram_text(entry.get("caption"))
+        text = text_by_id.get(msg_id, "")
         if not text:
             skipped += 1
             continue
+
+        thread_replies = replies_by_root.get(msg_id, [])
+        if skip_resolved_threads and any(RESOLVED_THREAD_RE.search(r_txt) for r_txt in thread_replies):
+            skipped_resolved += 1
+            continue
+
+        full_text = text
+        if thread_replies:
+            joined = "\n".join(f"- {r_txt[:300]}" for r_txt in thread_replies[:5])
+            full_text = f"{text}\n\n[Thread replies]\n{joined}"
 
         scanned += 1
         matched_rule: ChatChannelRule | None = None
         match_reason = ""
         for r in selected_rules:
-            mres = matcher.match_rule(r, text)
+            mres = matcher.match_rule(r, full_text)
             if mres.matched and mres.rule is not None:
                 matched_rule = mres.rule
                 match_reason = mres.reason
@@ -148,6 +206,7 @@ def import_telegram_export(
             "project_id": matched_rule.project_id,
             "mode": matched_rule.mode,
             "reason": match_reason,
+            "reply_count": len(thread_replies),
             "preview": preview,
         }
         matched_items.append(item_info)
@@ -157,7 +216,7 @@ def import_telegram_export(
             res = service.submit_intake(
                 auth,
                 source="telegram_import",
-                text=text,
+                text=full_text,
                 project_id=matched_rule.project_id,
                 create_ticket=(matched_rule.mode == "ticket"),
                 labels=matched_rule.labels,
@@ -193,6 +252,7 @@ def import_telegram_export(
         "chat_id": chat_id,
         "scanned": scanned,
         "skipped": skipped,
+        "skipped_resolved": skipped_resolved,
         "already_imported": already_imported,
         "matched": len(matched_items),
         "created": len(created_items),
