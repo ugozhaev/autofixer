@@ -20,7 +20,7 @@ from ..vcs.publish import PublishResult, publish_multi_repo
 from ..vcs.workspace import open_multi_repo_workspace
 from .auditor import TicketAuditor, compute_effective_complexity, find_risk_paths
 from .reviewer import IndependentReviewer
-from .stages import StageController
+from .stages import MissingMcpCapabilitiesError, StageController
 
 
 @dataclass(frozen=True)
@@ -140,18 +140,34 @@ class WorkflowEngine:
         try:
             with self.budgets.acquire_slot(profile.id, profile.max_concurrency):
                 with open_multi_repo_workspace(profile, task.key, task.version) as ws:
-                    files_by_repo = ws.files_by_repo()
-                    if self.explorer is not None:
-                        files_by_repo = self.explorer.select_files(profile, ws, task, run_id)
-
                     working_task = task
-                    effective_complexity = (
-                        compute_effective_complexity(complexity, files_by_repo)
-                        if self.explorer is not None
-                        else complexity
-                    )
+                    if profile.models.agentic_executor:
+                        files_by_repo = {}
+                        effective_complexity = complexity
+                    else:
+                        files_by_repo = ws.files_by_repo()
+                        if self.explorer is not None:
+                            files_by_repo = self.explorer.select_files(profile, ws, task, run_id)
+                        effective_complexity = (
+                            compute_effective_complexity(complexity, files_by_repo)
+                            if self.explorer is not None
+                            else complexity
+                        )
 
-                    if self.auditor is not None and profile.backlog.audit_required and approved_plan is None:
+                    run_audit = self.auditor is not None and profile.backlog.audit_required and approved_plan is None
+                    if run_audit and profile.models.agentic_executor and not is_backlog:
+                        from ..vcs.git_audit import collect_git_evidence
+                        git_pre = collect_git_evidence(profile, task, ws.bases)
+                        if (
+                            not git_pre.has_post_creation_commits
+                            and not git_pre.key_commits
+                            and not git_pre.active_dev_branches
+                        ):
+                            run_audit = False
+
+                    if run_audit and self.auditor is not None:
+                        if profile.models.agentic_executor and self.explorer is not None and not files_by_repo:
+                            files_by_repo = self.explorer.select_files(profile, ws, task, run_id)
                         audit_report = self.auditor.audit(
                             profile, task, ws, files_by_repo, run_id=run_id, base_complexity=complexity
                         )
@@ -313,6 +329,60 @@ class WorkflowEngine:
                                 )
                                 total_tokens += tok_c
                                 total_cost += cost_c
+                            except MissingMcpCapabilitiesError as exc:
+                                total_tokens += exc.tokens
+                                total_cost += exc.cost_usd
+                                approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/mcp_capability_needed"))
+                                caps = ", ".join(exc.capabilities)
+                                summary = f"Missing read-only MCP capabilities: {caps}"
+                                if exc.summary:
+                                    summary = f"{summary}. {exc.summary}"
+                                self.store.create_approval(
+                                    approval_id,
+                                    run_id,
+                                    profile.id,
+                                    "mcp_capability_needed",
+                                    {
+                                        "task_key": task.key,
+                                        "missing_mcp_capabilities": list(exc.capabilities),
+                                        "summary": exc.summary,
+                                        "model": exc.model,
+                                    },
+                                )
+                                self.journal.emit(
+                                    run_id,
+                                    "mcp_gap",
+                                    "paused",
+                                    {"approval_id": approval_id, "missing_mcp_capabilities": list(exc.capabilities), "model": exc.model},
+                                    project_id=profile.id,
+                                    run_id=run_id,
+                                    task_key=task.key,
+                                    task_version=task.version,
+                                    attempt=attempt,
+                                )
+                                self.store.upsert_run(
+                                    run_id=run_id,
+                                    project_id=profile.id,
+                                    board_id=task.board_id,
+                                    task_key=task.key,
+                                    task_version=task.version,
+                                    work_type=work_type,
+                                    complexity=complexity,
+                                    status="awaiting_approval",
+                                    summary=summary,
+                                    tokens_used=total_tokens,
+                                    cost_usd=total_cost,
+                                    is_backlog=is_backlog,
+                                )
+                                return WorkflowOutcome(
+                                    run_id=run_id,
+                                    status="awaiting_approval",
+                                    summary=summary,
+                                    attempts=attempt,
+                                    approval_id=approval_id,
+                                    tokens_used=total_tokens,
+                                    cost_usd=total_cost,
+                                )
                             except (ValueError, OSError) as exc:
                                 history.append({"attempt": attempt, "stage": "edit", "failure": str(exc)})
                                 self.journal.emit(
@@ -320,11 +390,43 @@ class WorkflowEngine:
                                     project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                                 )
                                 continue
+                            changed_qpaths = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
                             self.journal.emit(
                                 run_id, "edit", "confirmed",
-                                {"model": model_used, "cause": agent_meta.get("cause", "")[:240], "files": sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)},
+                                {
+                                    "model": model_used,
+                                    "cause": agent_meta.get("cause", "")[:240],
+                                    "files": changed_qpaths,
+                                    "missing_mcp_capabilities": list(agent_meta.get("missing_mcp_capabilities", [])),
+                                },
                                 project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                             )
+                            agent_risk_hits = find_risk_paths(profile, changed_qpaths)
+                            if agent_risk_hits and approved_plan is None:
+                                approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/risk_path"))
+                                summary = f"Sensitive paths require approval: {', '.join(agent_risk_hits)}"
+                                self.store.create_approval(
+                                    approval_id,
+                                    run_id,
+                                    profile.id,
+                                    "risk_path",
+                                    {"task_key": task.key, "risk_paths": list(agent_risk_hits)},
+                                )
+                                self.journal.emit(
+                                    run_id, "risk_gate", "paused", {"approval_id": approval_id, "risk_paths": list(agent_risk_hits)},
+                                    project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                )
+                                self.store.upsert_run(
+                                    run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                    task_key=task.key, task_version=task.version, work_type=work_type,
+                                    complexity=complexity, status="awaiting_approval", summary=summary,
+                                    tokens_used=total_tokens, cost_usd=total_cost, is_backlog=is_backlog,
+                                )
+                                return WorkflowOutcome(
+                                    run_id=run_id, status="awaiting_approval", summary=summary,
+                                    attempts=attempt, approval_id=approval_id,
+                                    tokens_used=total_tokens, cost_usd=total_cost,
+                                )
                         else:
                             if approved_plan is not None and attempt == 1:
                                 analysis = approved_plan["analysis"]

@@ -12,15 +12,36 @@ from ..llm.router import ModelRouter
 from ..vcs.patch import apply_edits, collect_patch_from_dir, parse_qualified_path, validate_edit_path
 from ..vcs.workspace import MultiRepoWorkspace
 
+
+class MissingMcpCapabilitiesError(Exception):
+    """Raised when the agentic executor reports missing read-only MCP capabilities and makes no edits."""
+
+    def __init__(
+        self,
+        capabilities: list[str],
+        summary: str,
+        tokens: int,
+        cost_usd: float,
+        model: str,
+    ):
+        self.capabilities = tuple(capabilities)
+        self.summary = summary
+        self.tokens = tokens
+        self.cost_usd = cost_usd
+        self.model = model
+        super().__init__(f"Missing read-only MCP capabilities: {', '.join(capabilities)}")
+
+
 AGENTIC_EDIT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["context", "cause", "summary", "edited_files"],
+    "required": ["context", "cause", "summary", "edited_files", "missing_mcp_capabilities"],
     "properties": {
         "context": {"type": "string"},
         "cause": {"type": "string"},
         "summary": {"type": "string"},
         "edited_files": {"type": "array", "items": {"type": "string"}},
+        "missing_mcp_capabilities": {"type": "array", "items": {"type": "string"}},
     },
 }
 
@@ -297,18 +318,22 @@ class StageController:
             ctx = digest(body)
             body["context"] = ctx
             prompt = (
-                "You are an autonomous software engineer working inside a sanitized multi-repo copy at /workspace. "
-                "Investigate the bug using file search/read tools and any listed read-only MCP tools (if task IDs are present). "
+                "You are an autonomous software engineer working inside a sanitized multi-repo source copy at /workspace. "
+                "Investigate the bug using file search/read tools (grep/find/ls via run_command, read_file) and the listed read-only MCP tools. "
+                "DATA ACCESS RULE: Read any live/production task, user, or database data EXCLUSIVELY via the listed read-only MCP tools "
+                "(never scan runtime data directories, never attempt direct DB/SSH/HTTP access). "
+                "If a needed read-only MCP capability is missing, record it in missing_mcp_capabilities instead of guessing; "
+                "if the repository set includes the MCP server repo, only edit it when explicitly required by the task. "
                 "Make minimal, clean, backwards-compatible edits ONLY inside each repo's allowed edit_paths "
                 "(never touch forbidden_paths, never delete files, never add secrets). "
-                "Do not run shell commands. When edits are saved on disk in /workspace, echo context and return JSON matching schema.\nDATA\n"
+                "When edits are saved on disk in /workspace, echo context and return JSON matching schema.\nDATA\n"
                 + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
             )
             agentic = AgenticContext(
                 workspace_dir=work_dir,
                 mode="edit",
                 mcp_servers=profile.mcp_servers,
-                timeout_s=300,
+                timeout_s=420,
             )
             res, cost = self.router.invoke(
                 project_id=profile.id,
@@ -321,5 +346,21 @@ class StageController:
             )
             if res.reply.get("context") != ctx:
                 raise ValueError("stale context hash from agentic executor")
-            patch = collect_patch_from_dir(profile, baseline, work_dir)
+            missing_mcp = [
+                redact_text(str(item).strip())
+                for item in res.reply.get("missing_mcp_capabilities", [])
+                if str(item).strip()
+            ]
+            try:
+                patch = collect_patch_from_dir(profile, baseline, work_dir)
+            except ValueError as exc:
+                if missing_mcp and "no file edits" in str(exc):
+                    raise MissingMcpCapabilitiesError(
+                        capabilities=missing_mcp,
+                        summary=redact_text(str(res.reply.get("summary", ""))),
+                        tokens=res.total_tokens,
+                        cost_usd=cost,
+                        model=tier.model,
+                    ) from exc
+                raise
             return patch, res.total_tokens, cost, tier.model, res.reply

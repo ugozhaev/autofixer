@@ -141,6 +141,76 @@ class TestBugfixEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_agentic_missing_mcp_capabilities_pauses_for_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root / "api", {"src/calc.py": "def price(n):\n    return n * 2\n"})
+            profile = ProjectProfile(
+                id="suite-mcp",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                    ),
+                },
+                models=ModelPolicy(
+                    low="fast",
+                    medium="mid",
+                    high="strong",
+                    reviewer="rev",
+                    escalation=True,
+                    max_attempts=3,
+                    agentic_executor=True,
+                ),
+            )
+            catalog = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "fast": TierSpec("fast", "fake", "model-fast"),
+                    "mid": TierSpec("mid", "fake", "model-mid"),
+                    "strong": TierSpec("strong", "fake", "model-strong"),
+                    "rev": TierSpec("rev", "fake", "model-reviewer"),
+                },
+            )
+            calls = [0]
+
+            def factory(tier: TierSpec):
+                def handle(prompt: str, schema: dict):
+                    calls[0] += 1
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    return {
+                        "context": data["context"],
+                        "cause": "Need live task metadata to verify counter",
+                        "summary": "Cannot inspect task stats without read-only MCP method",
+                        "edited_files": [],
+                        "missing_mcp_capabilities": ["get_task_result_stats(task_id)"],
+                    }
+
+                return FakeProvider(handle, model=tier.model)
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                router = ModelRouter(catalog, factory, budgets=budgets)
+                engine = WorkflowEngine(router=router, runner=LocalSandboxRunner(), store=store, journal=journal, budgets=budgets)
+                task = Task(board_id="b1", key="SUITE-9", version=1, title="Task counter is 0", description="Check task 123", status="IN PROGRESS")
+                outcome = engine.execute(profile, task, work_type="bug", complexity="low")
+
+                self.assertEqual(outcome.status, "awaiting_approval")
+                self.assertEqual(outcome.attempts, 1)
+                self.assertEqual(calls[0], 1)
+                self.assertIn("get_task_result_stats", outcome.summary)
+                approvals = store.list_approvals()
+                self.assertEqual(len(approvals), 1)
+                self.assertEqual(approvals[0]["kind"], "mcp_capability_needed")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
