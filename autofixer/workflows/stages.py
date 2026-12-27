@@ -383,7 +383,7 @@ class StageController:
                 workspace_dir=work_dir,
                 mode="review",
                 mcp_servers=profile.mcp_servers,
-                timeout_s=180,
+                timeout_s=300,
             )
             res, cost = self.router.invoke(
                 project_id=profile.id,

@@ -641,17 +641,7 @@ class AgyProvider:
                 + "\n"
             )
             start = time.monotonic()
-            proc = self._run_cmd(
-                cmd,
-                cwd=work_cwd,
-                env=env,
-                input=stdin_payload,
-                timeout=self.timeout_s,
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode and "authentication failed or timed out" in (proc.stderr or "").lower():
-                time.sleep(2)
+            try:
                 proc = self._run_cmd(
                     cmd,
                     cwd=work_cwd,
@@ -661,6 +651,22 @@ class AgyProvider:
                     capture_output=True,
                     text=True,
                 )
+            except subprocess.TimeoutExpired as exc:
+                raise OSError(f"agy timed out after {self.timeout_s}s") from exc
+            if proc.returncode and "authentication failed or timed out" in (proc.stderr or "").lower():
+                time.sleep(2)
+                try:
+                    proc = self._run_cmd(
+                        cmd,
+                        cwd=work_cwd,
+                        env=env,
+                        input=stdin_payload,
+                        timeout=self.timeout_s,
+                        capture_output=True,
+                        text=True,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise OSError(f"agy timed out after {self.timeout_s}s (retry)") from exc
             if proc.returncode:
                 err_tail = (proc.stderr or "").strip()[-400:]
                 raise OSError(f"agy exited with status {proc.returncode}: {err_tail}")
@@ -877,15 +883,18 @@ class DshProvider:
                 + json.dumps(schema, ensure_ascii=False, sort_keys=True)
             )
             start = time.monotonic()
-            proc = self._run_cmd(
-                cmd,
-                cwd=work_cwd,
-                env=env,
-                input=full_prompt,
-                timeout=self.timeout_s,
-                capture_output=True,
-                text=True,
-            )
+            try:
+                proc = self._run_cmd(
+                    cmd,
+                    cwd=work_cwd,
+                    env=env,
+                    input=full_prompt,
+                    timeout=self.timeout_s,
+                    capture_output=True,
+                    text=True,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise OSError(f"dsh timed out after {self.timeout_s}s") from exc
             if proc.returncode:
                 err_tail = (proc.stderr or "").strip()[-400:]
                 raise OSError(f"dsh exited with status {proc.returncode}: {err_tail}")

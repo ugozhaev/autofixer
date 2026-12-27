@@ -9,12 +9,12 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    pids_limit: 32
-    mem_limit: 256m
-    cpus: 1
+    pids_limit: 128
+    mem_limit: 1024m
+    cpus: 2
     ulimits:
-      cpu: 30
-      fsize: 4194304
+      cpu: 120
+      fsize: 16777216
     working_dir: /tmp
     tmpfs:
-      - /tmp:size=32m,noexec,nosuid,nodev,mode=1777
+      - /tmp:size=128m,noexec,nosuid,nodev,mode=1777
