@@ -1,12 +1,12 @@
 """Token/cost budgets, concurrency limits, and global/per-project kill-switch."""
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import threading
 from typing import Iterator
 
 from ..observability.store import StateStore
-from .models import BudgetPolicy
+from .models import BacklogPolicy, BudgetPolicy, Task
 
 
 class BudgetExceeded(RuntimeError):
@@ -19,6 +19,29 @@ class KillSwitchActive(RuntimeError):
 
 class ConcurrencyLimitReached(RuntimeError):
     pass
+
+
+def is_task_stale(task: Task, stale_after_days: int, *, now: datetime | None = None) -> bool:
+    """Return True when task.created_at is older than stale_after_days."""
+    raw = task.created_at.strip()
+    if not raw:
+        return False
+    norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ref = now or datetime.now(timezone.utc)
+    return (ref - dt) > timedelta(days=stale_after_days)
+
+
+def order_tasks_fresh_first(tasks: list[Task], stale_after_days: int, *, now: datetime | None = None) -> list[Task]:
+    """Return fresh tasks ahead of aged backlog tasks while preserving relative order inside each bucket."""
+    fresh = [t for t in tasks if not is_task_stale(t, stale_after_days, now=now)]
+    aged = [t for t in tasks if is_task_stale(t, stale_after_days, now=now)]
+    return fresh + aged
 
 
 @dataclass(frozen=True)
@@ -95,6 +118,14 @@ class BudgetManager:
         if tokens < 0 or cost_usd < 0:
             raise ValueError("usage metrics must be non-negative")
         self.store.add_budget_usage(self._today(), project_id, run_id, tokens, cost_usd)
+
+    def is_backlog_quota_available(self, project_id: str, policy: BacklogPolicy) -> bool:
+        count, cost = self.store.get_daily_backlog_usage(self._today(), project_id)
+        if count >= policy.daily_backlog_limit:
+            return False
+        if cost >= policy.daily_backlog_cost_usd:
+            return False
+        return True
 
     @contextmanager
     def acquire_slot(self, project_id: str, project_max_concurrency: int) -> Iterator[None]:

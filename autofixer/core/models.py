@@ -9,6 +9,15 @@ DeliveryMode = Literal["local_only", "draft_pr"]
 RunnerKind = Literal["docker", "plugin", "remote"]
 ProjectMode = Literal["standard", "self_repair"]
 IntakeMode = Literal["auto", "confirm"]
+AuditStatus = Literal[
+    "still_valid",
+    "already_done",
+    "partially_done",
+    "obsolete",
+    "needs_info",
+    "needs_approval",
+    "skipped_type",
+]
 
 
 @dataclass(frozen=True)
@@ -83,6 +92,16 @@ class BudgetPolicy:
 
 
 @dataclass(frozen=True)
+class BacklogPolicy:
+    audit_required: bool = True
+    stale_after_days: int = 14
+    daily_backlog_limit: int = 3
+    daily_backlog_cost_usd: float = 5.0
+    skip_task_types: tuple[str, ...] = ("Epic",)
+    risk_paths: tuple[str, ...] = ("**/migrations/**", "**/auth/**", "**/billing/**", "**/infra/**")
+
+
+@dataclass(frozen=True)
 class TrackerConfig:
     board_id: str
     type: str
@@ -128,6 +147,7 @@ class ProjectProfile:
     runner: RunnerConfig = field(default_factory=RunnerConfig)
     models: ModelPolicy = field(default_factory=ModelPolicy)
     budgets: BudgetPolicy = field(default_factory=BudgetPolicy)
+    backlog: BacklogPolicy = field(default_factory=BacklogPolicy)
     monitors: tuple[MonitorConfig, ...] = ()
     source_path: Path | None = None
 
@@ -144,6 +164,7 @@ class Task:
     task_type: str = "Bug"
     assignee: str = ""
     url: str = ""
+    created_at: str = ""
     comments: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -196,6 +217,19 @@ class TriageDecision:
     confidence: float
     rationale: str = ""
     needs_confirmation: bool = False
+
+
+@dataclass(frozen=True)
+class AuditVerdict:
+    status: AuditStatus
+    confidence: float
+    rationale: str = ""
+    evidence_commits: tuple[str, ...] = ()
+    evidence_paths: tuple[str, ...] = ()
+    remaining_scope: str = ""
+    recommended_complexity: ComplexityTier = "low"
+    tokens: int = 0
+    cost_usd: float = 0.0
 
 
 @dataclass(frozen=True)

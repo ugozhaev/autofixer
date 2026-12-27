@@ -69,6 +69,7 @@ class ForgejoIssuesTracker:
             status=status,
             labels=labels,
             url=str(issue.get("html_url", "")),
+            created_at=str(issue.get("created_at") or ""),
             metadata={"issue_number": num},
         )
 
@@ -87,7 +88,33 @@ class ForgejoIssuesTracker:
 
     def get_task(self, key: str) -> Task:
         num = int(key.removeprefix("FJ-"))
-        return self._to_task(self._request("GET", f"/repos/{self.config.repo}/issues/{num}"))
+        task = self._to_task(self._request("GET", f"/repos/{self.config.repo}/issues/{num}"))
+        comments: list[str] = []
+        try:
+            raw_comments = self._request("GET", f"/repos/{self.config.repo}/issues/{num}/comments?limit=50")
+            if isinstance(raw_comments, list):
+                for c in raw_comments:
+                    if isinstance(c, dict) and str(c.get("body") or "").strip():
+                        comments.append(str(c["body"]).strip())
+        except TrackerError:
+            pass
+        if not comments:
+            return task
+        return Task(
+            board_id=task.board_id,
+            key=task.key,
+            version=task.version,
+            title=task.title,
+            description=task.description,
+            status=task.status,
+            labels=task.labels,
+            task_type=task.task_type,
+            assignee=task.assignee,
+            url=task.url,
+            created_at=task.created_at,
+            comments=tuple(comments),
+            metadata=task.metadata,
+        )
 
     def claim(self, task: Task, *, idempotency_key: str) -> Task:
         return self.transition(task, self.config.progress, idempotency_key=idempotency_key)

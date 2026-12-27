@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS runs (
     summary TEXT NOT NULL DEFAULT '',
     tokens_used INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0.0,
+    is_backlog INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_project_status ON runs(project_id, status);
@@ -130,6 +131,9 @@ class StateStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "is_backlog" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN is_backlog INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
 
     def close(self) -> None:
@@ -246,12 +250,15 @@ class StateStore:
         summary: str = "",
         tokens_used: int = 0,
         cost_usd: float = 0.0,
+        is_backlog: bool | None = None,
     ) -> None:
+        bl_val = 1 if is_backlog else 0
+        bl_set = 1 if is_backlog is not None else 0
         with self._lock:
             self._conn.execute(
                 "INSERT INTO runs(run_id, project_id, board_id, task_key, task_version, work_type, complexity, "
-                "status, branch, repos_json, pr_urls_json, diff_text, summary, tokens_used, cost_usd, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "status, branch, repos_json, pr_urls_json, diff_text, summary, tokens_used, cost_usd, is_backlog, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(run_id) DO UPDATE SET "
                 "work_type=excluded.work_type, complexity=excluded.complexity, status=excluded.status, "
                 "branch=CASE WHEN excluded.branch != '' THEN excluded.branch ELSE runs.branch END, "
@@ -261,6 +268,7 @@ class StateStore:
                 "summary=CASE WHEN excluded.summary != '' THEN excluded.summary ELSE runs.summary END, "
                 "tokens_used=MAX(runs.tokens_used, excluded.tokens_used), "
                 "cost_usd=MAX(runs.cost_usd, excluded.cost_usd), "
+                "is_backlog=CASE WHEN ? = 1 THEN excluded.is_backlog ELSE runs.is_backlog END, "
                 "updated_at=excluded.updated_at",
                 (
                     run_id,
@@ -278,7 +286,9 @@ class StateStore:
                     redact_value(summary),
                     tokens_used,
                     cost_usd,
+                    bl_val,
                     _now_iso(),
+                    bl_set,
                 ),
             )
             self._conn.commit()
@@ -346,6 +356,17 @@ class StateStore:
             row = self._conn.execute(
                 "SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(cost_usd), 0.0) FROM budget_usage WHERE run_id = ?",
                 (run_id,),
+            ).fetchone()
+            return int(row[0]), float(row[1])
+
+    def get_daily_backlog_usage(self, day: str, project_id: str) -> tuple[int, float]:
+        """Return (count_of_backlog_runs_today, sum_of_cost_usd) for a project."""
+        prefix = f"{day}%"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(cost_usd), 0.0) FROM runs "
+                "WHERE project_id = ? AND is_backlog = 1 AND updated_at LIKE ? AND status != 'skipped_type'",
+                (project_id, prefix),
             ).fetchone()
             return int(row[0]), float(row[1])
 

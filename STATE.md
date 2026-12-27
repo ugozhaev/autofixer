@@ -6,20 +6,21 @@
 
 ## Текущий этап
 
-**Все 3 эшелона `autofixer-platform` реализованы (`23/23` задач OpenSpec), все сервисы, телеметрия, мульти-доска (Vibe + GitHub Issues), self-repair клон, Web UI, Herdr-мод и MCP-сервер подключены и проверены вживую.**
+**Реализованы и проверены все 3 OpenSpec-изменения (`autofixer-platform` 23/23, `messenger-channel-intake` 7/7, `ticket-audit-and-sizing` 7/7); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
 
-### Что проверено
+### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `36/36 OK`, 5/5 `docker/*.compose.yaml` валидны, `test_repo_hygiene.py` подтверждает 0 внутренних URL/секретов в публичном репо.
-- **Живой контур (`~/.config/autofixer/` + `systemd --user`):**
-  - Параллельный опрос двух разнородных досок (Vibe + GitHub Issues) через `autofixer-control.service`, `autofixer-worker.timer` и `POST /api/v1/control/poll` (`200 OK`).
-  - VPN/proxy `preflight` и контейнер `autofixer-author` (`codex-cli 0.180.0`, `claude 2.1.312` — `OK`).
-  - Офлайн `DockerCandidateRunner` (`autofixer-candidate`, `network_mode: none`) на целевом проекте (`59/59` тестов офлайн — `OK`).
-  - ClickHouse sink (`autofixer.operation_events` под отдельным пользователем `autofixer`) — спул сброшен, живые события пишутся (`9` строк).
-  - Веб-пульт (`:8420`, локально и по Tailscale) + `herdr-app check ~/.config/herdr-app/mods/autofixer-panel` (`check passed`, 0 ошибок) + `autofixer mcp` (stdio JSON-RPC `OK`) + Telegram-бот (`autofixer-telegram.service`, `active (running)`, whitelist, команды `/status`, `/pause`, `/resume`, `/idea`, `/task`, `/chatid`).
-- **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse (локальный контейнер не публикует порт наружу) и Sentry DSN.
+- **Docker suite (`bash check.sh all`):** `47/47 OK`, `mypy` (`70` файлов): `0` ошибок, 5/5 `docker/*.compose.yaml` валидны, `test_repo_hygiene.py` подтверждает 0 утечек в публичном репо.
+- **Прослушка каналов и бэкфилл (`messenger-channel-intake`):**
+  - Внешние правила `[[telegram.channels]]` с правами строго `intake` для не-админов, фильтрами `keywords`/`llm`/`hybrid`, `reply_to_message_id` и `/intake` по реплаю.
+  - CLI `autofixer import-chat` для бэкфилла истории Telegram Desktop (`result.json`, `--dry-run`, `--apply`, `--since`, опциональный `--reply`, дедупликация по `chat_id:message_id`).
+  - Сквозное создание тикетов через `ControlService.intake_handler` и исправленный контракт `VibeTracker.create_task` (`teamId`, `labelIds`, `idempotencyKey`, `contentFormat="markdown"`).
+- **Аудит актуальности и квоты бэклога (`ticket-audit-and-sizing`):**
+  - 0-токенный `git_audit` (`git log --since`, коммиты/ветки по ключу) + дешёвый LLM-аудит (`TicketAuditor`: `still_valid`/`already_done`/`partially_done`/`obsolete`/`needs_info`/`needs_approval`), гидратация `created_at` и комментариев в трекерах, read-only CLI `autofixer audit`.
+  - Пост-эксплорейшн оценка сложности (`compute_effective_complexity`), аппрув на `risk_paths`, пропуск `Epic`, остановка `repro-first` (`not_reproducible`), fresh-first очередь и дневные квоты на старый бэклог (`[backlog]`, миграция `runs.is_backlog`).
+- **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse и Sentry DSN.
 
 ### Следующий шаг
 
-1. По команде архивировать OpenSpec change `autofixer-platform` (`openspec archive`).
-2. При необходимости добавить Telegram-бота (передав токен и `user_id`) и подключить дополнительные проекты в `~/.config/autofixer/profiles/`.
+1. При необходимости подключить внешний профиль проекта и правило `[[telegram.channels]]` под нужный групповой чат в `~/.config/autofixer/`.
+2. По команде архивировать завершённые OpenSpec-изменения (`openspec archive`).

@@ -136,6 +136,25 @@ edit_paths = ["src/**"]
             finish_material(mat)
             require_access(mat)
 
+    def test_backlog_policy_defaults_and_validation(self):
+        single = load_profile(Path(__file__).resolve().parents[2] / "examples/profile.single-repo.toml")
+        self.assertTrue(single.backlog.audit_required)
+        self.assertEqual(single.backlog.stale_after_days, 14)
+        self.assertEqual(single.backlog.daily_backlog_limit, 3)
+        self.assertIn("Epic", single.backlog.skip_task_types)
+        self.assertIn("**/migrations/**", single.backlog.risk_paths)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad.toml"
+            p.write_text(
+                'schema_version = 1\n[project]\nid = "p1"\n[tracker]\nboard_id = "b1"\ntype = "memory"\n'
+                '[repos.app]\npath = "/tmp"\nedit_paths = ["src/**"]\n'
+                '[backlog]\nstale_after_days = 0\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_profile(p)
+
 
 if __name__ == "__main__":
     unittest.main()

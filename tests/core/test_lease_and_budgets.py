@@ -1,4 +1,6 @@
+from datetime import datetime, timezone
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from uuid import uuid4
@@ -9,9 +11,11 @@ from autofixer.core.budgets import (
     ConcurrencyLimitReached,
     GlobalLimits,
     KillSwitchActive,
+    is_task_stale,
+    order_tasks_fresh_first,
 )
 from autofixer.core.lease import LeaseError, LocalLease, Superseded
-from autofixer.core.models import BudgetPolicy
+from autofixer.core.models import BacklogPolicy, BudgetPolicy, Task
 from autofixer.observability.store import StateStore
 
 
@@ -78,6 +82,48 @@ class TestLeaseAndBudgets(unittest.TestCase):
                     with self.assertRaises(ConcurrencyLimitReached):
                         with mgr.acquire_slot("p2", 1):
                             pass
+            finally:
+                store.close()
+
+    def test_fresh_first_ordering_backlog_quotas_and_sqlite_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE runs (run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, board_id TEXT NOT NULL, "
+                "task_key TEXT NOT NULL, task_version INTEGER NOT NULL, work_type TEXT NOT NULL, "
+                "complexity TEXT NOT NULL, status TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', "
+                "repos_json TEXT NOT NULL DEFAULT '{}', pr_urls_json TEXT NOT NULL DEFAULT '{}', "
+                "diff_text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', "
+                "tokens_used INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, updated_at TEXT NOT NULL)"
+            )
+            conn.commit()
+            conn.close()
+
+            store = StateStore(db_path)
+            try:
+                mgr = BudgetManager(store)
+                now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+                old_t = Task(board_id="b", key="OLD-1", version=1, title="Old", description="D", status="TO DO", created_at="2026-10-01T00:00:00Z")
+                fresh_t = Task(board_id="b", key="NEW-1", version=1, title="New", description="D", status="TO DO", created_at="2026-12-26T00:00:00Z")
+                self.assertTrue(is_task_stale(old_t, 14, now=now))
+                self.assertFalse(is_task_stale(fresh_t, 14, now=now))
+
+                ordered = order_tasks_fresh_first([old_t, fresh_t], 14, now=now)
+                self.assertEqual([t.key for t in ordered], ["NEW-1", "OLD-1"])
+
+                bpol = BacklogPolicy(stale_after_days=14, daily_backlog_limit=2, daily_backlog_cost_usd=3.0)
+                self.assertTrue(mgr.is_backlog_quota_available("p1", bpol))
+                store.upsert_run(
+                    run_id="r-b1", project_id="p1", board_id="b", task_key="OLD-1", task_version=1,
+                    status="already_done", cost_usd=1.0, is_backlog=True,
+                )
+                self.assertTrue(mgr.is_backlog_quota_available("p1", bpol))
+                store.upsert_run(
+                    run_id="r-b2", project_id="p1", board_id="b", task_key="OLD-2", task_version=1,
+                    status="published", cost_usd=1.0, is_backlog=True,
+                )
+                self.assertFalse(mgr.is_backlog_quota_available("p1", bpol))
             finally:
                 store.close()
 

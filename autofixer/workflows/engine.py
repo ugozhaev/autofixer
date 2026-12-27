@@ -1,5 +1,5 @@
 """Core workflow engine orchestrating bugfix, feature, chore, research, and self-repair runs."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid5
 
@@ -18,6 +18,7 @@ from ..observability.store import StateStore
 from ..runners.base import VerificationRunner
 from ..vcs.publish import PublishResult, publish_multi_repo
 from ..vcs.workspace import open_multi_repo_workspace
+from .auditor import TicketAuditor, compute_effective_complexity, find_risk_paths
 from .reviewer import IndependentReviewer
 from .stages import StageController
 
@@ -52,6 +53,7 @@ class WorkflowEngine:
         journal: EventJournal,
         budgets: BudgetManager,
         explorer: Any | None = None,
+        auditor: TicketAuditor | None = None,
         hosting_factory: Callable[[str], Any] | None = None,
         self_repair_guard: Any | None = None,
     ):
@@ -63,6 +65,7 @@ class WorkflowEngine:
         self.stages = StageController(router)
         self.reviewer = IndependentReviewer(router)
         self.explorer = explorer
+        self.auditor = auditor
         self.hosting_factory = hosting_factory
         self.self_repair_guard = self_repair_guard
 
@@ -76,6 +79,7 @@ class WorkflowEngine:
         receipt_store: ReceiptStore | None = None,
         can_publish: Callable[[], bool] | None = None,
         approved_plan: dict[str, Any] | None = None,
+        is_backlog: bool = False,
     ) -> WorkflowOutcome:
         run_id = str(uuid5(NAMESPACE_URL, f"autofixer/{profile.id}/{task.board_id}/{task.key}/{task.version}"))
         self.store.upsert_run(
@@ -87,6 +91,7 @@ class WorkflowEngine:
             work_type=work_type,
             complexity=complexity,
             status="running",
+            is_backlog=is_backlog,
         )
 
         # Reject raw PII or secrets before touching any LLM provider
@@ -104,6 +109,19 @@ class WorkflowEngine:
 
         if profile.mode == "self_repair" and self.self_repair_guard is not None:
             self.self_repair_guard.validate_profile(profile)
+
+        if task.task_type in profile.backlog.skip_task_types:
+            msg = f"Skipped task_type={task.task_type!r} per backlog.skip_task_types"
+            self.journal.emit(
+                run_id, "audit", "rejected", {"status": "skipped_type", "task_type": task.task_type},
+                project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
+            )
+            self.store.upsert_run(
+                run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                status="skipped_type", summary=msg, is_backlog=is_backlog,
+            )
+            return WorkflowOutcome(run_id=run_id, status="skipped_type", summary=msg)
 
         if work_type in ("needs_info", "manual"):
             self.store.upsert_run(
@@ -124,9 +142,109 @@ class WorkflowEngine:
                     if self.explorer is not None:
                         files_by_repo = self.explorer.select_files(profile, ws, task, run_id)
 
+                    working_task = task
+                    effective_complexity = (
+                        compute_effective_complexity(complexity, files_by_repo)
+                        if self.explorer is not None
+                        else complexity
+                    )
+
+                    if self.auditor is not None and profile.backlog.audit_required and approved_plan is None:
+                        audit_report = self.auditor.audit(
+                            profile, task, ws, files_by_repo, run_id=run_id, base_complexity=complexity
+                        )
+                        v = audit_report.verdict
+                        total_tokens += v.tokens
+                        total_cost += v.cost_usd
+                        effective_complexity = audit_report.effective_complexity
+                        self.journal.emit(
+                            run_id,
+                            "audit",
+                            "confirmed" if v.status in ("still_valid", "partially_done") else "rejected",
+                            {
+                                "status": v.status,
+                                "confidence": v.confidence,
+                                "evidence_commits": list(v.evidence_commits),
+                                "evidence_paths": list(v.evidence_paths),
+                                "effective_complexity": effective_complexity,
+                            },
+                            project_id=profile.id,
+                            run_id=run_id,
+                            task_key=task.key,
+                            task_version=task.version,
+                        )
+                        if v.status in ("already_done", "obsolete", "needs_info", "skipped_type"):
+                            ev_suffix = f" Evidence: {', '.join(v.evidence_commits or v.evidence_paths)}" if (v.evidence_commits or v.evidence_paths) else ""
+                            summary = f"Audit verdict={v.status}: {v.rationale}{ev_suffix}".strip()
+                            self.store.upsert_run(
+                                run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                task_key=task.key, task_version=task.version, work_type=work_type,
+                                complexity=effective_complexity, status=v.status, summary=summary,
+                                tokens_used=total_tokens, cost_usd=total_cost, is_backlog=is_backlog,
+                            )
+                            return WorkflowOutcome(
+                                run_id=run_id, status=v.status, summary=summary,
+                                tokens_used=total_tokens, cost_usd=total_cost,
+                            )
+                        if v.status == "needs_approval":
+                            approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/audit_confirm"))
+                            self.store.create_approval(
+                                approval_id,
+                                run_id,
+                                profile.id,
+                                "audit_confirm",
+                                {"task_key": task.key, "audit": audit_report.to_dict()},
+                            )
+                            self.store.upsert_run(
+                                run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                task_key=task.key, task_version=task.version, work_type=work_type,
+                                complexity=effective_complexity, status="awaiting_approval",
+                                summary=f"Audit requires approval: {v.rationale}",
+                                tokens_used=total_tokens, cost_usd=total_cost, is_backlog=is_backlog,
+                            )
+                            return WorkflowOutcome(
+                                run_id=run_id, status="awaiting_approval",
+                                summary=f"Audit requires approval: {v.rationale}",
+                                approval_id=approval_id, tokens_used=total_tokens, cost_usd=total_cost,
+                            )
+                        if v.status == "partially_done" and v.remaining_scope:
+                            working_task = replace(
+                                task,
+                                description=f"{task.description}\n\n[Audit narrowed remaining scope]\n{v.remaining_scope}",
+                            )
+
+                    explored_qpaths = [f"{a}/{rel}" for a, fs in files_by_repo.items() for rel in fs]
+                    risk_hits = find_risk_paths(profile, explored_qpaths)
+                    if risk_hits and approved_plan is None and work_type != "research":
+                        approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/risk_path"))
+                        summary = f"Sensitive paths require approval: {', '.join(risk_hits)}"
+                        self.store.create_approval(
+                            approval_id,
+                            run_id,
+                            profile.id,
+                            "risk_path",
+                            {"task_key": task.key, "risk_paths": list(risk_hits)},
+                        )
+                        self.journal.emit(
+                            run_id, "risk_gate", "paused", {"approval_id": approval_id, "risk_paths": list(risk_hits)},
+                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
+                        )
+                        self.store.upsert_run(
+                            run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                            task_key=task.key, task_version=task.version, work_type=work_type,
+                            complexity=effective_complexity, status="awaiting_approval", summary=summary,
+                            tokens_used=total_tokens, cost_usd=total_cost, is_backlog=is_backlog,
+                        )
+                        return WorkflowOutcome(
+                            run_id=run_id, status="awaiting_approval", summary=summary,
+                            approval_id=approval_id, tokens_used=total_tokens, cost_usd=total_cost,
+                        )
+
+                    complexity = effective_complexity
+
                     if work_type == "research":
                         analysis, _, tok, cost = self.stages.generate_plan(
-                            profile=profile, run_id=run_id, task=task, files_by_repo=files_by_repo,
+                            profile=profile, run_id=run_id, task=working_task, files_by_repo=files_by_repo,
                             complexity=complexity, attempt=1,
                         )
                         total_tokens += tok
@@ -185,7 +303,7 @@ class WorkflowEngine:
                             plan = approved_plan["plan"]
                         else:
                             analysis, plan, tok_p, cost_p = self.stages.generate_plan(
-                                profile=profile, run_id=run_id, task=task, files_by_repo=files_by_repo,
+                                profile=profile, run_id=run_id, task=working_task, files_by_repo=files_by_repo,
                                 complexity=complexity, attempt=attempt, history=history,
                             )
                             total_tokens += tok_p
@@ -200,7 +318,7 @@ class WorkflowEngine:
                             patch, tok_c, cost_c, model_used = self.stages.generate_candidate(
                                 profile=profile,
                                 run_id=run_id,
-                                task=task,
+                                task=working_task,
                                 files_by_repo=files_by_repo,
                                 analysis=analysis,
                                 plan=plan,
@@ -228,6 +346,18 @@ class WorkflowEngine:
                             {"summary": verification.summary, "model": model_used},
                             project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                         )
+                        if work_type == "bug" and not verification.passed and (not verification.repro_failed_before) and verification.repro_passed_after:
+                            summary = f"Bug not reproducible on base HEAD: {verification.summary}"
+                            self.store.upsert_run(
+                                run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                task_key=task.key, task_version=task.version, work_type=work_type,
+                                complexity=complexity, status="not_reproducible", summary=summary,
+                                tokens_used=total_tokens, cost_usd=total_cost, is_backlog=is_backlog,
+                            )
+                            return WorkflowOutcome(
+                                run_id=run_id, status="not_reproducible", summary=summary,
+                                attempts=attempt, tokens_used=total_tokens, cost_usd=total_cost,
+                            )
                         if not verification.passed:
                             history.append({"attempt": attempt, "stage": "verify", "failure": verification.summary})
                             continue

@@ -6,6 +6,7 @@ from typing import Any
 
 from .models import (
     AutonomyPolicy,
+    BacklogPolicy,
     BudgetPolicy,
     CrossRepoConfig,
     DeliveryPolicy,
@@ -243,6 +244,28 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         daily_cost_usd=_check_positive_number(bud_raw.get("daily_cost_usd", 40.0), "budgets.daily_cost_usd"),
     )
 
+    bl_raw = raw.get("backlog", {})
+    if not isinstance(bl_raw, dict):
+        raise ValueError("backlog must be a table")
+    skip_types_raw = bl_raw.get("skip_task_types", ["Epic"])
+    if not isinstance(skip_types_raw, list) or any(not isinstance(x, str) or not x.strip() for x in skip_types_raw):
+        raise ValueError("backlog.skip_task_types must be a list of non-empty strings")
+    risk_paths = _check_glob_list(
+        bl_raw.get("risk_paths", ["**/migrations/**", "**/auth/**", "**/billing/**", "**/infra/**"]),
+        "backlog.risk_paths",
+        allow_empty=True,
+    )
+    backlog = BacklogPolicy(
+        audit_required=bool(bl_raw.get("audit_required", True)),
+        stale_after_days=_check_positive_int(bl_raw.get("stale_after_days", 14), "backlog.stale_after_days"),
+        daily_backlog_limit=_check_positive_int(bl_raw.get("daily_backlog_limit", 3), "backlog.daily_backlog_limit"),
+        daily_backlog_cost_usd=_check_positive_number(
+            bl_raw.get("daily_backlog_cost_usd", 5.0), "backlog.daily_backlog_cost_usd"
+        ),
+        skip_task_types=tuple(x.strip() for x in skip_types_raw),
+        risk_paths=risk_paths,
+    )
+
     mon_raw = raw.get("monitors", {})
     if not isinstance(mon_raw, dict):
         raise ValueError("monitors must be a table")
@@ -280,6 +303,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         runner=runner,
         models=models,
         budgets=budgets,
+        backlog=backlog,
         monitors=tuple(monitors),
         source_path=source_path,
     )

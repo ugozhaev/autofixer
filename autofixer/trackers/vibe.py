@@ -188,6 +188,7 @@ class VibeTracker:
             task_type=str(item.get("type", "Bug")),
             assignee=str((item.get("assignee") or {}).get("name", "")) if isinstance(item.get("assignee"), dict) else "",
             url=str(item.get("url", "")),
+            created_at=str(item.get("createdAt") or item.get("created_at") or ""),
         )
 
     def list_pending(self) -> list[Task]:
@@ -222,7 +223,38 @@ class VibeTracker:
         items = data.get("items") or []
         if len(items) != 1:
             raise TrackerError(f"task not readable: {key}")
-        return self._to_task(items[0])
+        task = self._to_task(items[0])
+        comments: list[str] = []
+        try:
+            cdata = self._call("list_task_comments", {"taskKey": key, "limit": 50})
+            for c in cdata.get("items") or []:
+                if not isinstance(c, dict):
+                    continue
+                body = c.get("content") or c.get("text") or ""
+                if isinstance(body, dict):
+                    body = str(body.get("value", ""))
+                body_str = str(body).strip()
+                if body_str:
+                    comments.append(body_str)
+        except TrackerError:
+            pass
+        if not comments:
+            return task
+        return Task(
+            board_id=task.board_id,
+            key=task.key,
+            version=task.version,
+            title=task.title,
+            description=task.description,
+            status=task.status,
+            labels=task.labels,
+            task_type=task.task_type,
+            assignee=task.assignee,
+            url=task.url,
+            created_at=task.created_at,
+            comments=tuple(comments),
+            metadata=task.metadata,
+        )
 
     def claim(self, task: Task, *, idempotency_key: str) -> Task:
         return self.transition(task, self.config.progress, idempotency_key=idempotency_key)

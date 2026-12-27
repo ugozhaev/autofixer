@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .control.http import ControlHttpServer
 from .control.service import AuthContext, ControlService, TokenScope
-from .core.budgets import BudgetManager, GlobalLimits
+from .core.budgets import BudgetManager, GlobalLimits, is_task_stale, order_tasks_fresh_first
 from .core.lease import KeeperLease, LocalLease
 from .core.models import MonitorConfig, ProjectProfile
 from .core.profiles import load_profile, load_profiles_dir, profile_json_schema
@@ -40,6 +40,7 @@ from .triage.formalizer import TicketFormalizer
 from .vcs.hosting.bitbucket import BitbucketHostingProvider
 from .vcs.hosting.forgejo import ForgejoHostingProvider
 from .vcs.hosting.github import GitHubHostingProvider
+from .workflows.auditor import TicketAuditor
 from .workflows.engine import WorkflowEngine
 from .workflows.explorer import RepoExplorer
 from .workflows.self_repair import SelfRepairGuard
@@ -322,6 +323,7 @@ def _run_poll_cycle(
     router = ModelRouter(catalog, provider_factory, budgets=budgets)
     classifier = TaskClassifier(router)
     explorer = RepoExplorer(router)
+    auditor = TicketAuditor(router)
     guard = SelfRepairGuard()
 
     for bid, tasks in pending.items():
@@ -329,7 +331,9 @@ def _run_poll_cycle(
         if not tasks:
             continue
         adapter = poller.adapters[bid]
-        for candidate in tasks:
+        stale_days = min(p.backlog.stale_after_days for p in board_profiles)
+        ordered_tasks = order_tasks_fresh_first(tasks, stale_days)
+        for candidate in ordered_tasks:
             profile = board_profiles[0]
             work_type = "bug"
             complexity = "low"
@@ -350,6 +354,11 @@ def _run_poll_cycle(
 
             if budgets.is_paused(profile.id):
                 continue
+            if candidate.task_type in profile.backlog.skip_task_types:
+                continue
+            is_stale = is_task_stale(candidate, profile.backlog.stale_after_days)
+            if is_stale and not budgets.is_backlog_quota_available(profile.id, profile.backlog):
+                continue
             receipt_store = ReceiptStore(state_dir / "receipts" / f"{profile.id}.json")
             if receipt_store.is_quarantined(candidate.key):
                 continue
@@ -365,6 +374,7 @@ def _run_poll_cycle(
                     journal=journal,
                     budgets=budgets,
                     explorer=explorer,
+                    auditor=auditor,
                     hosting_factory=_hosting_factory,
                     self_repair_guard=guard,
                 )
@@ -380,6 +390,7 @@ def _run_poll_cycle(
                     complexity=complexity,  # type: ignore[arg-type]
                     receipt_store=receipt_store,
                     can_publish=_check_owned,
+                    is_backlog=is_stale,
                 )
                 if outcome.status != "awaiting_approval":
                     adapter.post_comment(
@@ -472,6 +483,15 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--reply", action="store_true", help="Opt-in: post reply messages in Telegram for created items")
     p_imp.add_argument("--state-dir", type=Path)
     p_imp.add_argument("--execution", type=Path)
+
+    p_aud = sub.add_parser("audit", help="Run read-only pre-flight staleness audits over pending board tasks")
+    p_aud.add_argument("--profile", type=Path)
+    p_aud.add_argument("--profiles-dir", type=Path)
+    p_aud.add_argument("--repo", action="append")
+    p_aud.add_argument("--models", type=Path, required=True)
+    p_aud.add_argument("--limit", type=int, default=10, help="Maximum pending tasks to audit per project")
+    p_aud.add_argument("--state-dir", type=Path)
+    p_aud.add_argument("--execution", type=Path)
 
     args = parser.parse_args(argv)
     configure_logging(os.environ.get("AUTOFIXER_LOG_LEVEL", "INFO"))
@@ -681,6 +701,34 @@ def main(argv: list[str] | None = None) -> int:
                 bot_adapter=bot_for_reply,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "audit":
+            if not profiles or poller is None:
+                parser.error("provide --profile or --profiles-dir")
+            if optional_router is None:
+                parser.error("--models is required for audit")
+            AuthorExecutor(optional_router.catalog.network).preflight()
+            explorer = RepoExplorer(optional_router)
+            auditor = TicketAuditor(optional_router)
+            results: list[dict[str, Any]] = []
+            for profile in profiles:
+                adapter = unique_trackers[profile.tracker.board_id]
+                pending_tasks = order_tasks_fresh_first(adapter.list_pending(), profile.backlog.stale_after_days)
+                for candidate in pending_tasks[: max(1, args.limit)]:
+                    hydrated = adapter.get_task(candidate.key)
+                    report = auditor.audit_dry_run(profile, hydrated, run_id=str(uuid4()), explorer=explorer)
+                    results.append(
+                        {
+                            "project_id": profile.id,
+                            "task_key": hydrated.key,
+                            "task_type": hydrated.task_type,
+                            "created_at": hydrated.created_at,
+                            "is_backlog": is_task_stale(hydrated, profile.backlog.stale_after_days),
+                            **report.to_dict(),
+                        }
+                    )
+            print(json.dumps({"ok": True, "dry_run": True, "audited": len(results), "results": results}, ensure_ascii=False, indent=2))
             return 0
     except Exception as exc:
         if sentry_hook is not None:

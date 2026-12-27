@@ -128,6 +128,70 @@ class TestTrackersAndPoller(unittest.TestCase):
         self.assertEqual(payload["contentFormat"], "markdown")
         self.assertEqual(payload["idempotencyKey"], "msg:telegram:-1001:55")
 
+    def test_trackers_hydrate_created_at_and_comments_on_get_task_only(self):
+        vibe_calls = []
+
+        def vibe_transport(tool, args):
+            vibe_calls.append(tool)
+            if tool == "list_tasks":
+                return {
+                    "items": [
+                        {
+                            "key": "DEMO-1",
+                            "version": 1,
+                            "title": "Old bug",
+                            "description": "Desc",
+                            "columnName": "TO DO",
+                            "createdAt": "2026-11-01T10:00:00Z",
+                        }
+                    ]
+                }
+            if tool == "get_task":
+                return {
+                    "items": [
+                        {
+                            "key": "DEMO-1",
+                            "version": 1,
+                            "title": "Old bug",
+                            "description": "Desc",
+                            "columnName": "TO DO",
+                            "createdAt": "2026-11-01T10:00:00Z",
+                        }
+                    ]
+                }
+            if tool == "list_task_comments":
+                return {"items": [{"content": "Already resolved in commit abc123"}]}
+            return {}
+
+        vibe = VibeTracker(TrackerConfig(board_id="v1", type="vibe", project="DEMO"), transport=vibe_transport)
+        pending = vibe.list_pending()
+        self.assertEqual(pending[0].created_at, "2026-11-01T10:00:00Z")
+        self.assertEqual(pending[0].comments, ())
+        self.assertEqual(vibe_calls, ["list_tasks"])
+
+        hydrated = vibe.get_task("DEMO-1")
+        self.assertEqual(hydrated.comments, ("Already resolved in commit abc123",))
+
+        gh = GitHubIssuesTracker(
+            TrackerConfig(board_id="g1", type="github", repo="org/repo", todo="open"),
+            http_call=lambda m, path, body: {"number": 5, "title": "T", "body": "B", "created_at": "2026-11-02T00:00:00Z", "labels": []}
+            if not path.endswith("/comments?per_page=50")
+            else [{"body": "Fixed last week"}],
+        )
+        gh_task = gh.get_task("GH-5")
+        self.assertEqual(gh_task.created_at, "2026-11-02T00:00:00Z")
+        self.assertEqual(gh_task.comments, ("Fixed last week",))
+
+        fj = ForgejoIssuesTracker(
+            TrackerConfig(board_id="f1", type="forgejo", endpoint="https://git.example.com", repo="org/repo"),
+            http_call=lambda m, path, body: {"number": 6, "title": "T", "body": "B", "created_at": "2026-11-03T00:00:00Z", "labels": []}
+            if not path.endswith("/comments?limit=50")
+            else [{"body": "Superseded"}],
+        )
+        fj_task = fj.get_task("FJ-6")
+        self.assertEqual(fj_task.created_at, "2026-11-03T00:00:00Z")
+        self.assertEqual(fj_task.comments, ("Superseded",))
+
 
 if __name__ == "__main__":
     unittest.main()

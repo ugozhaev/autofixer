@@ -54,3 +54,11 @@ max_tokens_per_task = 150000
 max_cost_usd_per_task = 2.0
 daily_tokens = 1000000
 daily_cost_usd = 20.0
+
+[backlog]
+audit_required = true
+stale_after_days = 14
+daily_backlog_limit = 3
+daily_backlog_cost_usd = 5.0
+skip_task_types = ["Epic"]
+risk_paths = ["**/migrations/**", "**/auth/**", "**/billing/**", "**/infra/**"]
