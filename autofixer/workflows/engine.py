@@ -1,0 +1,330 @@
+"""Core workflow engine orchestrating bugfix, feature, chore, research, and self-repair runs."""
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from uuid import NAMESPACE_URL, uuid5
+
+from ..core.budgets import BudgetExceeded, BudgetManager, KillSwitchActive
+from ..core.models import (
+    ComplexityTier,
+    ProjectProfile,
+    Task,
+    WorkType,
+)
+from ..core.receipts import ReceiptStore, task_fingerprint
+from ..core.security import contains_sensitive, redact_text
+from ..llm.router import ModelRouter
+from ..observability.journal import EventJournal
+from ..observability.store import StateStore
+from ..runners.base import VerificationRunner
+from ..vcs.publish import PublishResult, publish_multi_repo
+from ..vcs.workspace import open_multi_repo_workspace
+from .reviewer import IndependentReviewer
+from .stages import StageController
+
+
+@dataclass(frozen=True)
+class WorkflowOutcome:
+    run_id: str
+    status: str
+    summary: str
+    attempts: int = 0
+    branch: str = ""
+    commits: dict[str, str] = field(default_factory=dict)
+    pr_urls: dict[str, str] = field(default_factory=dict)
+    approval_id: str = ""
+    tokens_used: int = 0
+    cost_usd: float = 0.0
+
+    @property
+    def success(self) -> bool:
+        return self.status in ("published", "completed", "report_ready")
+
+
+class WorkflowEngine:
+    """Executes workflows with isolation, budgets, verification, review, and two-phase publish."""
+
+    def __init__(
+        self,
+        *,
+        router: ModelRouter,
+        runner: VerificationRunner,
+        store: StateStore,
+        journal: EventJournal,
+        budgets: BudgetManager,
+        explorer: Any | None = None,
+        hosting_factory: Callable[[str], Any] | None = None,
+        self_repair_guard: Any | None = None,
+    ):
+        self.router = router
+        self.runner = runner
+        self.store = store
+        self.journal = journal
+        self.budgets = budgets
+        self.stages = StageController(router)
+        self.reviewer = IndependentReviewer(router)
+        self.explorer = explorer
+        self.hosting_factory = hosting_factory
+        self.self_repair_guard = self_repair_guard
+
+    def execute(
+        self,
+        profile: ProjectProfile,
+        task: Task,
+        *,
+        work_type: WorkType = "bug",
+        complexity: ComplexityTier = "low",
+        receipt_store: ReceiptStore | None = None,
+        can_publish: Callable[[], bool] | None = None,
+        approved_plan: dict[str, Any] | None = None,
+    ) -> WorkflowOutcome:
+        run_id = str(uuid5(NAMESPACE_URL, f"autofixer/{profile.id}/{task.board_id}/{task.key}/{task.version}"))
+        self.store.upsert_run(
+            run_id=run_id,
+            project_id=profile.id,
+            board_id=task.board_id,
+            task_key=task.key,
+            task_version=task.version,
+            work_type=work_type,
+            complexity=complexity,
+            status="running",
+        )
+
+        # Reject raw PII or secrets before touching any LLM provider
+        if contains_sensitive(task.title) or contains_sensitive(task.description):
+            self.journal.emit(
+                run_id, "intake_sanitize", "rejected", {"reason": "sensitive_content"},
+                project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
+            )
+            self.store.upsert_run(
+                run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                status="rejected", summary="Task rejected due to raw secrets or PII in ticket content",
+            )
+            return WorkflowOutcome(run_id=run_id, status="rejected", summary="Task contains raw secrets or PII")
+
+        if profile.mode == "self_repair" and self.self_repair_guard is not None:
+            self.self_repair_guard.validate_profile(profile)
+
+        if work_type in ("needs_info", "manual"):
+            self.store.upsert_run(
+                run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                status="needs_human", summary=f"Task classified as {work_type}; human action required",
+            )
+            return WorkflowOutcome(run_id=run_id, status="needs_human", summary=f"Routed to {work_type}")
+
+        total_tokens = 0
+        total_cost = 0.0
+        history: list[dict[str, Any]] = []
+
+        try:
+            with self.budgets.acquire_slot(profile.id, profile.max_concurrency):
+                with open_multi_repo_workspace(profile, task.key, task.version) as ws:
+                    files_by_repo = ws.files_by_repo()
+                    if self.explorer is not None:
+                        files_by_repo = self.explorer.select_files(profile, ws, task, run_id)
+
+                    if work_type == "research":
+                        analysis, _, tok, cost = self.stages.generate_plan(
+                            profile=profile, run_id=run_id, task=task, files_by_repo=files_by_repo,
+                            complexity=complexity, attempt=1,
+                        )
+                        total_tokens += tok
+                        total_cost += cost
+                        report = redact_text(str(analysis.get("cause", "")))
+                        self.journal.emit(
+                            run_id, "research", "confirmed", {"summary": report[:500]},
+                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
+                        )
+                        self.store.upsert_run(
+                            run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                            task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                            status="report_ready", summary=report, tokens_used=total_tokens, cost_usd=total_cost,
+                        )
+                        return WorkflowOutcome(
+                            run_id=run_id, status="report_ready", summary=report,
+                            attempts=1, tokens_used=total_tokens, cost_usd=total_cost,
+                        )
+
+                    # Feature workflow pauses for human approval after generating plan unless already approved.
+                    if work_type == "feature" and profile.autonomy.approve_features and approved_plan is None:
+                        analysis, plan, tok, cost = self.stages.generate_plan(
+                            profile=profile, run_id=run_id, task=task, files_by_repo=files_by_repo,
+                            complexity=complexity, attempt=1,
+                        )
+                        total_tokens += tok
+                        total_cost += cost
+                        approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/feature_plan"))
+                        self.store.create_approval(
+                            approval_id,
+                            run_id,
+                            profile.id,
+                            "feature_plan",
+                            {"analysis": analysis, "plan": plan, "task_key": task.key},
+                        )
+                        self.journal.emit(
+                            run_id, "feature_plan", "paused", {"approval_id": approval_id, "paths": plan["paths"]},
+                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
+                        )
+                        self.store.upsert_run(
+                            run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                            task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                            status="awaiting_approval", summary=redact_text(plan["plan"]),
+                            tokens_used=total_tokens, cost_usd=total_cost,
+                        )
+                        return WorkflowOutcome(
+                            run_id=run_id, status="awaiting_approval", summary=redact_text(plan["plan"]),
+                            approval_id=approval_id, tokens_used=total_tokens, cost_usd=total_cost,
+                        )
+
+                    max_attempts = profile.models.max_attempts
+                    for attempt in range(1, max_attempts + 1):
+                        self.budgets.check_allowed(profile.id, profile.budgets, run_id=run_id)
+                        if approved_plan is not None and attempt == 1:
+                            analysis = approved_plan["analysis"]
+                            plan = approved_plan["plan"]
+                        else:
+                            analysis, plan, tok_p, cost_p = self.stages.generate_plan(
+                                profile=profile, run_id=run_id, task=task, files_by_repo=files_by_repo,
+                                complexity=complexity, attempt=attempt, history=history,
+                            )
+                            total_tokens += tok_p
+                            total_cost += cost_p
+
+                        self.journal.emit(
+                            run_id, "plan", "confirmed", {"paths": plan["paths"]},
+                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                        )
+
+                        try:
+                            patch, tok_c, cost_c, model_used = self.stages.generate_candidate(
+                                profile=profile,
+                                run_id=run_id,
+                                task=task,
+                                files_by_repo=files_by_repo,
+                                analysis=analysis,
+                                plan=plan,
+                                complexity=complexity,
+                                attempt=attempt,
+                                include_repro=(work_type == "bug"),
+                                history=history,
+                            )
+                            total_tokens += tok_c
+                            total_cost += cost_c
+                        except ValueError as exc:
+                            history.append({"attempt": attempt, "stage": "edit", "failure": str(exc)})
+                            self.journal.emit(
+                                run_id, "edit", "rejected", {"error": str(exc)},
+                                project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                            )
+                            continue
+
+                        if profile.mode == "self_repair" and self.self_repair_guard is not None:
+                            self.self_repair_guard.validate_patch(profile, patch)
+
+                        verification = self.runner.verify(profile, ws.bases, patch)
+                        self.journal.emit(
+                            run_id, "verify", "confirmed" if verification.passed else "rejected",
+                            {"summary": verification.summary, "model": model_used},
+                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                        )
+                        if not verification.passed:
+                            history.append({"attempt": attempt, "stage": "verify", "failure": verification.summary})
+                            continue
+
+                        review = self.reviewer.review(
+                            profile=profile, run_id=run_id, task=task, patch=patch, verification=verification
+                        )
+                        total_tokens += review.tokens
+                        total_cost += review.cost_usd
+                        self.journal.emit(
+                            run_id, "review", "confirmed" if review.approved else "rejected",
+                            {"model": review.model, "summary": review.summary, "findings": list(review.findings)},
+                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                        )
+                        if not review.approved:
+                            history.append({"attempt": attempt, "stage": "review", "findings": list(review.findings)})
+                            continue
+
+                        # All gates passed -> two-phase publication
+                        ws.verify()
+                        pub: PublishResult = publish_multi_repo(
+                            profile,
+                            ws.bases,
+                            patch,
+                            task.key,
+                            task.version,
+                            receipt_store=receipt_store,
+                            receipt_context={
+                                "run_id": run_id,
+                                "board_id": task.board_id,
+                                "fingerprint": task_fingerprint(task.title, task.description, task.labels, task.assignee),
+                            },
+                            can_publish=can_publish,
+                        )
+
+                        pr_urls: dict[str, str] = {}
+                        if self.hosting_factory is not None:
+                            for alias in pub.commits:
+                                deliv = profile.repos[alias].delivery
+                                if deliv.mode == "draft_pr" and deliv.provider:
+                                    provider = self.hosting_factory(deliv.provider)
+                                    pr_urls[alias] = provider.open_draft_pr(
+                                        repo_cfg=profile.repos[alias],
+                                        branch=pub.branch,
+                                        title=f"[{task.key}] {redact_text(task.title)}",
+                                        body=f"Automated draft PR for {task.key}.\n\n{review.summary}",
+                                        sibling_prs=dict(pr_urls),
+                                        merge_order=profile.cross_repo.merge_order,
+                                    )
+
+                        self.journal.emit(
+                            run_id, "publish", "confirmed",
+                            {"branch": pub.branch, "commits": pub.commits, "pr_urls": pr_urls},
+                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                        )
+                        summary = f"Published {pub.branch} across {len(pub.commits)} repo(s) after {attempt} attempt(s)"
+                        self.store.upsert_run(
+                            run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                            task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                            status="published", branch=pub.branch, repos=pub.commits, pr_urls=pr_urls,
+                            diff_text=patch.unified_diff, summary=summary,
+                            tokens_used=total_tokens, cost_usd=total_cost,
+                        )
+                        return WorkflowOutcome(
+                            run_id=run_id,
+                            status="published",
+                            summary=summary,
+                            attempts=attempt,
+                            branch=pub.branch,
+                            commits=pub.commits,
+                            pr_urls=pr_urls,
+                            tokens_used=total_tokens,
+                            cost_usd=total_cost,
+                        )
+
+            fail_summary = f"Failed after {max_attempts} attempt(s)"
+            self.store.upsert_run(
+                run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                status="failed", summary=fail_summary, tokens_used=total_tokens, cost_usd=total_cost,
+            )
+            return WorkflowOutcome(
+                run_id=run_id, status="failed", summary=fail_summary,
+                attempts=max_attempts, tokens_used=total_tokens, cost_usd=total_cost,
+            )
+        except (BudgetExceeded, KillSwitchActive) as exc:
+            status = "paused" if isinstance(exc, KillSwitchActive) else "budget_exhausted"
+            self.journal.emit(
+                run_id, "guardrail", "paused", {"reason": str(exc)},
+                project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
+            )
+            self.store.upsert_run(
+                run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                status=status, summary=str(exc), tokens_used=total_tokens, cost_usd=total_cost,
+            )
+            return WorkflowOutcome(
+                run_id=run_id, status=status, summary=str(exc),
+                tokens_used=total_tokens, cost_usd=total_cost,
+            )

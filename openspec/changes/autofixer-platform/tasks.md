@@ -17,9 +17,9 @@
 
 ## 3. Echelon 1 — Offline Candidate Runner, Core Bugfix Engine & Base Control API
 
-- [ ] 3.1 Implement `autofixer/runners/base.py` and `autofixer/runners/docker_runner.py` (offline `autofixer-candidate` container with `network_mode: none`, reproduction check before/after patch, per-repo regression commands, and optional cross-repo check); verify offline execution and network-isolation contract tests pass in Docker.
-- [ ] 3.2 Implement `autofixer/workflows/stages.py`, `autofixer/workflows/reviewer.py` (independent stronger-model review over unified multi-repo diff), and `autofixer/workflows/engine.py` (core `bugfix` workflow with budget enforcement, review feedback loop, and two-phase publish); verify end-to-end synthetic single-repo and multi-repo bugfix tests pass in Docker.
-- [ ] 3.3 Implement `autofixer/control/service.py` (typed Command/Query Service API with scopes `read`/`intake`/`control` and SQLite `idempotency_key` deduplication), `autofixer/control/http.py` (versioned `/api/v1/*`, auto-generated `/openapi.json`, `/api/v1/events` SSE stream), and `autofixer/cli.py` (`run`, `control`, `validate-profile`, `status`); verify API auth scopes, idempotency, OpenAPI schema, and SSE tests pass in Docker.
+- [x] 3.1 Implement `autofixer/runners/base.py` and `autofixer/runners/docker_runner.py` (offline `autofixer-candidate` container with `network_mode: none`, reproduction check before/after patch, per-repo regression commands, and optional cross-repo check); verify offline execution and network-isolation contract tests pass in Docker.
+- [x] 3.2 Implement `autofixer/workflows/stages.py`, `autofixer/workflows/reviewer.py` (independent stronger-model review over unified multi-repo diff), and `autofixer/workflows/engine.py` (core `bugfix` workflow with budget enforcement, review feedback loop, and two-phase publish); verify end-to-end synthetic single-repo and multi-repo bugfix tests pass in Docker.
+- [x] 3.3 Implement `autofixer/control/service.py` (typed Command/Query Service API with scopes `read`/`intake`/`control` and SQLite `idempotency_key` deduplication), `autofixer/control/http.py` (versioned `/api/v1/*`, auto-generated `/openapi.json`, `/api/v1/events` SSE stream), and `autofixer/cli.py` (`run`, `control`, `validate-profile`, `status`); verify API auth scopes, idempotency, OpenAPI schema, and SSE tests pass in Docker.
 
 ## 4. Echelon 2 — Triage, Large-Repo Exploration, Features, PR/Rework, Runners, Monitors & Self-Repair
 

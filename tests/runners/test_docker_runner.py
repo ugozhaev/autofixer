@@ -1,0 +1,114 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from autofixer.core.models import CrossRepoConfig, PatchSet, ProjectProfile, RepoConfig, TrackerConfig
+from autofixer.runners.base import LocalSandboxRunner
+from autofixer.runners.docker_runner import DockerCandidateRunner
+from autofixer.vcs.workspace import git_run
+
+
+def _make_git_repo(path: Path, files: dict[str, str]) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    git_run(path, "init", "-b", "main")
+    for rel, body in files.items():
+        dest = path / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(body, encoding="utf-8")
+    git_run(path, "add", "-A")
+    git_run(path, "commit", "-m", "init")
+    return git_run(path, "rev-parse", "HEAD").decode().strip()
+
+
+class TestDockerRunner(unittest.TestCase):
+    def test_docker_candidate_command_enforces_network_none_and_strips_proxies(self):
+        runner = DockerCandidateRunner()
+        cmd, env = runner.build_command(Path("/tmp/work"), "python:3.13-bookworm")
+        self.assertIn("--network", cmd)
+        self.assertEqual(cmd[cmd.index("--network") + 1], "none")
+        self.assertIn("docker/candidate.compose.yaml", cmd)
+        for key in env:
+            self.assertFalse(key.upper().endswith("_PROXY"))
+            self.assertNotIn("VPN", key.upper())
+
+    def test_local_sandbox_verifies_repro_fails_before_and_passes_after_with_cross_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b_api = _make_git_repo(
+                root / "api",
+                {
+                    "src/math_ops.py": "def add(a, b):\n    return a - b\n",
+                    "tests/test_base.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            b_web = _make_git_repo(
+                root / "web",
+                {
+                    "src/version.py": "API_VER = 1\n",
+                    "tests/test_w.py": "import unittest\nclass W(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            profile = ProjectProfile(
+                id="demo",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        edit_paths=("src/**/*.py",),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                    ),
+                    "web": RepoConfig(
+                        alias="web",
+                        path=root / "web",
+                        base="main",
+                        edit_paths=("src/**/*.py",),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                    ),
+                },
+                cross_repo=CrossRepoConfig(
+                    integration_command="python3 -c \"import sys; sys.path[:0]=['api','web']; from src.math_ops import add; assert add(2,3)==5\""
+                ),
+            )
+            repro = {
+                "api": {
+                    "tests/test_repro.py": (
+                        "import unittest\nfrom src.math_ops import add\n"
+                        "class R(unittest.TestCase):\n    def test_repro(self): self.assertEqual(add(2, 3), 5)\n"
+                    )
+                }
+            }
+            patch_good = PatchSet(
+                files_by_repo={"api": {"src/math_ops.py": "def add(a, b):\n    return a + b\n"}},
+                repro_files_by_repo=repro,
+            )
+            res = LocalSandboxRunner().verify(profile, {"api": b_api, "web": b_web}, patch_good)
+            self.assertTrue(res.passed)
+            self.assertTrue(res.repro_failed_before)
+            self.assertTrue(res.repro_passed_after)
+            self.assertTrue(res.regression_passed)
+            self.assertTrue(res.cross_repo_passed)
+
+            # DockerCandidateRunner delegates to offline command executor cleanly
+            docker_runner = DockerCandidateRunner(
+                exec_fn=lambda cmd, payload, env: json.dumps(
+                    {
+                        "results": [
+                            {
+                                "name": step["name"],
+                                "passed": not step["name"].endswith(".repro_before"),
+                                "output": "ok",
+                            }
+                            for step in json.loads(payload)["steps"]
+                        ]
+                    }
+                )
+            )
+            dres = docker_runner.verify(profile, {"api": b_api, "web": b_web}, patch_good)
+            self.assertTrue(dres.passed)
+
+
+if __name__ == "__main__":
+    unittest.main()

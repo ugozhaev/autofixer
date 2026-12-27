@@ -1,0 +1,110 @@
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from uuid import uuid4
+
+from autofixer.control.http import ControlHttpServer
+from autofixer.control.service import ControlService
+from autofixer.core.budgets import BudgetManager
+from autofixer.observability.journal import EventJournal
+from autofixer.observability.store import StateStore
+
+
+class TestControlApi(unittest.TestCase):
+    def _req(self, url: str, *, method: str = "GET", token: str | None = None, body: dict | None = None, idem: str | None = None):
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if idem:
+            headers["Idempotency-Key"] = idem
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_scopes_idempotency_openapi_and_sse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            service = ControlService(store=store, journal=journal, budgets=budgets)
+            server = ControlHttpServer(
+                service,
+                tokens={"t-read": "read", "t-intake": "intake", "t-ctrl": "control"},
+                host="127.0.0.1",
+                port=0,
+            )
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                st, spec = self._req(f"{base}/openapi.json")
+                self.assertEqual(st, 200)
+                self.assertEqual(spec["openapi"], "3.1.0")
+                self.assertIn("/api/v1/events", spec["paths"])
+
+                # Read token cannot pause
+                st, _ = self._req(f"{base}/api/v1/control/pause", method="POST", token="t-read", body={})
+                self.assertEqual(st, 403)
+
+                # Intake token can submit idea with idempotency
+                st1, r1 = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-intake",
+                    body={"source": "telegram", "text": "Add dark mode"},
+                    idem="idem-idea-1",
+                )
+                st2, r2 = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-intake",
+                    body={"source": "telegram", "text": "Add dark mode"},
+                    idem="idem-idea-1",
+                )
+                self.assertEqual(st1, 200)
+                self.assertEqual(st2, 200)
+                self.assertEqual(r1["idea"]["idea_id"], r2["idea"]["idea_id"])
+
+                # Control token can pause & approve idempotently
+                store.upsert_run(run_id="r1", project_id="p1", board_id="b1", task_key="P-1", task_version=1, status="awaiting_approval")
+                store.create_approval("ap-1", "r1", "p1", "feature_plan", {"plan": "do X"})
+                st_ap1, ap1 = self._req(f"{base}/api/v1/approvals/ap-1/approve", method="POST", token="t-ctrl", body={}, idem="ap-idem")
+                st_ap2, ap2 = self._req(f"{base}/api/v1/approvals/ap-1/approve", method="POST", token="t-ctrl", body={}, idem="ap-idem")
+                self.assertEqual(st_ap1, 200)
+                self.assertEqual(st_ap2, 200)
+                self.assertEqual(ap1["approval"]["status"], "approved")
+                self.assertEqual(ap2["approval"]["status"], "approved")
+
+                # SSE stream receives live emitted event
+                def emit_soon():
+                    time.sleep(0.1)
+                    journal.emit(str(uuid4()), "verify", "confirmed", {"ok": True}, project_id="p1")
+
+                t = threading.Thread(target=emit_soon)
+                t.start()
+                req = urllib.request.Request(
+                    f"{base}/api/v1/events?max_events=1",
+                    headers={"Authorization": "Bearer t-read"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    sse_body = resp.read().decode("utf-8")
+                t.join()
+                self.assertIn("event: verify", sse_body)
+            finally:
+                server.stop()
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

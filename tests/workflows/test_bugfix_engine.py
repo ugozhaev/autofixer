@@ -1,0 +1,146 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from autofixer.core.budgets import BudgetManager
+from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
+from autofixer.core.receipts import ReceiptStore
+from autofixer.llm.executor import NetworkConfig
+from autofixer.llm.providers import FakeProvider
+from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
+from autofixer.observability.journal import EventJournal
+from autofixer.observability.store import StateStore
+from autofixer.runners.base import LocalSandboxRunner
+from autofixer.vcs.workspace import git_run
+from autofixer.workflows.engine import WorkflowEngine
+
+
+def _init_repo(path: Path, files: dict[str, str]) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    git_run(path, "init", "-b", "main")
+    for rel, body in files.items():
+        p = path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+    git_run(path, "add", "-A")
+    git_run(path, "commit", "-m", "init")
+
+
+class TestBugfixEngine(unittest.TestCase):
+    def test_multi_repo_bugfix_with_reviewer_rejection_and_escalation_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(
+                root / "api",
+                {
+                    "src/calc.py": "def price(n):\n    return n * 2\n",
+                    "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            _init_repo(
+                root / "web",
+                {
+                    "src/label.py": "LABEL = 'v1'\n",
+                    "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            profile = ProjectProfile(
+                id="suite",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                    ),
+                    "web": RepoConfig(
+                        alias="web",
+                        path=root / "web",
+                        base="main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                    ),
+                },
+                models=ModelPolicy(low="fast", medium="mid", high="strong", reviewer="rev", escalation=True, max_attempts=3),
+            )
+            catalog = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "fast": TierSpec("fast", "fake", "model-fast"),
+                    "mid": TierSpec("mid", "fake", "model-mid"),
+                    "strong": TierSpec("strong", "fake", "model-strong"),
+                    "rev": TierSpec("rev", "fake", "model-reviewer"),
+                },
+            )
+            review_calls = [0]
+            executor_models: list[str] = []
+
+            def factory(tier: TierSpec):
+                def handle(prompt: str, schema: dict):
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = data["context"]
+                    if "approved" in schema["properties"]:
+                        review_calls[0] += 1
+                        if review_calls[0] == 1:
+                            return {"context": ctx, "approved": False, "summary": "missing web label update", "findings": ["update web/src/label.py"]}
+                        return {"context": ctx, "approved": True, "summary": "consistent across api and web", "findings": []}
+                    executor_models.append(tier.model)
+                    stage = data["stage"]
+                    attempt = data["attempt"]
+                    if stage == "analysis":
+                        return {"context": ctx, "cause": "wrong multiplier", "locations": ["api/src/calc.py", "web/src/label.py"]}
+                    if stage == "plan":
+                        paths = ["api/src/calc.py"] if attempt == 1 else ["api/src/calc.py", "web/src/label.py"]
+                        return {"context": ctx, "plan": "fix multiplier", "paths": paths}
+                    if stage == "repro_test":
+                        return {
+                            "context": ctx,
+                            "files": [
+                                {
+                                    "repo": "api",
+                                    "path": "tests/test_repro.py",
+                                    "content": "import unittest\nfrom src.calc import price\nclass R(unittest.TestCase):\n    def test_p(self): self.assertEqual(price(3), 9)\n",
+                                }
+                            ],
+                        }
+                    if stage == "edit":
+                        edits = [{"repo": "api", "path": "src/calc.py", "old": "return n * 2", "new": "return n * 3"}]
+                        if attempt >= 2:
+                            edits.append({"repo": "web", "path": "src/label.py", "old": "LABEL = 'v1'", "new": "LABEL = 'v2'"})
+                        return {"context": ctx, "edits": edits}
+                    raise AssertionError(stage)
+
+                return FakeProvider(handle, model=tier.model)
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                router = ModelRouter(catalog, factory, budgets=budgets)
+                engine = WorkflowEngine(router=router, runner=LocalSandboxRunner(), store=store, journal=journal, budgets=budgets)
+                task = Task(board_id="b1", key="SUITE-7", version=1, title="Price should triple", description="price(3) must return 9", status="IN PROGRESS")
+                outcome = engine.execute(profile, task, work_type="bug", complexity="low", receipt_store=ReceiptStore(root / "suite.json"))
+
+                self.assertTrue(outcome.success)
+                self.assertEqual(outcome.attempts, 2)
+                self.assertEqual(outcome.branch, "repair/suite-7-v1")
+                self.assertEqual(set(outcome.commits), {"api", "web"})
+                self.assertIn("model-fast", executor_models)
+                self.assertIn("model-mid", executor_models)
+                self.assertEqual(review_calls[0], 2)
+
+                # Sensitive task is blocked before any model call
+                pii_task = Task(board_id="b1", key="SUITE-8", version=1, title="Call +7 999 123-45-67", description="user@example.com", status="IN PROGRESS")
+                rejected = engine.execute(profile, pii_task)
+                self.assertEqual(rejected.status, "rejected")
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
