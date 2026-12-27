@@ -868,8 +868,9 @@ def main(argv: list[str] | None = None) -> int:
             allowed_raw = os.environ.get("AUTOFIXER_TELEGRAM_ALLOWED_USERS", "").strip()
             chat_ids = [x.strip() for x in allowed_raw.split(",") if x.strip()]
             if bot_token and chat_ids:
+                from .messengers.base import MessengerGateway as _SupervisorGateway
                 from .messengers.telegram import TelegramBotAdapter
-                tg_client = TelegramBotAdapter(MessengerGateway(service, allowed_user_ids=set(chat_ids)))
+                tg_client = TelegramBotAdapter(_SupervisorGateway(service, allowed_user_ids=set(chat_ids)))
                 admin_chat = chat_ids[0]
 
                 def _notify(msg: str) -> None:
