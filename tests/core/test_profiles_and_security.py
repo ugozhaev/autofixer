@@ -103,6 +103,8 @@ edit_paths = ["src/**"]
 
         with self.assertRaises(ValueError):
             validate_source_text("api_key = 'secret123'")
+        # Legitimate code expressions referencing env/paths or Bearer prefix must not false-positive
+        validate_source_text("token = Path('/run/auth')\nheaders = {'Authorization': 'Bearer ' + token}\nQUERY_SECRET = re.compile('x')\n")
         self.assertTrue(is_forbidden_path(".git/config"))
         self.assertTrue(is_forbidden_path("a/../b.py"))
         self.assertTrue(is_forbidden_path("config/.env.prod"))

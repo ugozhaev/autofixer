@@ -22,6 +22,12 @@ ASSIGNED_SECRET_RE = re.compile(
     r"(\b" + SECRET_KEY_NAME + r"""["']?\s*[:=]\s*["'`]?)([^\s"',;}\]]+)""",
     re.I,
 )
+# For source-code scanning, match hardcoded quoted string literals on the same line
+# (avoiding false positives on code expressions like `token = Path(...)` or `'Bearer ' + tok`).
+SOURCE_LITERAL_SECRET_RE = re.compile(
+    r"\b" + SECRET_KEY_NAME + r"""["']?[ \t]*[:=][ \t]*["'`](?!Bearer[ \t]*["'`]|Basic[ \t]*["'`]|\[REDACTED\])([^"'`\r\n]{6,})["'`]""",
+    re.I,
+)
 URL_WITH_SECRET_RE = re.compile(r"https?://[^\s]*(?:@|\?[^\s]*(?:token|key|secret|auth|pass)[^\s]*)", re.I)
 PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\s().-]*){10,15}(?!\w)")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -99,7 +105,7 @@ def redact_value(value: Any) -> Any:
 def validate_source_text(text: str, *, strict_pii: bool = False) -> None:
     if "\0" in text:
         raise ValueError("binary or null-byte content rejected")
-    if PRIVATE_KEY_HEADER_RE.search(text) or TOKEN_RE.search(text) or ASSIGNED_SECRET_RE.search(text):
+    if PRIVATE_KEY_HEADER_RE.search(text) or TOKEN_RE.search(text) or SOURCE_LITERAL_SECRET_RE.search(text):
         raise ValueError("credential detected in source content")
     if strict_pii and (PHONE_RE.search(_MACHINE_ID_RE.sub("", text)) or EMAIL_RE.search(text)):
         raise ValueError("sensitive PII detected in source content")
