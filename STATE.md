@@ -1,4 +1,4 @@
-# Autofixer · 27 декабря 2026
+# Autofixer · 28 декабря 2026
 
 ## Назначение
 
@@ -6,18 +6,18 @@
 
 ## Текущий этап
 
-**Реализованы и проверены 5 OpenSpec-изменений (`autofixer-platform`, `messenger-channel-intake`, `ticket-audit-and-sizing`, `sprint-management`, `staged-agentic-execution-and-diagnostics`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
+**Реализованы, проверены и заархивированы 6 OpenSpec-изменений (включая `plan-review-and-conflict-resolution`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI, Herdr-мод, ClickHouse, MCP) активен.**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `62/62 OK`, `mypy` (`74` файла): `0` ошибок, `herdr-app check`: `passed`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
-- **Пошаговое агентное выполнение и устойчивость ревью (`staged-agentic-execution-and-diagnostics`):** всегда включённая read-only Фаза 1 (`models.investigate_first = true`, 180 с) с мини-спекой (`cause`, `plan`, `target_files`, `subtasks`, ранний выход в `missing_mcp_capabilities` или `needs_info`), последовательный `apply` по подзадачам с накоплением правок в `seed_overlay` и сохранением при таймауте (`PartialAgenticEditError`), ревью против спеки и `try/except` вокруг `reviewer.review` с агрегацией ошибок по всем тирам.
-- **Независимый диагност инцидентов (`autofixer/workflows/investigator.py`):** out-of-band read-only LLM-диагностика повторяющихся сбоев и `stale_runs` мимо `WorkflowEngine` по `state.db` + санитайзнутому хвосту `journalctl`, исправленный суточный лимит self-repair (считает только `status='ticketed'`).
-- **Изолированные провайдеры (`autofixer-author`):** `agy` и `dsh` (`@deepseek-ai/dsh`, `NARB_DISABLE_NATIVE_CACHE=1` для `noexec` `/tmp`), `runtime_hint` по репо, `world-readable` экспорт для `uid 65534`.
-- **Человекочитаемые отчёты и аппрувы:** `autofixer/core/summary.py` + `autonomy.report_language`, `human_summary` в Telegram (с inline-кнопками `Одобрить`/`Отклонить`), Web UI (`:8420`) и Herdr-панели, автовозврат карточки в `To Do` после аппрува.
+- **Docker suite (`bash check.sh all`):** `65/65 OK`, `mypy` (`74` файла): `0` ошибок, `herdr-app check`: `passed`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
+- **Пошаговое агентное выполнение + независимое ревью планов (`plan_review`):** read-only Фаза 1 на сильном планере (`models.planner`, таймаут `600s`) -> текстовое ревью плана независимым ревьюером (`approved` / 1 доработка `needs_revision` / пауза `plan_review_rejected` в `awaiting_approval` с авто-возобновлением) -> последовательный `apply` по подзадачам (`900s`/`1200s`) с переносом `seed_overlay` и офлайн-проверкой в `candidate` (`1024m` RAM, `network_mode: none`).
+- **Удалённые базовые ветки, draft PR и контроль конфликтов (`git merge-tree`):** работа от `origin/master` / `origin/main` без трогания рабочей копии, авторизация Bitbucket/Forgejo через `~/.netrc`, кликабельные и копируемые ссылки PR в Vibe/Telegram/Web UI/Herdr, проверка конфликтов `git merge-tree --write-tree` до открытия PR и фоновый контроль открытых PR в супервизоре (авто-пометка `merged` с разблокировкой зависимых задач и автовозврат конфликтующих задач в `TO DO`).
+- **Снижение ложных отказов без ослабления периметра:** многострочные read-only команды (`\\\n`) и `awk`/`sed` в `AgyProvider`, допуск синтетических тестовых строк в тестовых файлах при сохранении жёсткой блокировки реальных токенов/ключей, снятие `WIP:` в Forgejo для готовности PR к ручному мерджу.
+- **Независимый диагност инцидентов (`autofixer/workflows/investigator.py`):** out-of-band LLM-диагностика повторяющихся сбоев и `stale_runs` (`45 мин`) по `state.db` + `journalctl`.
 - **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse и Sentry DSN.
 
 ### Следующий шаг
 
-1. Наблюдать прохождение задач в пошаговом режиме через `autofixer-worker.timer` и диагностику через `autofixer-supervisor.timer`.
-2. Все 5 завершённых OpenSpec-изменений синхронизированы в `openspec/specs/` и архивированы в `openspec/changes/archive/`.
+1. Наблюдать прохождение задач через `plan_review`, `draft_pr` и пост-PR контроль конфликтов/мерджей.
+2. По запросу — спроектировать кнопку ручного `Merge` в интерфейсе (с проверкой статусов CI и порядка репо) и/или слой проверки на тестовом стенде.

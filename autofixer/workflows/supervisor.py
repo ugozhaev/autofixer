@@ -14,6 +14,7 @@ from ..core.summary import format_approval_summary, format_run_summary
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
+from ..vcs.publish import check_merge_conflicts
 from .investigator import IncidentDiagnosis, IncidentInvestigator
 
 DONE_STATUSES = frozenset({"done", "closed", "resolved", "completed", "merged", "готово", "выполнено", "закрыто"})
@@ -127,6 +128,8 @@ class SupervisorEngine:
             "global_paused": self.budgets.is_paused(None),
             "stale_runs": [],
             "mcp_followups": [],
+            "merged_prs": [],
+            "pr_conflicts": [],
             "unblocked_tasks": [],
             "self_repair_tickets": [],
             "notifications": [],
@@ -284,7 +287,151 @@ class SupervisorEngine:
                         report["errors"].append(f"mcp_followup:{pid}: {redact_text(str(exc))}")
                 report["mcp_followups"].append(entry)
 
-        # 3. Unblock waiting tasks once their blocker ticket reaches a Done status on the board.
+        # 2b. Post-PR merge & conflict watchdog (latest published run per task with pr_urls).
+        seen_pr_tasks: set[tuple[str, str]] = set()
+        merged_task_keys: set[tuple[str, str]] = set()
+        for run in self.store.list_runs(limit=50):
+            pid = str(run.get("project_id") or "")
+            tk = str(run.get("task_key") or "")
+            if not pid or not tk:
+                continue
+            if run.get("status") == "merged":
+                merged_task_keys.add((pid, tk))
+                continue
+            if run.get("status") != "published" or not run.get("branch"):
+                continue
+            raw_prs = run.get("pr_urls")
+            pr_map = raw_prs if isinstance(raw_prs, dict) and raw_prs else {}
+            if not pr_map:
+                continue
+            key_pair = (pid, tk)
+            if key_pair in seen_pr_tasks:
+                continue
+            seen_pr_tasks.add(key_pair)
+            prof = self.profiles.get(pid)
+            if prof is None:
+                continue
+
+            checks = []
+            for alias in sorted(pr_map):
+                repo_cfg = prof.repos.get(alias)
+                if repo_cfg is None:
+                    continue
+                try:
+                    checks.append(check_merge_conflicts(repo_cfg, str(run["branch"]), fetch=apply))
+                except Exception as exc:
+                    report["errors"].append(f"pr_conflict_check:{pid}/{tk}/{alias}: {redact_text(str(exc))[:180]}")
+
+            if not checks:
+                continue
+
+            if len(checks) == len(pr_map) and all(c.already_merged for c in checks):
+                merged_task_keys.add(key_pair)
+                entry = {"run_id": run["run_id"], "project_id": pid, "task_key": tk, "branch": run["branch"]}
+                report["merged_prs"].append(entry)
+                if apply:
+                    self.store.upsert_run(
+                        run_id=run["run_id"],
+                        project_id=pid,
+                        board_id=run["board_id"],
+                        task_key=tk,
+                        task_version=run["task_version"],
+                        work_type=run["work_type"],
+                        complexity=run["complexity"],
+                        status="merged",
+                        branch=run["branch"],
+                        repos=run.get("repos") or {},
+                        pr_urls=pr_map,
+                        diff_text=run.get("diff_text") or "",
+                        summary=run.get("summary") or "",
+                        tokens_used=int(run.get("tokens_used", 0)),
+                        cost_usd=float(run.get("cost_usd", 0.0)),
+                        is_backlog=bool(run.get("is_backlog", False)),
+                    )
+                    self.journal.emit(
+                        str(uuid4()),
+                        "pr_merged",
+                        "confirmed",
+                        {"branch": run["branch"], "pr_urls": pr_map},
+                        project_id=pid,
+                        run_id=run["run_id"],
+                        task_key=tk,
+                        task_version=run["task_version"],
+                    )
+                continue
+
+            conflicted = [c for c in checks if c.has_conflicts]
+            if not conflicted:
+                continue
+
+            target_sig = hashlib.sha256(
+                "|".join(f"{c.repo}:{c.target_sha}" for c in conflicted).encode("utf-8")
+            ).hexdigest()[:16]
+            flag = f"supervisor:pr_conflict:{run['run_id']}:{target_sig}"
+            if self.store.get_flag(flag):
+                continue
+
+            conflict_map = {c.repo: list(c.conflicting_files) for c in conflicted}
+            conflict_lines = [
+                f"- {c.repo}: {', '.join(c.conflicting_files) or 'конфликт слияния'}"
+                for c in conflicted
+            ]
+            entry = {
+                "run_id": run["run_id"],
+                "project_id": pid,
+                "task_key": tk,
+                "branch": run["branch"],
+                "conflicts": conflict_map,
+            }
+            report["pr_conflicts"].append(entry)
+            if apply:
+                tracker = self.trackers_by_board.get(prof.tracker.board_id)
+                moved_back = False
+                if tracker is not None:
+                    try:
+                        t_obj = tracker.get_task(tk)
+                        comment = (
+                            f"Обнаружен конфликт ветки {run['branch']} со свежей целевой веткой:\n"
+                            + "\n".join(conflict_lines)
+                            + f"\nВозвращаю задачу в «{prof.tracker.todo}» для автоматической пересборки."
+                        )
+                        tracker.post_comment(
+                            tk,
+                            redact_text(comment),
+                            idempotency_key=f"supervisor-pr-conflict-comment-{run['run_id']}-{target_sig}",
+                        )
+                        if t_obj.status.strip().lower() != prof.tracker.todo.strip().lower():
+                            tracker.transition(
+                                t_obj,
+                                prof.tracker.todo,
+                                idempotency_key=f"supervisor-pr-conflict-move-{run['run_id']}-{target_sig}",
+                            )
+                        moved_back = True
+                    except Exception as exc:
+                        report["errors"].append(f"pr_conflict_requeue:{pid}/{tk}: {redact_text(str(exc))[:180]}")
+
+                self.journal.emit(
+                    str(uuid4()),
+                    "pr_conflict",
+                    "confirmed",
+                    {"branch": run["branch"], "conflicts": conflict_map, "requeued": moved_back},
+                    project_id=pid,
+                    run_id=run["run_id"],
+                    task_key=tk,
+                    task_version=run["task_version"],
+                )
+                msg = (
+                    f"[Autofixer · Конфликт PR] {pid} · {tk}\n"
+                    f"Что случилось: целевая ветка ушла вперёд, ветка {run['branch']} конфликтует:\n"
+                    + "\n".join(conflict_lines)
+                    + "\n"
+                    f"Что сделано: {'вернул задачу в ' + prof.tracker.todo + ' и оставил комментарий со списком файлов' if moved_back else 'зафиксировал конфликт (не удалось перевести карточку)'}.\n"
+                    "Что будет дальше: воркер автоматически пересоберёт задачу от свежей целевой ветки и откроет обновлённый PR.\n"
+                    "Что делать тебе: ничего срочного — при желании закрой устаревший PR после появления нового."
+                )
+                self._notify_once(flag, msg, apply=True)
+
+        # 3. Unblock waiting tasks once their blocker ticket reaches a Done status or all blocker PRs are merged.
         for dep in self.store.list_dependencies(status="waiting"):
             pid = str(dep["project_id"])
             prof = self.profiles.get(pid)
@@ -296,7 +443,8 @@ class SupervisorEngine:
             except Exception as exc:
                 report["errors"].append(f"dep_check:{dep['blocker_key']}: {redact_text(str(exc))}")
                 continue
-            if blocker.status.strip().lower() not in DONE_STATUSES:
+            blocker_merged = (pid, str(dep["blocker_key"])) in merged_task_keys
+            if blocker.status.strip().lower() not in DONE_STATUSES and not blocker_merged:
                 continue
             entry = {
                 "dep_id": dep["dep_id"],

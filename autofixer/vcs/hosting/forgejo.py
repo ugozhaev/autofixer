@@ -60,13 +60,12 @@ class ForgejoHostingProvider:
         if self._http_call is None:
             push_branch_for_pr(repo_cfg, branch)
         target = repo_cfg.delivery.target_branch or repo_cfg.base.rsplit("/", 1)[-1]
-        draft_title = title if title.startswith("WIP:") else f"WIP: {title}"
         res = self._request(
             repo_cfg,
             "POST",
             f"/repos/{repo_cfg.delivery.repo}/pulls",
             {
-                "title": draft_title,
+                "title": title,
                 "head": branch,
                 "base": target,
                 "body": format_pr_body(body, sibling_prs=sibling_prs, merge_order=merge_order),

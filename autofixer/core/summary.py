@@ -12,6 +12,7 @@ _KIND_LABELS: dict[str, str] = {
     "feature_plan": "План новой фичи",
     "risk_path": "Правка чувствительных файлов",
     "mcp_capability_needed": "Расширение read-only MCP",
+    "plan_review_rejected": "План отклонён проверкой безопасности/политики",
     "audit_confirm": "Проверка актуальности задачи",
     "proposal": "Предложение по логам",
 }
@@ -168,6 +169,16 @@ def format_approval_summary(approval: dict[str, Any]) -> str:
         if ctx:
             lines.append(f"Зачем: {ctx}")
         lines.append("Нужно: подтвердить создание отдельной задачи на расширение read-only MCP.")
+        return "\n".join(lines)
+
+    if kind == "plan_review_rejected":
+        flags = [_clean_text(f, 140) for f in (payload.get("policy_flags") or payload.get("findings") or []) if str(f).strip()]
+        ctx = _short_sentences(payload.get("summary"), max_sentences=2, max_len=220)
+        if ctx:
+            lines.append(f"Причина остановки: {ctx}")
+        if flags:
+            lines.append("Замечания: " + "; ".join(flags[:3]) + (f" (+{len(flags) - 3})" if len(flags) > 3 else ""))
+        lines.append("Нужно: проверить план и решить, можно ли продолжать правку кода.")
         return "\n".join(lines)
 
     if kind == "audit_confirm":

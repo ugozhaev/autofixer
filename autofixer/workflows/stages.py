@@ -331,6 +331,7 @@ class StageController:
         workspace: MultiRepoWorkspace,
         run_id: str,
         task: Task,
+        plan_feedback: list[str] | None = None,
     ) -> tuple[dict[str, Any], int, float, str]:
         """Phase 1 (read-only) investigation on strong planner tier (or low fallback) to establish solid assumptions before edits."""
         if profile.models.planner and profile.models.planner in self.router.catalog.tiers:
@@ -362,14 +363,20 @@ class StageController:
                     for alias, repo in sorted(profile.repos.items())
                 },
                 "read_only_mcp_tools": mcp_tools,
+                **({"plan_review_feedback": [redact_text(f) for f in plan_feedback]} if plan_feedback else {}),
             }
             ctx = digest(body)
             body["context"] = ctx
+            feedback_note = (
+                " Address every item in plan_review_feedback from the independent plan reviewer when revising the plan. "
+                if plan_feedback
+                else ""
+            )
             prompt = (
                 "You are an autonomous software engineer performing Phase 1 read-only investigation inside /workspace "
                 "(no .git directory — do not run git, tests, linters, builds, npm, php, or python commands, and do not edit files). "
-                "Keep investigation fast and focused (finish well within 180s). "
-                "Locate the exact root cause, target_files (<repo_alias>/<rel_path> within edit_paths), a concise repair plan "
+                + feedback_note
+                + "Locate the exact root cause, target_files (<repo_alias>/<rel_path> within edit_paths), a concise repair plan "
                 "(explicitly calling out memory/performance limits, data types/enums, security/redaction boundaries, and repo runtime_hint constraints so edits succeed on the first pass), "
                 "and ordered subtasks (1 short subtask if changes fit in 1-3 files of one repo; 2-4 concrete ordered subtasks if multi-repo or multi-layer, e.g. backend -> client -> tests). "
                 "DATA ACCESS RULE: read live/production data ONLY via read_only_mcp_tools. "
@@ -482,6 +489,11 @@ class StageController:
                     "plan": redact_text(str(investigation.get("plan", "")))[:1200],
                     "target_files": list(investigation.get("target_files", []))[:20],
                     "subtasks": [redact_text(str(s))[:240] for s in investigation.get("subtasks", [])][:4],
+                    **(
+                        {"plan_review_notes": [redact_text(str(n))[:240] for n in investigation.get("plan_review_notes", [])][:6]}
+                        if investigation.get("plan_review_notes")
+                        else {}
+                    ),
                 }
             if active_subtask:
                 body["active_subtask"] = redact_text(active_subtask)[:300]

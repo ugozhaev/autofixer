@@ -19,7 +19,7 @@ from ..llm.router import ModelRouter
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..runners.base import VerificationRunner
-from ..vcs.publish import PublishResult, publish_multi_repo
+from ..vcs.publish import PublishResult, check_patch_merge_conflicts, publish_multi_repo
 from ..vcs.workspace import open_multi_repo_workspace
 from .auditor import TicketAuditor, compute_effective_complexity, find_risk_paths
 from .reviewer import IndependentReviewer
@@ -164,6 +164,7 @@ class WorkflowEngine:
                 approved_plan = {"analysis": ap_payload["analysis"], "plan": ap_payload["plan"]}
         risk_approved = (approved_plan is not None) or ("risk_path" in prior_approved)
         audit_approved = (approved_plan is not None) or ("audit_confirm" in prior_approved)
+        plan_policy_approved = "plan_review_rejected" in prior_approved
 
         try:
             with self.budgets.acquire_slot(profile.id, profile.max_concurrency):
@@ -382,6 +383,127 @@ class WorkflowEngine:
                                 task_version=task.version,
                                 attempt=0,
                             )
+
+                            # Independent pre-edit plan review (with at most 1 bounded revision cycle).
+                            for plan_rev_round in range(2):
+                                try:
+                                    plan_verdict = self.reviewer.review_plan(
+                                        profile=profile,
+                                        run_id=run_id,
+                                        task=working_task,
+                                        investigation=phase1_investigation,
+                                    )
+                                    total_tokens += plan_verdict.tokens
+                                    total_cost += plan_verdict.cost_usd
+                                except (OSError, ValueError, RejectedReply) as pr_exc:
+                                    self.journal.emit(
+                                        run_id,
+                                        "plan_review",
+                                        "rejected",
+                                        {"error": redact_text(str(pr_exc))[:240], "round": plan_rev_round + 1},
+                                        project_id=profile.id,
+                                        run_id=run_id,
+                                        task_key=task.key,
+                                        task_version=task.version,
+                                        attempt=plan_rev_round + 1,
+                                    )
+                                    break
+
+                                self.journal.emit(
+                                    run_id,
+                                    "plan_review",
+                                    "confirmed" if plan_verdict.verdict == "approved" else "rejected",
+                                    {
+                                        "verdict": plan_verdict.verdict,
+                                        "model": plan_verdict.model,
+                                        "summary": plan_verdict.summary[:240],
+                                        "findings": list(plan_verdict.findings)[:6],
+                                        "policy_flags": list(plan_verdict.policy_flags)[:6],
+                                        "round": plan_rev_round + 1,
+                                    },
+                                    project_id=profile.id,
+                                    run_id=run_id,
+                                    task_key=task.key,
+                                    task_version=task.version,
+                                    attempt=plan_rev_round + 1,
+                                )
+
+                                if plan_verdict.verdict == "rejected_policy" and not plan_policy_approved:
+                                    approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/plan_review_rejected"))
+                                    summary = plan_verdict.summary or "План отклонён проверкой политики/безопасности до правки кода."
+                                    self.store.create_approval(
+                                        approval_id,
+                                        run_id,
+                                        profile.id,
+                                        "plan_review_rejected",
+                                        {
+                                            "task_key": task.key,
+                                            "task_title": redact_text(task.title),
+                                            "summary": summary,
+                                            "findings": list(plan_verdict.findings),
+                                            "policy_flags": list(plan_verdict.policy_flags),
+                                            "plan": redact_text(str(phase1_investigation.get("plan", "")))[:1200],
+                                            "model": plan_verdict.model,
+                                        },
+                                    )
+                                    self.store.upsert_run(
+                                        run_id=run_id,
+                                        project_id=profile.id,
+                                        board_id=task.board_id,
+                                        task_key=task.key,
+                                        task_version=task.version,
+                                        work_type=work_type,
+                                        complexity=complexity,
+                                        status="awaiting_approval",
+                                        summary=summary,
+                                        tokens_used=total_tokens,
+                                        cost_usd=total_cost,
+                                        is_backlog=is_backlog,
+                                    )
+                                    return WorkflowOutcome(
+                                        run_id=run_id,
+                                        status="awaiting_approval",
+                                        summary=summary,
+                                        attempts=0,
+                                        approval_id=approval_id,
+                                        tokens_used=total_tokens,
+                                        cost_usd=total_cost,
+                                    )
+
+                                if plan_verdict.verdict == "needs_revision" and plan_rev_round == 0:
+                                    feedback_items = list(plan_verdict.findings) or ([plan_verdict.summary] if plan_verdict.summary else [])
+                                    phase1_investigation, tok_i2, cost_i2, inv_model2 = self.stages.run_agentic_investigate(
+                                        profile=profile,
+                                        workspace=ws,
+                                        run_id=run_id,
+                                        task=working_task,
+                                        plan_feedback=feedback_items,
+                                    )
+                                    total_tokens += tok_i2
+                                    total_cost += cost_i2
+                                    self.journal.emit(
+                                        run_id,
+                                        "plan",
+                                        "confirmed",
+                                        {
+                                            "model": inv_model2,
+                                            "revised": True,
+                                            "target_files": list(phase1_investigation.get("target_files", []))[:20],
+                                            "subtasks": list(phase1_investigation.get("subtasks", []))[:4],
+                                            "cause": str(phase1_investigation.get("cause", ""))[:240],
+                                        },
+                                        project_id=profile.id,
+                                        run_id=run_id,
+                                        task_key=task.key,
+                                        task_version=task.version,
+                                        attempt=plan_rev_round + 1,
+                                    )
+                                    continue
+
+                                if plan_verdict.findings:
+                                    phase1_investigation = dict(phase1_investigation)
+                                    phase1_investigation["plan_review_notes"] = list(plan_verdict.findings)
+                                break
                         except MissingMcpCapabilitiesError as exc:
                             total_tokens += exc.tokens
                             total_cost += exc.cost_usd
@@ -792,6 +914,31 @@ class WorkflowEngine:
                                 "findings": list(review.findings),
                                 "files_edited": sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m),
                             })
+                            continue
+
+                        # Pre-publish merge-conflict check against refreshed target branch (non-mutating).
+                        pre_conflicts = check_patch_merge_conflicts(profile, ws.bases, patch, fetch=True)
+                        if pre_conflicts:
+                            conflict_desc = "; ".join(
+                                f"{alias}: {', '.join(files)}" for alias, files in sorted(pre_conflicts.items())
+                            )
+                            history.append({
+                                "attempt": attempt,
+                                "stage": "conflict",
+                                "failure": f"Merge conflict with updated target branch: {conflict_desc}",
+                                "conflicting_files": {k: list(v) for k, v in pre_conflicts.items()},
+                            })
+                            self.journal.emit(
+                                run_id,
+                                "conflict",
+                                "rejected",
+                                {"conflicts": {k: list(v) for k, v in pre_conflicts.items()}},
+                                project_id=profile.id,
+                                run_id=run_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                attempt=attempt,
+                            )
                             continue
 
                         # All gates passed -> two-phase publication

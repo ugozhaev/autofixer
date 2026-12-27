@@ -2,8 +2,10 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 from typing import Any, Callable
 
@@ -12,7 +14,181 @@ from ..core.receipts import ReceiptStore
 from .patch import validate_edit_path
 from .workspace import check_repo_clean, git_run, resolve_base_ref
 
+logger = logging.getLogger("autofixer.vcs.publish")
+
 SAFE_TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+@dataclass(frozen=True)
+class MergeConflictCheck:
+    repo: str
+    target_ref: str
+    target_sha: str
+    has_conflicts: bool
+    already_merged: bool = False
+    conflicting_files: tuple[str, ...] = ()
+
+
+def _resolve_pr_target_ref(repo: RepoConfig, *, fetch: bool = True, update_remote_tracking: bool = True) -> tuple[str, str]:
+    """Resolve (target_ref, target_sha) for PR merge checks, optionally refreshing remote ref without touching working tree."""
+    root = repo.path.resolve()
+    remote = repo.delivery.remote or "origin"
+    target_branch = repo.delivery.target_branch.strip()
+    if not target_branch and "/" in repo.base and not repo.base.startswith("refs/"):
+        remote, target_branch = repo.base.split("/", 1)
+    if target_branch:
+        remote_ref = f"refs/remotes/{remote}/{target_branch}"
+        if fetch:
+            try:
+                if update_remote_tracking:
+                    git_run(root, "fetch", remote, target_branch, timeout=20)
+                else:
+                    # Fetch into FETCH_HEAD only so refs/remotes/<remote>/<branch> stays pinned to ws.bases during publication.
+                    git_run(root, "fetch", "--no-tags", remote, f"refs/heads/{target_branch}", timeout=20)
+                    sha = git_run(root, "rev-parse", "--verify", "FETCH_HEAD").decode().strip()
+                    return remote_ref, sha
+            except subprocess.SubprocessError:
+                pass
+        try:
+            sha = git_run(root, "rev-parse", "--verify", remote_ref).decode().strip()
+            return remote_ref, sha
+        except subprocess.SubprocessError:
+            pass
+    fallback_ref = resolve_base_ref(repo.base)
+    sha = git_run(root, "rev-parse", "--verify", fallback_ref).decode().strip()
+    return fallback_ref, sha
+
+
+def _parse_merge_tree_conflicts(stdout: str) -> tuple[str, ...]:
+    """Parse conflicting relative file paths from `git merge-tree --write-tree --name-only` output."""
+    lines = [line.strip() for line in stdout.splitlines()]
+    if not lines:
+        return ()
+    # Line 0 is the resulting tree OID; subsequent lines up to the first blank line are conflicted paths.
+    files: list[str] = []
+    for line in lines[1:]:
+        if not line:
+            break
+        if line not in files:
+            files.append(line)
+    return tuple(files)
+
+
+def check_merge_conflicts(
+    repo: RepoConfig,
+    commit_or_ref: str,
+    *,
+    fetch: bool = True,
+    update_remote_tracking: bool = True,
+) -> MergeConflictCheck:
+    """Non-mutating 3-way merge check against target ref using `git merge-tree --write-tree --name-only`."""
+    root = repo.path.resolve()
+    target_ref, target_sha = _resolve_pr_target_ref(
+        repo,
+        fetch=fetch,
+        update_remote_tracking=update_remote_tracking,
+    )
+    commit_sha = git_run(root, "rev-parse", "--verify", commit_or_ref).decode().strip()
+
+    # Check whether commit is already merged into target_ref.
+    anc = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(root), "merge-base", "--is-ancestor", commit_sha, target_sha],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if anc.returncode == 0:
+        return MergeConflictCheck(
+            repo=repo.alias,
+            target_ref=target_ref,
+            target_sha=target_sha,
+            has_conflicts=False,
+            already_merged=True,
+            conflicting_files=(),
+        )
+
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            str(root),
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            target_sha,
+            commit_sha,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode == 0:
+        return MergeConflictCheck(
+            repo=repo.alias,
+            target_ref=target_ref,
+            target_sha=target_sha,
+            has_conflicts=False,
+            already_merged=False,
+            conflicting_files=(),
+        )
+    if proc.returncode == 1:
+        return MergeConflictCheck(
+            repo=repo.alias,
+            target_ref=target_ref,
+            target_sha=target_sha,
+            has_conflicts=True,
+            already_merged=False,
+            conflicting_files=_parse_merge_tree_conflicts(proc.stdout),
+        )
+    # Fail open only if host git does not support --write-tree (rc=129) or unexpected non-conflict error.
+    logger.warning("git merge-tree returned rc=%s for repo=%s: %s", proc.returncode, repo.alias, (proc.stderr or "").strip()[:200])
+    return MergeConflictCheck(
+        repo=repo.alias,
+        target_ref=target_ref,
+        target_sha=target_sha,
+        has_conflicts=False,
+        already_merged=False,
+        conflicting_files=(),
+    )
+
+
+def check_patch_merge_conflicts(
+    profile: ProjectProfile,
+    bases: dict[str, str],
+    patch: PatchSet,
+    *,
+    fetch: bool = True,
+) -> dict[str, tuple[str, ...]]:
+    """Simulate merging an unpublished PatchSet against refreshed target refs without mutating any ref or working tree."""
+    conflicts: dict[str, tuple[str, ...]] = {}
+    for alias in patch.affected_repos:
+        repo_cfg = profile.repos[alias]
+        is_remote_or_pr = (
+            repo_cfg.delivery.mode == "draft_pr"
+            or bool(repo_cfg.delivery.target_branch)
+            or resolve_base_ref(repo_cfg.base).startswith("refs/remotes/")
+        )
+        if not is_remote_or_pr:
+            continue
+        commit_sha, _ = _prepare_repo_commit(
+            repo_cfg,
+            bases[alias],
+            patch.files_by_repo[alias],
+            "Autofixer: merge-conflict precheck",
+            skip_base_check=True,
+        )
+        res = check_merge_conflicts(
+            repo_cfg,
+            commit_sha,
+            fetch=fetch,
+            update_remote_tracking=False,
+        )
+        if res.has_conflicts:
+            conflicts[alias] = res.conflicting_files or ("<conflict>",)
+    return conflicts
 
 
 def repair_branch_name(task_key: str, task_version: int) -> str:
@@ -49,9 +225,12 @@ def _prepare_repo_commit(
     base_sha: str,
     files: dict[str, str],
     commit_message: str,
+    *,
+    skip_base_check: bool = False,
 ) -> tuple[str, dict[str, str]]:
     root = repo.path.resolve()
-    check_repo_clean(repo, expected_base=base_sha)
+    if not skip_base_check:
+        check_repo_clean(repo, expected_base=base_sha)
     if not files or len(files) > repo.max_changed_files:
         raise ValueError(f"invalid change set size for repo {repo.alias}")
 

@@ -282,6 +282,7 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rn vk_227 /workspace/node3 | head -n 30"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rnE '->count|=>' /workspace/web 2>/dev/null || true"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("cd /workspace/node3 && find module -name '*227*' 2>/dev/null"))
+        self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rnE '(foo|bar)' \\\n  /workspace/mcp/src/tools/support.ts"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("curl https://example.org"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("grep a /workspace; rm -rf /workspace"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("grep a /workspace > /tmp/out"))

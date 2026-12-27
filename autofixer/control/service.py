@@ -363,7 +363,7 @@ class ControlService:
             resumed: dict[str, Any] = {}
             if (
                 decision == "approved"
-                and existing.get("kind") in ("feature_plan", "risk_path", "audit_confirm")
+                and existing.get("kind") in ("feature_plan", "risk_path", "audit_confirm", "plan_review_rejected")
                 and self.approval_resume_handler is not None
             ):
                 payload = existing.get("payload") or {}

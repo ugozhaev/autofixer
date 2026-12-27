@@ -148,10 +148,26 @@ def redact_value(value: Any) -> Any:
     return value
 
 
-def validate_source_text(text: str, *, strict_pii: bool = False) -> None:
+TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)test_[^/]+$|(?:[._-]test|Test)\.[A-Za-z0-9]+$"
+)
+
+
+def is_test_path(rel_path: str) -> bool:
+    return bool(TEST_PATH_RE.search(rel_path.replace("\\", "/")))
+
+
+def validate_source_text(
+    text: str,
+    *,
+    strict_pii: bool = False,
+    allow_test_literals: bool = False,
+) -> None:
     if "\0" in text:
         raise ValueError("binary or null-byte content rejected")
-    if PRIVATE_KEY_HEADER_RE.search(text) or TOKEN_RE.search(text) or SOURCE_LITERAL_SECRET_RE.search(text):
+    if PRIVATE_KEY_HEADER_RE.search(text) or TOKEN_RE.search(text):
+        raise ValueError("credential detected in source content")
+    if not allow_test_literals and SOURCE_LITERAL_SECRET_RE.search(text):
         raise ValueError("credential detected in source content")
     if strict_pii and (PHONE_RE.search(_MACHINE_ID_RE.sub("", text)) or EMAIL_RE.search(text)):
         raise ValueError("sensitive PII detected in source content")

@@ -2,10 +2,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from autofixer.core.models import FileEdit, ProjectProfile, RepoConfig, TrackerConfig
+from autofixer.core.models import DeliveryPolicy, FileEdit, ProjectProfile, RepoConfig, TrackerConfig
 from autofixer.core.receipts import ReceiptStore
 from autofixer.vcs.patch import apply_edits
-from autofixer.vcs.publish import publish_multi_repo, resume_publication
+from autofixer.vcs.publish import check_merge_conflicts, check_patch_merge_conflicts, publish_multi_repo, resume_publication
 from autofixer.vcs.workspace import git_run, open_multi_repo_workspace
 
 
@@ -164,6 +164,78 @@ class TestMultiRepoVcs(unittest.TestCase):
             git_run(profile.repos["api"].path, "commit", "-m", "drift")
             self.assertIsNone(resume_publication(profile, receipt_store2, can_publish=lambda: True))
             self.assertTrue(receipt_store2.is_quarantined("SHOP-99"))
+
+    def test_merge_tree_conflict_detection_clean_conflict_and_merged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "origin.git"
+            git_run(root, "init", "--bare", str(remote))
+            local = root / "app"
+            base_sha = _init_repo(local, {"src/a.py": "VAL = 1\n", "src/b.py": "OTHER = 1\n"}, branch="master")
+            git_run(local, "remote", "add", "origin", str(remote))
+            git_run(local, "push", "-u", "origin", "master")
+
+            repo_cfg = RepoConfig(
+                alias="app",
+                path=local,
+                base="origin/master",
+                read_paths=("src/**",),
+                edit_paths=("src/**/*.py",),
+                delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/app", target_branch="master"),
+            )
+            profile = ProjectProfile(
+                id="mc",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": repo_cfg},
+            )
+
+            # Publish a clean repair branch modifying src/a.py
+            with open_multi_repo_workspace(profile, "MC-1", 1) as ws:
+                patch = apply_edits(
+                    profile,
+                    ws.files_by_repo(),
+                    [FileEdit("app", "src/a.py", "VAL = 1", "VAL = 2")],
+                )
+                self.assertEqual(check_patch_merge_conflicts(profile, ws.bases, patch, fetch=True), {})
+                pub = publish_multi_repo(profile, ws.bases, patch, "MC-1", 1)
+
+            # 1) Clean merge before remote advances
+            c1 = check_merge_conflicts(repo_cfg, pub.branch, fetch=True)
+            self.assertFalse(c1.has_conflicts)
+            self.assertFalse(c1.already_merged)
+
+            # 2) Non-overlapping remote commit on src/b.py -> still clean
+            other_clone = root / "other"
+            git_run(root, "clone", str(remote), str(other_clone))
+            (other_clone / "src/b.py").write_text("OTHER = 99\n", encoding="utf-8")
+            git_run(other_clone, "add", "src/b.py")
+            git_run(other_clone, "commit", "-m", "non-overlapping")
+            git_run(other_clone, "push", "origin", "master")
+            c2 = check_merge_conflicts(repo_cfg, pub.branch, fetch=True)
+            self.assertFalse(c2.has_conflicts)
+            self.assertFalse(c2.already_merged)
+
+            # 3) Conflicting remote commit on src/a.py -> detects exact conflicting file without touching local tree
+            (other_clone / "src/a.py").write_text("VAL = 999\n", encoding="utf-8")
+            git_run(other_clone, "add", "src/a.py")
+            git_run(other_clone, "commit", "-m", "conflicting edit")
+            git_run(other_clone, "push", "origin", "master")
+            c3 = check_merge_conflicts(repo_cfg, pub.branch, fetch=True)
+            self.assertTrue(c3.has_conflicts)
+            self.assertFalse(c3.already_merged)
+            self.assertIn("src/a.py", c3.conflicting_files)
+            # Pre-publish patch check also catches the conflict against fresh origin/master
+            conflicts = check_patch_merge_conflicts(profile, {"app": base_sha}, patch, fetch=True)
+            self.assertEqual(conflicts, {"app": ("src/a.py",)})
+
+            # 4) Once repair branch commit is merged into origin/master -> already_merged=True
+            git_run(local, "push", "origin", f"{pub.branch}:refs/heads/merged-test")
+            git_run(other_clone, "fetch", "origin", "merged-test")
+            git_run(other_clone, "merge", "--no-ff", "-X", "theirs", "FETCH_HEAD", "-m", "merge repair")
+            git_run(other_clone, "push", "origin", "master")
+            c4 = check_merge_conflicts(repo_cfg, pub.branch, fetch=True)
+            self.assertTrue(c4.already_merged)
+            self.assertFalse(c4.has_conflicts)
 
 
 if __name__ == "__main__":

@@ -249,6 +249,124 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_supervisor_detects_pr_conflicts_and_merged_prs(self):
+        from autofixer.core.models import DeliveryPolicy, FileEdit
+        from autofixer.vcs.patch import apply_edits
+        from autofixer.vcs.publish import publish_multi_repo
+        from autofixer.vcs.workspace import git_run, open_multi_repo_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "origin.git"
+            git_run(root, "init", "--bare", str(remote))
+            local = root / "app"
+            local.mkdir()
+            git_run(local, "init", "-b", "master")
+            (local / "src").mkdir()
+            (local / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+            git_run(local, "add", "-A")
+            git_run(local, "commit", "-m", "init")
+            git_run(local, "remote", "add", "origin", str(remote))
+            git_run(local, "push", "-u", "origin", "master")
+
+            repo_cfg = RepoConfig(
+                alias="app",
+                path=local,
+                base="origin/master",
+                read_paths=("src/**",),
+                edit_paths=("src/**/*.py",),
+                delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/app", target_branch="master"),
+            )
+            tr_cfg = TrackerConfig(board_id="b-app", type="memory", todo="TO DO", review="CODE REVIEW")
+            prof = ProjectProfile(id="app", tracker=tr_cfg, repos={"app": repo_cfg})
+            board = InMemoryTracker(tr_cfg)
+            t_conflict = board.create_task(title="Conflict task", description="Fix X", task_type="Bug")
+            board.transition(t_conflict, "CODE REVIEW", idempotency_key="init-c1")
+            t_blocker = board.create_task(title="Blocker task", description="Extend MCP", task_type="Task")
+            board.transition(t_blocker, "CODE REVIEW", idempotency_key="init-b1")
+            t_parent = board.create_task(title="Parent task", description="Wait for blocker", task_type="Bug")
+            board.transition(t_parent, "CODE REVIEW", idempotency_key="init-p1")
+
+            with open_multi_repo_workspace(prof, t_conflict.key, 1) as ws:
+                patch1 = apply_edits(prof, ws.files_by_repo(), [FileEdit("app", "src/a.py", "X = 1", "X = 2")])
+                pub1 = publish_multi_repo(prof, ws.bases, patch1, t_conflict.key, 1)
+            with open_multi_repo_workspace(prof, t_blocker.key, 1) as ws2:
+                patch2 = apply_edits(prof, ws2.files_by_repo(), [FileEdit("app", "src/a.py", "X = 1", "X = 3")])
+                pub2 = publish_multi_repo(prof, ws2.bases, patch2, t_blocker.key, 1)
+
+            # Merge t_blocker into origin/master (which also conflicts with t_conflict!)
+            git_run(local, "push", "origin", f"{pub2.branch}:master")
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                store.upsert_run(
+                    run_id="run-conflict",
+                    project_id="app",
+                    board_id="b-app",
+                    task_key=t_conflict.key,
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="published",
+                    branch=pub1.branch,
+                    repos=pub1.commits,
+                    pr_urls={"app": "https://bitbucket.org/org/app/pull-requests/10"},
+                    diff_text="",
+                    summary="Ready",
+                )
+                store.upsert_run(
+                    run_id="run-blocker",
+                    project_id="app",
+                    board_id="b-app",
+                    task_key=t_blocker.key,
+                    task_version=1,
+                    work_type="task",
+                    complexity="low",
+                    status="published",
+                    branch=pub2.branch,
+                    repos=pub2.commits,
+                    pr_urls={"app": "https://bitbucket.org/org/app/pull-requests/11"},
+                    diff_text="",
+                    summary="Ready",
+                )
+                store.add_dependency(
+                    project_id="app",
+                    board_id="b-app",
+                    blocked_key=t_parent.key,
+                    blocker_key=t_blocker.key,
+                    reason="mcp_capability_needed",
+                )
+
+                alerts: list[str] = []
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[prof],
+                    trackers_by_board={"b-app": board},
+                    notify_fn=alerts.append,
+                )
+                res = sup.sweep(apply=True)
+
+                # Blocker PR detected as merged -> status updated to merged -> parent task unblocked to TO DO!
+                self.assertEqual(len(res["merged_prs"]), 1)
+                self.assertEqual(res["merged_prs"][0]["task_key"], t_blocker.key)
+                self.assertEqual(store.get_run("run-blocker")["status"], "merged")
+                self.assertEqual(board.get_task(t_parent.key).status, "TO DO")
+
+                # Conflicted PR detected -> card moved back to TO DO with file list comment, deduplicated on repeat sweep
+                self.assertEqual(len(res["pr_conflicts"]), 1)
+                self.assertEqual(res["pr_conflicts"][0]["conflicts"], {"app": ["src/a.py"]})
+                self.assertEqual(board.get_task(t_conflict.key).status, "TO DO")
+                self.assertTrue(any("src/a.py" in c for c in board.get_task(t_conflict.key).comments))
+
+                res_repeat = sup.sweep(apply=True)
+                self.assertEqual(res_repeat["pr_conflicts"], [])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

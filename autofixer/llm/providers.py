@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -392,7 +393,7 @@ class AgyProvider:
     SAFE_SEARCH_COMMANDS = frozenset(
         {
             "grep", "egrep", "fgrep", "rg", "find", "ls", "head", "tail", "wc", "sort", "cut", "cat",
-            "echo", "printf", "pwd", "uniq", "stat", "basename", "dirname", "nl", "tr",
+            "echo", "printf", "pwd", "uniq", "stat", "basename", "dirname", "nl", "tr", "sed", "awk", "file",
         }
     )
     DENIED_COMMANDS = (
@@ -424,7 +425,7 @@ class AgyProvider:
 
     @classmethod
     def _is_safe_readonly_command(cls, cmd_line: str) -> bool:
-        raw = cmd_line.strip()
+        raw = re.sub(r"\\\r?\n", " ", cmd_line).strip()
         if not raw:
             return False
         for forbidden in ("`", "$(", "\n", "\r", "/run", "/tmp/.gemini", "/etc/", "/proc/", "/sys/"):
