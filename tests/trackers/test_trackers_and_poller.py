@@ -91,6 +91,43 @@ class TestTrackersAndPoller(unittest.TestCase):
             with self.assertRaises(TrackerError):
                 resolve_vibe_authorization(cfg_other, home=home)
 
+    def test_vibe_create_task_sends_schema_compliant_payload(self):
+        captured = []
+
+        def fake_transport(tool, args):
+            captured.append((tool, args))
+            return {
+                "task": {
+                    "key": "DEMO-42",
+                    "version": 1,
+                    "title": args["title"],
+                    "description": args["description"],
+                    "columnName": args["column"],
+                    "labels": args.get("labelIds", []),
+                    "type": args["type"],
+                }
+            }
+
+        vibe = VibeTracker(
+            TrackerConfig(board_id="v1", type="vibe", project="DEMO", team="Core", labels=("autofix",)),
+            transport=fake_transport,
+        )
+        created = vibe.create_task(
+            title="Sync crash",
+            description="Details",
+            labels=("autofix", "support"),
+            task_type="Bug",
+            idempotency_key="msg:telegram:-1001:55",
+        )
+        self.assertEqual(created.key, "DEMO-42")
+        tool, payload = captured[0]
+        self.assertEqual(tool, "create_task")
+        self.assertEqual(payload["projectKey"], "DEMO")
+        self.assertEqual(payload["teamId"], "Core")
+        self.assertEqual(payload["labelIds"], ["autofix", "support"])
+        self.assertEqual(payload["contentFormat"], "markdown")
+        self.assertEqual(payload["idempotencyKey"], "msg:telegram:-1001:55")
+
 
 if __name__ == "__main__":
     unittest.main()

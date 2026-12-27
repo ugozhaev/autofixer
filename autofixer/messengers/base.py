@@ -1,9 +1,9 @@
-"""Messenger gateway base with strict allowlist auth and command/idea dispatch over ControlService."""
+"""Messenger gateway base with strict allowlist auth, channel watch rules, and ControlService dispatch."""
 from dataclasses import dataclass
-from typing import Any
 
 from ..control.service import AuthContext, ControlService, ForbiddenError, NotFoundError
 from ..core.security import redact_text
+from .channels import ChannelMatcher, ChatChannelRule
 
 
 @dataclass(frozen=True)
@@ -14,10 +14,21 @@ class IncomingMessage:
     text: str
     message_id: str = ""
     callback_data: str = ""
+    is_bot: bool = False
+    sender_name: str = ""
+    reply_to_text: str = ""
+    reply_to_message_id: str = ""
+    forwarded: bool = False
+
+
+@dataclass(frozen=True)
+class OutgoingReply:
+    text: str
+    reply_to_message_id: str = ""
 
 
 class MessengerGateway:
-    """Enforces sender allowlists and routes commands/ideas exclusively through ControlService."""
+    """Enforces sender allowlists, intake-only channel isolation, and routes all actions via ControlService."""
 
     def __init__(
         self,
@@ -25,75 +36,189 @@ class MessengerGateway:
         *,
         allowed_user_ids: set[str],
         allowed_chat_ids: set[str] | None = None,
+        channel_matcher: ChannelMatcher | None = None,
     ):
         self.service = service
         self.allowed_user_ids = {str(u) for u in allowed_user_ids}
         self.allowed_chat_ids = {str(c) for c in allowed_chat_ids} if allowed_chat_ids is not None else None
+        self.channel_matcher = channel_matcher
+
+    def is_admin(self, user_id: str) -> bool:
+        return str(user_id) in self.allowed_user_ids
 
     def is_authorized(self, msg: IncomingMessage) -> bool:
-        if str(msg.user_id) not in self.allowed_user_ids:
+        if msg.is_bot:
+            return False
+        if not self.is_admin(msg.user_id):
             return False
         if self.allowed_chat_ids is not None and str(msg.chat_id) not in self.allowed_chat_ids:
             return False
         return True
 
     def handle(self, msg: IncomingMessage) -> str | None:
-        if not self.is_authorized(msg):
+        out = self.handle_reply(msg)
+        return out.text if out is not None else None
+
+    def handle_reply(self, msg: IncomingMessage) -> OutgoingReply | None:
+        if msg.is_bot:
             return None
 
-        auth = AuthContext(actor=f"{msg.platform}:{msg.user_id}", scope="control")
-        idem = f"msg:{msg.platform}:{msg.chat_id}:{msg.message_id}" if msg.message_id else None
-
         if msg.callback_data:
-            return self._handle_callback(auth, msg.callback_data, idem)
+            if not self.is_authorized(msg):
+                return None
+            auth = AuthContext(actor=f"{msg.platform}:{msg.user_id}", scope="control")
+            idem = f"msg:{msg.platform}:{msg.chat_id}:{msg.message_id}" if msg.message_id else None
+            return OutgoingReply(text=self._handle_callback(auth, msg.callback_data, idem))
 
         text = msg.text.strip()
         if not text:
             return None
 
+        is_command = text.startswith("/")
+        if is_command:
+            if not self.is_authorized(msg):
+                return None
+            return self._handle_admin_command(msg, text)
+
+        # Evaluate configured group/channel watch rules first (intake-only scope for non-admins)
+        if self.channel_matcher is not None:
+            chat_rules = self.channel_matcher.rules_for_chat(msg.chat_id)
+            if chat_rules:
+                return self._handle_watched_channel(msg, text, chat_rules)
+
+        # Fallback to existing authorized-operator behavior for private/allowed chats
+        if not self.is_authorized(msg):
+            return None
+
+        is_group = str(msg.chat_id) != str(msg.user_id)
+        if is_group:
+            if self.allowed_chat_ids is None or str(msg.chat_id) not in self.allowed_chat_ids:
+                return None
+
+        auth = AuthContext(actor=f"{msg.platform}:{msg.user_id}", scope="intake")
+        idem = f"msg:{msg.platform}:{msg.chat_id}:{msg.message_id}" if msg.message_id else None
+        try:
+            res = self.service.submit_intake(
+                auth, source=msg.platform, text=text, create_ticket=False, idempotency_key=idem
+            )
+            return OutgoingReply(
+                text=f"Saved to inbox ({res['idea']['idea_id'][:8]}). Use /task <project> <desc> to create a ticket."
+            )
+        except (ForbiddenError, NotFoundError, ValueError) as exc:
+            return OutgoingReply(text=f"Error: {redact_text(str(exc))}")
+
+    def _handle_watched_channel(
+        self,
+        msg: IncomingMessage,
+        text: str,
+        chat_rules: list[ChatChannelRule],
+    ) -> OutgoingReply | None:
+        assert self.channel_matcher is not None
+        is_admin = self.is_admin(msg.user_id)
+        eligible = [r for r in chat_rules if r.allow_any_sender or is_admin]
+        if not eligible:
+            return None
+
+        matched_rule: ChatChannelRule | None = None
+        for rule in eligible:
+            res = self.channel_matcher.match_rule(rule, text)
+            if res.matched and res.rule is not None:
+                matched_rule = res.rule
+                break
+        if matched_rule is None:
+            return None
+
+        # Non-admins and watched channels strictly receive intake-only scope.
+        auth = AuthContext(actor=f"{msg.platform}:{msg.user_id}", scope="intake")
+        idem = f"msg:{msg.platform}:{msg.chat_id}:{msg.message_id}" if msg.message_id else None
+        return self._dispatch_channel_intake(auth, msg, matched_rule, text, idem)
+
+    def _dispatch_channel_intake(
+        self,
+        auth: AuthContext,
+        msg: IncomingMessage,
+        rule: ChatChannelRule,
+        text: str,
+        idem: str | None,
+    ) -> OutgoingReply:
+        try:
+            res = self.service.submit_intake(
+                auth,
+                source=msg.platform,
+                text=text,
+                project_id=rule.project_id,
+                create_ticket=(rule.mode == "ticket"),
+                labels=rule.labels,
+                task_type=rule.task_type,
+                idempotency_key=idem,
+            )
+            ref = res["idea"].get("ticket_key") or res["idea"]["idea_id"][:8]
+            reply_text = rule.reply_template.format(
+                ref=ref,
+                ticket=ref,
+                project=rule.project_id or "inbox",
+                channel=rule.id,
+            )
+            return OutgoingReply(
+                text=reply_text,
+                reply_to_message_id=msg.message_id if rule.reply_to_message else "",
+            )
+        except (ForbiddenError, NotFoundError, ValueError) as exc:
+            return OutgoingReply(
+                text=f"Error: {redact_text(str(exc))}",
+                reply_to_message_id=msg.message_id if rule.reply_to_message else "",
+            )
+
+    def _handle_admin_command(self, msg: IncomingMessage, text: str) -> OutgoingReply | None:
+        auth = AuthContext(actor=f"{msg.platform}:{msg.user_id}", scope="control")
+        idem = f"msg:{msg.platform}:{msg.chat_id}:{msg.message_id}" if msg.message_id else None
         parts = text.split(maxsplit=2)
         cmd = parts[0].split("@", 1)[0].lower()
-        is_group = str(msg.chat_id) != str(msg.user_id)
         try:
             if cmd in ("/start", "/help"):
-                return (
-                    "Autofixer Bot ready.\n"
-                    "/status — статус проектов и бюджетов\n"
-                    "/pause [project] | /resume [project] — пауза/запуск\n"
-                    "/approve <id> | /reject <id> — подтверждение шага\n"
-                    "/idea <текст> — записать идею в инбокс\n"
-                    "/task <project> <текст> — создать задачу\n"
-                    "/chatid — показать ID этого чата"
+                return OutgoingReply(
+                    text=(
+                        "Autofixer Bot ready.\n"
+                        "/status — статус проектов и бюджетов\n"
+                        "/pause [project] | /resume [project] — пауза/запуск\n"
+                        "/approve <id> | /reject <id> — подтверждение шага\n"
+                        "/idea <текст> — записать идею в инбокс\n"
+                        "/task <project> <текст> — создать задачу\n"
+                        "/intake [project] — забрать сообщение из реплая в тикет\n"
+                        "/chatid — показать ID этого чата"
+                    )
                 )
             if cmd == "/chatid":
-                return f"chat_id: {msg.chat_id} | user_id: {msg.user_id}"
+                return OutgoingReply(text=f"chat_id: {msg.chat_id} | user_id: {msg.user_id}")
             if cmd == "/status":
                 st = self.service.get_status(auth)
                 b = st["budgets"]
-                return (
-                    f"Projects: {len(st['projects'])}, pending approvals: {st['pending_approvals']}, "
-                    f"global paused: {b['global_paused']}, daily cost: ${b['global_daily_cost_usd']:.4f}"
+                return OutgoingReply(
+                    text=(
+                        f"Projects: {len(st['projects'])}, pending approvals: {st['pending_approvals']}, "
+                        f"global paused: {b['global_paused']}, daily cost: ${b['global_daily_cost_usd']:.4f}"
+                    )
                 )
             if cmd == "/pause":
                 proj = parts[1] if len(parts) > 1 else None
                 res = self.service.pause(auth, project_id=proj, reason="messenger", idempotency_key=idem)
-                return f"Paused ({res['scope']})."
+                return OutgoingReply(text=f"Paused ({res['scope']}).")
             if cmd == "/resume":
                 proj = parts[1] if len(parts) > 1 else None
                 res = self.service.resume(auth, project_id=proj, idempotency_key=idem)
-                return f"Resumed ({res['scope']})."
+                return OutgoingReply(text=f"Resumed ({res['scope']}).")
             if cmd == "/approve" and len(parts) > 1:
                 res = self.service.decide_approval(auth, parts[1], decision="approved", idempotency_key=idem)
-                return f"Approval {res['approval']['approval_id']} -> approved."
+                return OutgoingReply(text=f"Approval {res['approval']['approval_id']} -> approved.")
             if cmd == "/reject" and len(parts) > 1:
                 res = self.service.decide_approval(auth, parts[1], decision="rejected", idempotency_key=idem)
-                return f"Approval {res['approval']['approval_id']} -> rejected."
+                return OutgoingReply(text=f"Approval {res['approval']['approval_id']} -> rejected.")
             if cmd == "/idea":
-                body = text[len("/idea") :].strip()
+                body = text[len(parts[0]) :].strip()
                 res = self.service.submit_intake(
                     auth, source=msg.platform, text=body, create_ticket=False, idempotency_key=idem
                 )
-                return f"Idea saved ({res['idea']['idea_id'][:8]})."
+                return OutgoingReply(text=f"Idea saved ({res['idea']['idea_id'][:8]}).")
             if cmd == "/task" and len(parts) >= 3:
                 project_id, body = parts[1], parts[2]
                 res = self.service.submit_intake(
@@ -105,18 +230,58 @@ class MessengerGateway:
                     idempotency_key=idem,
                 )
                 ticket = res["idea"].get("ticket_key") or res["idea"]["idea_id"][:8]
-                return f"Task submitted for {project_id} ({ticket})."
-            if is_group and not text.startswith("/"):
-                # In group chats, capture plain messages only when explicitly configured as tracked chats.
-                if self.allowed_chat_ids is None or str(msg.chat_id) not in self.allowed_chat_ids:
-                    return None
-            # Plain free-form message from an authorized operator goes to idea inbox safely
-            res = self.service.submit_intake(
-                auth, source=msg.platform, text=text, create_ticket=False, idempotency_key=idem
-            )
-            return f"Saved to inbox ({res['idea']['idea_id'][:8]}). Use /task <project> <desc> to create a ticket."
+                return OutgoingReply(text=f"Task submitted for {project_id} ({ticket}).")
+            if cmd == "/intake":
+                return self._handle_intake_command(auth, msg, parts)
+            return None
         except (ForbiddenError, NotFoundError, ValueError) as exc:
-            return f"Error: {redact_text(str(exc))}"
+            return OutgoingReply(text=f"Error: {redact_text(str(exc))}")
+
+    def _handle_intake_command(self, auth: AuthContext, msg: IncomingMessage, parts: list[str]) -> OutgoingReply:
+        explicit_project = parts[1].strip() if len(parts) > 1 else ""
+        target_text = msg.reply_to_text.strip()
+        target_msg_id = msg.reply_to_message_id or msg.message_id
+        if not target_text:
+            if len(parts) >= 3:
+                target_text = parts[2].strip()
+            else:
+                return OutgoingReply(
+                    text="Reply to a message with /intake [project_id], or use /intake <project_id> <text>.",
+                    reply_to_message_id=msg.message_id,
+                )
+
+        rule: ChatChannelRule | None = None
+        if self.channel_matcher is not None:
+            chat_rules = self.channel_matcher.rules_for_chat(msg.chat_id)
+            if explicit_project:
+                rule = next((r for r in chat_rules if r.project_id == explicit_project), None)
+            elif chat_rules:
+                rule = chat_rules[0]
+
+        project_id = explicit_project or (rule.project_id if rule is not None else "")
+        labels = rule.labels if rule is not None else ()
+        task_type = rule.task_type if rule is not None else ""
+        create_ticket = bool(project_id) and (rule.mode == "ticket" if rule is not None else True)
+        idem = f"msg:{msg.platform}:{msg.chat_id}:{target_msg_id}" if target_msg_id else None
+
+        res = self.service.submit_intake(
+            auth,
+            source=msg.platform,
+            text=target_text,
+            project_id=project_id,
+            create_ticket=create_ticket,
+            labels=labels,
+            task_type=task_type,
+            idempotency_key=idem,
+        )
+        ref = res["idea"].get("ticket_key") or res["idea"]["idea_id"][:8]
+        if rule is not None:
+            reply_text = rule.reply_template.format(
+                ref=ref, ticket=ref, project=project_id or "inbox", channel=rule.id
+            )
+        else:
+            reply_text = f"Accepted ({ref})."
+        return OutgoingReply(text=reply_text, reply_to_message_id=target_msg_id)
 
     def _handle_callback(self, auth: AuthContext, data: str, idem: str | None) -> str:
         if ":" not in data:

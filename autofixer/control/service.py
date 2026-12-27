@@ -1,5 +1,6 @@
 """Unified Command/Query Service API backing CLI, HTTP/SSE, Web UI, Herdr mod, messengers, and MCP."""
 from dataclasses import dataclass
+import inspect
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
@@ -39,7 +40,7 @@ class ControlService:
         budgets: BudgetManager,
         profiles: list[ProjectProfile] | None = None,
         receipt_stores: dict[str, ReceiptStore] | None = None,
-        intake_handler: Callable[[str, str, str, str], dict[str, Any]] | None = None,
+        intake_handler: Callable[..., dict[str, Any]] | None = None,
         poll_handler: Callable[[], dict[str, Any]] | None = None,
     ):
         self.store = store
@@ -178,6 +179,8 @@ class ControlService:
         text: str,
         project_id: str = "",
         create_ticket: bool = False,
+        labels: tuple[str, ...] = (),
+        task_type: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         self._require_scope(auth, "intake")
@@ -189,7 +192,17 @@ class ControlService:
             ticket_key = ""
             extra: dict[str, Any] = {}
             if create_ticket and self.intake_handler is not None:
-                extra = self.intake_handler(source, auth.actor, project_id, clean_text)
+                sig = inspect.signature(self.intake_handler)
+                params = sig.parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                kwargs: dict[str, Any] = {}
+                if accepts_var_kw or "labels" in params:
+                    kwargs["labels"] = labels
+                if accepts_var_kw or "task_type" in params:
+                    kwargs["task_type"] = task_type
+                if accepts_var_kw or "idempotency_key" in params:
+                    kwargs["idempotency_key"] = idempotency_key or ""
+                extra = self.intake_handler(source, auth.actor, project_id, clean_text, **kwargs)
                 ticket_key = str(extra.get("ticket_key", ""))
             idea = self.store.add_idea(
                 str(uuid4()),

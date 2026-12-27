@@ -36,6 +36,7 @@ from .trackers.github_issues import GitHubIssuesTracker
 from .trackers.poller import MultiBoardPoller
 from .trackers.vibe import VibeTracker
 from .triage.classifier import TaskClassifier
+from .triage.formalizer import TicketFormalizer
 from .vcs.hosting.bitbucket import BitbucketHostingProvider
 from .vcs.hosting.forgejo import ForgejoHostingProvider
 from .vcs.hosting.github import GitHubHostingProvider
@@ -164,6 +165,82 @@ def _hosting_factory(provider: str):
     if provider == "bitbucket":
         return BitbucketHostingProvider()
     raise ValueError(f"unsupported hosting provider: {provider!r}")
+
+
+_WORK_TYPE_TO_TASK_TYPE = {
+    "bug": "Bug",
+    "feature": "Feature",
+    "chore": "Task",
+    "research": "Task",
+}
+
+
+def make_intake_handler(
+    profiles: list[ProjectProfile],
+    trackers_by_board: dict[str, TrackerAdapter],
+    *,
+    router: ModelRouter | None = None,
+):
+    """Build a ControlService intake_handler that formalizes and creates board tickets."""
+    by_id = {p.id: p for p in profiles}
+    formalizer = TicketFormalizer(router=router)
+
+    def _handle(
+        source: str,
+        actor: str,
+        project_id: str,
+        text: str,
+        *,
+        labels: tuple[str, ...] = (),
+        task_type: str = "",
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        profile = by_id.get(project_id)
+        if profile is None:
+            raise ValueError(f"unknown project_id for ticket creation: {project_id!r}")
+        tracker = trackers_by_board.get(profile.tracker.board_id)
+        if tracker is None:
+            raise ValueError(f"tracker not configured for board: {profile.tracker.board_id!r}")
+        draft = formalizer.from_message(profile, text, run_id=str(uuid4()))
+        merged_labels = tuple(dict.fromkeys([*labels, *draft.labels])) if labels else (draft.labels or profile.tracker.labels)
+        eff_type = task_type or _WORK_TYPE_TO_TASK_TYPE.get(draft.work_type, "Bug")
+        description = f"Source: `{source}` (`{actor}`)\n\n{draft.description}"
+        if isinstance(tracker, VibeTracker):
+            created = tracker.create_task(
+                title=draft.title,
+                description=description,
+                labels=merged_labels,
+                task_type=eff_type,
+                idempotency_key=idempotency_key,
+            )
+        else:
+            created = tracker.create_task(
+                title=draft.title,
+                description=description,
+                labels=merged_labels,
+                task_type=eff_type,
+            )
+        return {"ticket_key": created.key, "project_id": profile.id, "ticket_url": created.url}
+
+    return _handle
+
+
+def _build_optional_router(models_path: Path | None, budgets: BudgetManager) -> ModelRouter | None:
+    if models_path is None:
+        return None
+    catalog = ModelCatalog.load(models_path)
+    executor = AuthorExecutor(catalog.network)
+
+    def provider_factory(tier: TierSpec):
+        return ContainerLLMProvider(
+            executor,
+            name=tier.provider,
+            model=tier.model,
+            effort=tier.effort,
+            endpoint=tier.endpoint,
+        )
+
+    return ModelRouter(catalog, provider_factory, budgets=budgets)
 
 
 def _run_poll_cycle(
@@ -374,10 +451,27 @@ def main(argv: list[str] | None = None) -> int:
     p_tg = sub.add_parser("telegram", help="Run Telegram bot gateway over ControlService")
     p_tg.add_argument("--profile", type=Path)
     p_tg.add_argument("--profiles-dir", type=Path)
+    p_tg.add_argument("--models", type=Path)
+    p_tg.add_argument("--channels", type=Path, help="Optional external TOML file with [[telegram.channels]] rules")
     p_tg.add_argument("--state-dir", type=Path)
     p_tg.add_argument("--execution", type=Path)
     p_tg.add_argument("--once", action="store_true", help="Poll Telegram updates once and exit")
     p_tg.add_argument("--poll-timeout", type=int, default=25)
+
+    p_imp = sub.add_parser("import-chat", help="Backfill historical messages from Telegram Desktop JSON export")
+    p_imp.add_argument("--file", type=Path, required=True, help="Path to Telegram Desktop result.json export")
+    p_imp.add_argument("--profile", type=Path)
+    p_imp.add_argument("--profiles-dir", type=Path)
+    p_imp.add_argument("--models", type=Path)
+    p_imp.add_argument("--channels", type=Path, help="Optional external TOML file with [[telegram.channels]] rules")
+    p_imp.add_argument("--channel", default="", help="Specific channel rule id to apply")
+    p_imp.add_argument("--chat-id", default="", help="Override normalized chat_id from export")
+    p_imp.add_argument("--since", default="", help="Only inspect messages on or after ISO date/timestamp")
+    p_imp.add_argument("--limit", type=int, default=0, help="Maximum matched messages to process (0 = unlimited)")
+    p_imp.add_argument("--apply", action="store_true", help="Create ideas/tickets (default is read-only dry-run)")
+    p_imp.add_argument("--reply", action="store_true", help="Opt-in: post reply messages in Telegram for created items")
+    p_imp.add_argument("--state-dir", type=Path)
+    p_imp.add_argument("--execution", type=Path)
 
     args = parser.parse_args(argv)
     configure_logging(os.environ.get("AUTOFIXER_LOG_LEVEL", "INFO"))
@@ -436,6 +530,12 @@ def main(argv: list[str] | None = None) -> int:
             apply=False,
         )
 
+    optional_router = _build_optional_router(getattr(args, "models", None), budgets)
+    intake_handler = (
+        make_intake_handler(profiles, unique_trackers, router=optional_router)
+        if profiles and unique_trackers
+        else None
+    )
     receipt_stores = {p.id: ReceiptStore(sdir / "receipts" / f"{p.id}.json") for p in profiles}
     service = ControlService(
         store=store,
@@ -443,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
         budgets=budgets,
         profiles=profiles,
         receipt_stores=receipt_stores,
+        intake_handler=intake_handler,
         poll_handler=poll_readonly,
     )
 
@@ -510,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "telegram":
             from .messengers.base import MessengerGateway
+            from .messengers.channels import ChannelMatcher, load_channel_rules_file, load_channel_rules_from_dict
             from .messengers.telegram import TelegramBotAdapter
 
             allowed_users = {
@@ -525,10 +627,21 @@ def main(argv: list[str] | None = None) -> int:
                 if allowed_chats_raw
                 else None
             )
+            channel_rules = (
+                load_channel_rules_file(args.channels)
+                if getattr(args, "channels", None)
+                else load_channel_rules_from_dict(exec_cfg)
+            )
+            matcher = (
+                ChannelMatcher(channel_rules, router=optional_router, profiles={p.id: p for p in profiles})
+                if channel_rules
+                else None
+            )
             gateway = MessengerGateway(
                 service,
                 allowed_user_ids=allowed_users,
                 allowed_chat_ids=allowed_chats,
+                channel_matcher=matcher,
             )
             bot = TelegramBotAdapter(gateway)
             if args.once:
@@ -536,6 +649,38 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": True, "processed": count}))
                 return 0
             bot.run_polling(poll_timeout=args.poll_timeout)
+            return 0
+
+        if args.command == "import-chat":
+            from .messengers.backfill import import_telegram_export
+            from .messengers.base import MessengerGateway
+            from .messengers.channels import ChannelMatcher, load_channel_rules_file, load_channel_rules_from_dict
+            from .messengers.telegram import TelegramBotAdapter
+
+            channel_rules = (
+                load_channel_rules_file(args.channels)
+                if getattr(args, "channels", None)
+                else load_channel_rules_from_dict(exec_cfg)
+            )
+            matcher = ChannelMatcher(channel_rules, router=optional_router, profiles={p.id: p for p in profiles})
+            bot_for_reply = (
+                TelegramBotAdapter(MessengerGateway(service, allowed_user_ids=set(), channel_matcher=matcher))
+                if args.reply
+                else None
+            )
+            res = import_telegram_export(
+                export_path=args.file,
+                service=service,
+                matcher=matcher,
+                channel_id=args.channel,
+                chat_id_override=args.chat_id,
+                since=args.since,
+                limit=args.limit,
+                apply=args.apply,
+                reply=args.reply,
+                bot_adapter=bot_for_reply,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
     except Exception as exc:
         if sentry_hook is not None:

@@ -252,16 +252,21 @@ class VibeTracker:
         description: str,
         labels: tuple[str, ...] = (),
         task_type: str = "Bug",
+        idempotency_key: str = "",
     ) -> Task:
-        ack = self._call(
-            "create_task",
-            {
-                "projectKey": self.config.project,
-                "title": title,
-                "description": description,
-                "labels": list(labels or self.config.labels),
-                "type": task_type,
-                "column": self.config.todo,
-            },
-        )
+        params: dict[str, Any] = {
+            "projectKey": self.config.project,
+            "title": title,
+            "description": description,
+            "contentFormat": "markdown",
+            "type": task_type,
+            "column": self.config.todo,
+            "idempotencyKey": idempotency_key or f"autofixer-create-{uuid.uuid4()}",
+        }
+        if self.config.team:
+            params["teamId"] = self.config.team
+        effective_labels = list(labels or self.config.labels)
+        if effective_labels:
+            params["labelIds"] = effective_labels
+        ack = self._call("create_task", params)
         return self._to_task(ack.get("task") or ack)

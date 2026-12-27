@@ -1,4 +1,4 @@
-"""Telegram Bot API adapter with allowlist auth, proxy support, and long-polling loop."""
+"""Telegram Bot API adapter with allowlist auth, channel watch replies, proxy support, and long-polling."""
 import json
 import logging
 import os
@@ -51,6 +51,12 @@ class TelegramBotAdapter:
         with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def send_message(self, chat_id: str, text: str, *, reply_to_message_id: str = "") -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+        if reply_to_message_id and reply_to_message_id.isdigit():
+            payload["reply_to_message_id"] = int(reply_to_message_id)
+        return self._call_api("sendMessage", payload)
+
     def get_me(self) -> dict[str, Any]:
         res = self._call_api("getMe", {}, timeout=15)
         if not res.get("ok"):
@@ -72,37 +78,50 @@ class TelegramBotAdapter:
 
         if "callback_query" in update:
             cb = update["callback_query"]
+            sender = cb.get("from") or {}
             msg = IncomingMessage(
                 platform="telegram",
-                user_id=str((cb.get("from") or {}).get("id", "")),
+                user_id=str(sender.get("id", "")),
                 chat_id=str(((cb.get("message") or {}).get("chat") or {}).get("id", "")),
                 text="",
                 message_id=str(cb.get("id", "")),
                 callback_data=str(cb.get("data", "")),
+                is_bot=bool(sender.get("is_bot", False)),
             )
-            reply = self.gateway.handle(msg)
-            if reply is not None:
+            out = self.gateway.handle_reply(msg)
+            if out is not None:
                 logger.info("Handled callback chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
-                self._call_api("answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": reply[:180]})
-            return reply
+                self._call_api("answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": out.text[:180]})
+                return out.text
+            return None
 
         message = update.get("message")
         if not isinstance(message, dict):
             return None
+        sender = message.get("from") or {}
+        reply_to = message.get("reply_to_message") or {}
+        reply_text = str(reply_to.get("text") or reply_to.get("caption") or "") if isinstance(reply_to, dict) else ""
+        reply_id = str(reply_to.get("message_id", "")) if isinstance(reply_to, dict) and reply_to.get("message_id") is not None else ""
         msg = IncomingMessage(
             platform="telegram",
-            user_id=str((message.get("from") or {}).get("id", "")),
+            user_id=str(sender.get("id", "")),
             chat_id=str((message.get("chat") or {}).get("id", "")),
-            text=str(message.get("text") or ""),
+            text=str(message.get("text") or message.get("caption") or ""),
             message_id=str(message.get("message_id", "")),
+            is_bot=bool(sender.get("is_bot", False)),
+            sender_name=str(sender.get("username") or sender.get("first_name") or ""),
+            reply_to_text=reply_text,
+            reply_to_message_id=reply_id,
+            forwarded=bool(message.get("forward_origin") or message.get("forward_from") or message.get("forward_date")),
         )
-        reply = self.gateway.handle(msg)
-        if reply is not None:
+        out = self.gateway.handle_reply(msg)
+        if out is not None:
             logger.info("Handled message chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
-            self._call_api("sendMessage", {"chat_id": msg.chat_id, "text": reply})
-        elif msg.text.strip():
+            self.send_message(msg.chat_id, out.text, reply_to_message_id=out.reply_to_message_id)
+            return out.text
+        if msg.text.strip():
             logger.info("Ignored message chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
-        return reply
+        return None
 
     def poll_once(self, *, offset: int = 0, poll_timeout: int = 25) -> tuple[int, int]:
         """Fetch updates once and return (next_offset, processed_count)."""
