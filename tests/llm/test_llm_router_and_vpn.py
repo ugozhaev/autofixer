@@ -105,7 +105,8 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         ex_proxy_ok.preflight()
         cmd, env = ex_proxy_ok.build_compose_command()
         self.assertIn("docker/author.compose.yaml", cmd)
-        self.assertIn("host.docker.internal:host-gateway", cmd)
+        author_yaml = (Path(__file__).resolve().parents[2] / "docker/author.compose.yaml").read_text(encoding="utf-8")
+        self.assertIn("host.docker.internal:host-gateway", author_yaml)
         self.assertEqual(env["AUTOFIXER_HTTPS_PROXY"], "http://host.docker.internal:7890")
 
         ex_sidecar = AuthorExecutor(

@@ -89,8 +89,6 @@ class AuthorExecutor:
                 env["AUTOFIXER_HTTPS_PROXY"] = self.network.proxy_url
                 env["AUTOFIXER_ALL_PROXY"] = self.network.proxy_url
                 env["AUTOFIXER_NO_PROXY"] = self.network.no_proxy
-                if "host.docker.internal" in self.network.proxy_url:
-                    extra_args.extend(["--add-host", "host.docker.internal:host-gateway"])
         cmd = [
             "docker",
             "compose",

@@ -5,6 +5,8 @@ services:
     image: ${AUTOFIXER_IMAGE:-python:3.13-bookworm}
     entrypoint: []
     network_mode: bridge
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
