@@ -62,38 +62,40 @@ class RepoExplorer:
             "Include AGENTS.md or key interfaces if helpful. Return JSON matching schema.\nDATA\n"
             + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
         )
-        tier = self.router.select_triage_tier(profile.models)
-        res, _ = self.router.invoke(
+        def parse(res: Any, _cost: float) -> tuple[bool, dict[str, dict[str, str]]]:
+            reply = res.reply
+            if reply.get("context") != ctx:
+                raise ValueError("stale explorer context hash")
+
+            selected: dict[str, dict[str, str]] = {}
+            count = 0
+            byte_budget = 0
+            for qpath in reply["requested_paths"]:
+                if count >= self.max_files:
+                    break
+                alias, rel = parse_qualified_path(qpath)
+                if alias not in profile.repos:
+                    raise ValueError(f"explorer requested unknown repo: {alias}")
+                repo_cfg = profile.repos[alias]
+                if is_forbidden_path(rel) or path_matches_any(rel, repo_cfg.forbidden_paths):
+                    raise ValueError(f"explorer requested forbidden path: {qpath}")
+                if rel not in all_files.get(alias, {}):
+                    continue
+                content = all_files[alias][rel]
+                size = len(content.encode("utf-8"))
+                if byte_budget + size > self.max_total_bytes:
+                    continue
+                selected.setdefault(alias, {})[rel] = content
+                count += 1
+                byte_budget += size
+            return count > 0, selected
+
+        return self.router.invoke_triage(
+            policy=profile.models,
             project_id=profile.id,
             run_id=run_id,
-            tier=tier,
             budget_policy=profile.budgets,
             prompt=prompt,
             schema=EXPLORE_SCHEMA,
+            parse=parse,
         )
-        reply = res.reply
-        if reply.get("context") != ctx:
-            raise ValueError("stale explorer context hash")
-
-        selected: dict[str, dict[str, str]] = {}
-        count = 0
-        byte_budget = 0
-        for qpath in reply["requested_paths"]:
-            if count >= self.max_files:
-                break
-            alias, rel = parse_qualified_path(qpath)
-            if alias not in profile.repos:
-                raise ValueError(f"explorer requested unknown repo: {alias}")
-            repo_cfg = profile.repos[alias]
-            if is_forbidden_path(rel) or path_matches_any(rel, repo_cfg.forbidden_paths):
-                raise ValueError(f"explorer requested forbidden path: {qpath}")
-            if rel not in all_files.get(alias, {}):
-                continue
-            content = all_files[alias][rel]
-            size = len(content.encode("utf-8"))
-            if byte_budget + size > self.max_total_bytes:
-                continue
-            selected.setdefault(alias, {})[rel] = content
-            count += 1
-            byte_budget += size
-        return selected

@@ -86,22 +86,28 @@ class TicketFormalizer:
             "work_type, labels). Never invent credentials or secrets. Echo context.\nDATA\n"
             + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
         )
-        tier = self.router.select_triage_tier(model_policy or profile.models)
-        res, _ = self.router.invoke(
+        def parse(res: Any, _cost: float) -> tuple[bool, DraftTicket]:
+            reply = res.reply
+            if reply.get("context") != ctx:
+                raise ValueError("stale formalizer context hash")
+            title = redact_text(str(reply["title"])).strip()[:160]
+            description = redact_text(str(reply["description"])).strip()
+            if not title or not description:
+                raise ValueError("formalizer returned empty title or description")
+            return True, DraftTicket(
+                title=title,
+                description=description,
+                work_type=str(reply["work_type"]),
+                labels=tuple(str(x) for x in reply.get("labels", [])) or profile.tracker.labels,
+                project_id=profile.id,
+            )
+
+        return self.router.invoke_triage(
+            policy=model_policy or profile.models,
             project_id=profile.id,
             run_id=run_id,
-            tier=tier,
             budget_policy=budget_policy or profile.budgets,
             prompt=prompt,
             schema=FORMALIZE_SCHEMA,
-        )
-        reply = res.reply
-        if reply.get("context") != ctx:
-            raise ValueError("stale formalizer context hash")
-        return DraftTicket(
-            title=redact_text(str(reply["title"]))[:160],
-            description=redact_text(str(reply["description"])),
-            work_type=str(reply["work_type"]),
-            labels=tuple(str(x) for x in reply.get("labels", [])) or profile.tracker.labels,
-            project_id=profile.id,
+            parse=parse,
         )

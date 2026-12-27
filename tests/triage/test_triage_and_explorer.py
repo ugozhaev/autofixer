@@ -6,8 +6,9 @@ import unittest
 from autofixer.core.budgets import BudgetManager
 from autofixer.core.models import AutonomyPolicy, ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
 from autofixer.llm.executor import NetworkConfig
-from autofixer.llm.providers import FakeProvider
+from autofixer.llm.providers import FakeProvider, RejectedReply
 from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
+from autofixer.messengers.channels import ChannelMatcher, ChatChannelRule
 from autofixer.observability.journal import EventJournal
 from autofixer.observability.store import StateStore
 from autofixer.runners.base import LocalSandboxRunner
@@ -157,6 +158,95 @@ class TestTriageExplorerAndWorkflows(unittest.TestCase):
                 self.assertNotIn("secret123", draft.description)
             finally:
                 store.close()
+
+    def test_triage_cascade_escalates_uncertain_and_failed_parses(self):
+        policy = ModelPolicy(
+            low="fast",
+            medium="mid",
+            high="strong",
+            reviewer="rev",
+            triage="fast",
+            triage_escalation=("mid", "strong"),
+        )
+        p_bill = ProjectProfile(
+            id="billing",
+            tracker=TrackerConfig(board_id="shared", type="memory", shared_board=True),
+            repos={"api": RepoConfig("api", Path("/tmp/a"), edit_paths=("src/**",))},
+            models=policy,
+        )
+        p_auth = ProjectProfile(
+            id="auth",
+            tracker=TrackerConfig(board_id="shared", type="memory", shared_board=True),
+            repos={"api": RepoConfig("api", Path("/tmp/b"), edit_paths=("src/**",))},
+            models=policy,
+        )
+
+        called: list[str] = []
+
+        def factory(tier: TierSpec):
+            def handle(prompt: str, schema: dict):
+                called.append(tier.name)
+                ctx = json.loads(prompt.split("\nDATA\n", 1)[1])["context"]
+                if "project_id" in schema["properties"]:
+                    if tier.name == "fast":
+                        return {
+                            "context": ctx,
+                            "project_id": "billing",
+                            "work_type": "bug",
+                            "complexity": "low",
+                            "confidence": 0.42,
+                            "rationale": "unsure",
+                        }
+                    if tier.name == "mid":
+                        raise RejectedReply({"tier": "mid"}, "malformed reply")
+                    return {
+                        "context": ctx,
+                        "project_id": "auth",
+                        "work_type": "bug",
+                        "complexity": "medium",
+                        "confidence": 0.91,
+                        "rationale": "oauth token path",
+                    }
+                if "relevant" in schema["properties"]:
+                    msg = json.loads(prompt.split("\nDATA\n", 1)[1])["message"]
+                    if "спасибо" in msg:
+                        return {"context": ctx, "relevant": False, "confidence": 0.05, "reason": "chatter"}
+                    if tier.name == "fast":
+                        return {"context": ctx, "relevant": False, "confidence": 0.55, "reason": "borderline"}
+                    return {"context": ctx, "relevant": True, "confidence": 0.88, "reason": "real bug"}
+                raise AssertionError(schema)
+
+            return FakeProvider(handle, model=tier.model)
+
+        router = ModelRouter(self._catalog(), factory)
+
+        # 1. TaskClassifier: fast (low confidence) -> mid (RejectedReply) -> strong (confident match)
+        task = Task(board_id="shared", key="SH-9", version=1, title="Token refresh fails", description="401 on refresh", status="TO DO")
+        dec = TaskClassifier(router).classify(task, [p_bill, p_auth], run_id="r-cas")
+        self.assertEqual(called, ["fast", "mid", "strong"])
+        self.assertEqual(dec.project_id, "auth")
+        self.assertFalse(dec.needs_confirmation)
+
+        # 2. ChannelMessageFilter: clear noise stops at fast; borderline escalates to mid
+        rule = ChatChannelRule(
+            id="ch1",
+            chat_id="-100",
+            project_id="auth",
+            filter_mode="llm",
+            topic_description="Auth bugs",
+            confidence_threshold=0.75,
+        )
+        filt = ChannelMatcher([rule], router=router, profiles={"auth": p_auth})
+
+        called.clear()
+        noise = filt.match_chat("-100", "спасибо, всё понятно, хорошего дня", run_id="r-ch1")
+        self.assertFalse(noise.matched)
+        self.assertEqual(called, ["fast"])
+
+        called.clear()
+        borderline = filt.match_chat("-100", "у кого-то еще отваливается вход через токен?", run_id="r-ch2")
+        self.assertTrue(borderline.matched)
+        self.assertEqual(called, ["fast", "mid"])
 
 
 if __name__ == "__main__":

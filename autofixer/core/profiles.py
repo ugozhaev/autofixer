@@ -229,12 +229,20 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     mod_raw = raw.get("models", {})
     if not isinstance(mod_raw, dict):
         raise ValueError("models must be a table")
+    raw_triage_esc = mod_raw.get("triage_escalation", [])
+    if isinstance(raw_triage_esc, str):
+        triage_escalation = (raw_triage_esc.strip(),) if raw_triage_esc.strip() else ()
+    elif isinstance(raw_triage_esc, list) and all(isinstance(x, str) and x.strip() for x in raw_triage_esc):
+        triage_escalation = tuple(x.strip() for x in raw_triage_esc)
+    else:
+        raise ValueError("models.triage_escalation must be a tier name or list of tier names")
     models = ModelPolicy(
         low=str(mod_raw.get("low", "fast-default")).strip(),
         medium=str(mod_raw.get("medium", "balanced-default")).strip(),
         high=str(mod_raw.get("high", "strong-default")).strip(),
         reviewer=str(mod_raw.get("reviewer", "strong-reviewer")).strip(),
         triage=str(mod_raw.get("triage", "fast-default")).strip(),
+        triage_escalation=triage_escalation,
         escalation=bool(mod_raw.get("escalation", True)),
         max_attempts=_check_positive_int(mod_raw.get("max_attempts", 3), "models.max_attempts"),
     )

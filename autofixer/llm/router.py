@@ -7,7 +7,7 @@ from typing import Any, Callable
 from ..core.budgets import BudgetManager
 from ..core.models import BudgetPolicy, ComplexityTier, ModelPolicy
 from .executor import NetworkConfig
-from .providers import LLMProvider, ProviderResult
+from .providers import LLMProvider, ProviderResult, RejectedReply
 
 COMPLEXITY_LADDER: tuple[ComplexityTier, ...] = ("low", "medium", "high")
 
@@ -101,10 +101,60 @@ class ModelRouter:
             raise ValueError(f"unknown reviewer tier {policy.reviewer!r}")
         return self.catalog.tiers[policy.reviewer]
 
+    def select_triage_tiers(self, policy: ModelPolicy) -> list[TierSpec]:
+        names: list[str] = [policy.triage]
+        if policy.escalation:
+            for item in policy.triage_escalation:
+                if item and item not in names:
+                    names.append(item)
+        tiers: list[TierSpec] = []
+        for name in names:
+            if name not in self.catalog.tiers:
+                raise ValueError(f"unknown triage tier {name!r}")
+            tiers.append(self.catalog.tiers[name])
+        return tiers
+
     def select_triage_tier(self, policy: ModelPolicy) -> TierSpec:
-        if policy.triage not in self.catalog.tiers:
-            raise ValueError(f"unknown triage tier {policy.triage!r}")
-        return self.catalog.tiers[policy.triage]
+        return self.select_triage_tiers(policy)[0]
+
+    def invoke_triage(
+        self,
+        *,
+        policy: ModelPolicy,
+        project_id: str,
+        run_id: str,
+        budget_policy: BudgetPolicy,
+        prompt: str,
+        schema: dict[str, Any],
+        parse: Callable[[ProviderResult, float], tuple[bool, Any]],
+    ) -> Any:
+        """Run triage across `triage` + `triage_escalation`, escalating on failure or unaccepted result."""
+        tiers = self.select_triage_tiers(policy)
+        last_value: Any = None
+        has_value = False
+        last_error: Exception | None = None
+        for tier in tiers:
+            try:
+                res, cost = self.invoke(
+                    project_id=project_id,
+                    run_id=run_id,
+                    tier=tier,
+                    budget_policy=budget_policy,
+                    prompt=prompt,
+                    schema=schema,
+                )
+                accepted, value = parse(res, cost)
+            except (RejectedReply, ValueError, OSError) as exc:
+                last_error = exc
+                continue
+            last_value = value
+            has_value = True
+            if accepted:
+                return value
+        if has_value:
+            return last_value
+        assert last_error is not None
+        raise last_error
 
     def invoke(
         self,

@@ -277,21 +277,25 @@ class ChannelMatcher:
             "acknowledgments, or off-topic discussion. Echo context.\nDATA\n"
             + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
         )
-        tier = self.router.select_triage_tier(model_policy)
-        res, _ = self.router.invoke(
+        def parse(res: Any, _cost: float) -> tuple[bool, ChannelMatchResult]:
+            reply = res.reply
+            if reply.get("context") != ctx:
+                raise ValueError("stale channel filter context hash")
+            relevant = bool(reply.get("relevant", False))
+            confidence = float(reply.get("confidence", 0.0))
+            reason = redact_text(str(reply.get("reason", "")))
+            if relevant and confidence >= rule.confidence_threshold:
+                return True, ChannelMatchResult(True, rule=rule, confidence=confidence, reason=reason or "llm_match")
+            result = ChannelMatchResult(False, confidence=confidence, reason=reason or "llm_below_threshold")
+            confident_noise = (not relevant) and confidence < 0.35
+            return confident_noise, result
+
+        return self.router.invoke_triage(
+            policy=model_policy,
             project_id=rule.project_id or rule.id,
             run_id=run_id,
-            tier=tier,
             budget_policy=budget_policy,
             prompt=prompt,
             schema=CHANNEL_FILTER_SCHEMA,
+            parse=parse,
         )
-        reply = res.reply
-        if reply.get("context") != ctx:
-            raise ValueError("stale channel filter context hash")
-        relevant = bool(reply.get("relevant", False))
-        confidence = float(reply.get("confidence", 0.0))
-        reason = redact_text(str(reply.get("reason", "")))
-        if relevant and confidence >= rule.confidence_threshold:
-            return ChannelMatchResult(True, rule=rule, confidence=confidence, reason=reason or "llm_match")
-        return ChannelMatchResult(False, confidence=confidence, reason=reason or "llm_below_threshold")

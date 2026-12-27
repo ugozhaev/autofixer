@@ -79,6 +79,7 @@ class ModelPolicy:
     high: str = "strong-default"
     reviewer: str = "strong-reviewer"
     triage: str = "fast-default"
+    triage_escalation: tuple[str, ...] = ()
     escalation: bool = True
     max_attempts: int = 3
 

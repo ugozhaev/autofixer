@@ -179,45 +179,55 @@ class TicketAuditor:
             "Echo context.\nDATA\n"
             + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
         )
-        tier = self.router.select_triage_tier(profile.models)
-        res, cost = self.router.invoke(
+        total_tokens = 0
+        total_cost = 0.0
+
+        def parse(res: Any, cost: float) -> tuple[bool, AuditReport]:
+            nonlocal total_tokens, total_cost
+            total_tokens += res.total_tokens
+            total_cost += cost
+            reply = res.reply
+            if reply.get("context") != ctx:
+                raise ValueError("stale audit context hash")
+
+            raw_status: AuditStatus = reply["status"]
+            confidence = float(reply["confidence"])
+            rationale = redact_text(str(reply["rationale"]))
+            # Fail safe: do not dismiss tickets as already_done/obsolete on low confidence
+            if raw_status in ("already_done", "obsolete") and confidence < self.confidence_threshold:
+                raw_status = "needs_approval"
+                rationale = f"Low-confidence {reply['status']} ({confidence:.2f}): {rationale}"
+
+            rec_complexity: ComplexityTier = reply["recommended_complexity"]
+            verdict = AuditVerdict(
+                status=raw_status,
+                confidence=confidence,
+                rationale=rationale,
+                evidence_commits=tuple(str(x) for x in reply.get("evidence_commits", []))[:10],
+                evidence_paths=tuple(str(x) for x in reply.get("evidence_paths", []))[:20],
+                remaining_scope=redact_text(str(reply.get("remaining_scope", ""))),
+                recommended_complexity=rec_complexity,
+                tokens=total_tokens,
+                cost_usd=total_cost,
+            )
+            eff = compute_effective_complexity(base_complexity, files_by_repo, recommended=rec_complexity)
+            report = AuditReport(
+                verdict=verdict,
+                git_evidence=git_ev,
+                effective_complexity=eff,
+                risk_paths=risk_hits,
+            )
+            accepted = confidence >= self.confidence_threshold and raw_status != "needs_approval"
+            return accepted, report
+
+        return self.router.invoke_triage(
+            policy=profile.models,
             project_id=profile.id,
             run_id=run_id,
-            tier=tier,
             budget_policy=profile.budgets,
             prompt=prompt,
             schema=AUDIT_SCHEMA,
-        )
-        reply = res.reply
-        if reply.get("context") != ctx:
-            raise ValueError("stale audit context hash")
-
-        raw_status: AuditStatus = reply["status"]
-        confidence = float(reply["confidence"])
-        rationale = redact_text(str(reply["rationale"]))
-        # Fail safe: do not dismiss tickets as already_done/obsolete on low confidence
-        if raw_status in ("already_done", "obsolete") and confidence < self.confidence_threshold:
-            raw_status = "needs_approval"
-            rationale = f"Low-confidence {reply['status']} ({confidence:.2f}): {rationale}"
-
-        rec_complexity: ComplexityTier = reply["recommended_complexity"]
-        verdict = AuditVerdict(
-            status=raw_status,
-            confidence=confidence,
-            rationale=rationale,
-            evidence_commits=tuple(str(x) for x in reply.get("evidence_commits", []))[:10],
-            evidence_paths=tuple(str(x) for x in reply.get("evidence_paths", []))[:20],
-            remaining_scope=redact_text(str(reply.get("remaining_scope", ""))),
-            recommended_complexity=rec_complexity,
-            tokens=res.total_tokens,
-            cost_usd=cost,
-        )
-        eff = compute_effective_complexity(base_complexity, files_by_repo, recommended=rec_complexity)
-        return AuditReport(
-            verdict=verdict,
-            git_evidence=git_ev,
-            effective_complexity=eff,
-            risk_paths=risk_hits,
+            parse=parse,
         )
 
     def audit_dry_run(
