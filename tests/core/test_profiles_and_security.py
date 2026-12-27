@@ -84,6 +84,33 @@ edit_paths = ["src/**"]
             with self.assertRaises(ValueError):
                 load_profiles_dir(pdir)
 
+    def test_profiles_dir_loads_contour_subdirectories_and_skips_channels_toml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "profiles"
+            (pdir / "org-a").mkdir(parents=True)
+            (pdir / "org-b").mkdir(parents=True)
+            (pdir / "org-a" / ".git").mkdir()
+            (pdir / "org-a" / "svc-a.toml").write_text(
+                'schema_version = 1\n[project]\nid = "svc-a"\n[tracker]\nboard_id = "b1"\ntype = "memory"\n'
+                '[repos.app]\npath = "/srv/repos/svc-a"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            (pdir / "org-a" / "channels.toml").write_text(
+                '[[telegram.channels]]\nid = "ch-a"\nchat_id = "-1001"\nproject_id = "svc-a"\n',
+                encoding="utf-8",
+            )
+            (pdir / "org-b" / "svc-b.toml").write_text(
+                'schema_version = 1\n[project]\nid = "svc-b"\n[tracker]\nboard_id = "b2"\ntype = "memory"\n'
+                '[repos.app]\npath = "/srv/repos/svc-b"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            loaded = load_profiles_dir(pdir)
+            self.assertEqual([p.id for p in loaded], ["svc-a", "svc-b"])
+
+            from autofixer.messengers.channels import load_channel_rules_from_profiles_dir
+            channels = load_channel_rules_from_profiles_dir(pdir)
+            self.assertEqual([c.id for c in channels], ["ch-a"])
+
     def test_security_redacts_secrets_and_pii_while_preserving_hashes(self):
         sha = "a" * 64
         self.assertFalse(contains_sensitive(f"commit {sha} ok"))

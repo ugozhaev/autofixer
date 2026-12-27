@@ -151,6 +151,46 @@ def load_channel_rules_file(path: Path) -> tuple[ChatChannelRule, ...]:
     return load_channel_rules_from_dict(raw)
 
 
+def load_channel_rules_from_profiles_dir(directory: Path) -> tuple[ChatChannelRule, ...]:
+    """Discover optional channels.toml files inside profiles_dir and 1-level contour subdirectories."""
+    folder = Path(directory)
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError(f"trusted profiles directory required: {folder}")
+    files: list[Path] = []
+    top = folder / "channels.toml"
+    if top.exists() or top.is_symlink():
+        files.append(top)
+    for entry in sorted(folder.iterdir()):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        if entry.is_symlink():
+            raise ValueError(f"symlink not allowed in trusted profiles directory: {entry}")
+        sub = entry / "channels.toml"
+        if sub.exists() or sub.is_symlink():
+            files.append(sub)
+    rules: list[ChatChannelRule] = []
+    seen_ids: set[str] = set()
+    for path in files:
+        for rule in load_channel_rules_file(path):
+            if rule.id in seen_ids:
+                raise ValueError(f"duplicate channel rule id across contours: {rule.id!r}")
+            seen_ids.add(rule.id)
+            rules.append(rule)
+    return tuple(rules)
+
+
+def merge_channel_rules(*groups: tuple[ChatChannelRule, ...]) -> tuple[ChatChannelRule, ...]:
+    merged: list[ChatChannelRule] = []
+    seen_ids: set[str] = set()
+    for grp in groups:
+        for rule in grp:
+            if rule.id in seen_ids:
+                raise ValueError(f"duplicate channel rule id: {rule.id!r}")
+            seen_ids.add(rule.id)
+            merged.append(rule)
+    return tuple(merged)
+
+
 class ChannelMatcher:
     """Evaluates chat messages against externally configured watch rules."""
 

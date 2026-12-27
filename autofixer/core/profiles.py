@@ -357,9 +357,27 @@ def load_profiles_dir(directory: Path) -> list[ProjectProfile]:
     folder = Path(directory)
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError(f"trusted profiles directory required: {folder}")
+    candidates: list[Path] = []
+    for entry in sorted(folder.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.is_symlink():
+            raise ValueError(f"symlink not allowed in trusted profiles directory: {entry}")
+        if entry.is_file() and entry.suffix == ".toml":
+            if entry.name == "channels.toml":
+                continue
+            candidates.append(entry)
+        elif entry.is_dir():
+            for child in sorted(entry.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                if child.is_symlink():
+                    raise ValueError(f"symlink not allowed in trusted profiles contour: {child}")
+                if child.is_file() and child.suffix == ".toml" and child.name != "channels.toml":
+                    candidates.append(child)
     profiles: list[ProjectProfile] = []
     seen_ids: set[str] = set()
-    for path in sorted(folder.glob("*.toml")):
+    for path in candidates:
         profile = load_profile(path)
         if profile.id in seen_ids:
             raise ValueError(f"duplicate project id across profiles: {profile.id}")

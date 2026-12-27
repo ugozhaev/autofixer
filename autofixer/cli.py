@@ -714,7 +714,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "telegram":
             from .messengers.base import MessengerGateway
-            from .messengers.channels import ChannelMatcher, load_channel_rules_file, load_channel_rules_from_dict
+            from .messengers.channels import (
+                ChannelMatcher,
+                load_channel_rules_file,
+                load_channel_rules_from_dict,
+                load_channel_rules_from_profiles_dir,
+                merge_channel_rules,
+            )
             from .messengers.telegram import TelegramBotAdapter
 
             allowed_users = {
@@ -730,11 +736,17 @@ def main(argv: list[str] | None = None) -> int:
                 if allowed_chats_raw
                 else None
             )
-            channel_rules = (
+            contour_rules = (
+                load_channel_rules_from_profiles_dir(args.profiles_dir)
+                if getattr(args, "profiles_dir", None)
+                else ()
+            )
+            extra_rules = (
                 load_channel_rules_file(args.channels)
                 if getattr(args, "channels", None)
                 else load_channel_rules_from_dict(exec_cfg)
             )
+            channel_rules = merge_channel_rules(extra_rules, contour_rules)
             matcher = (
                 ChannelMatcher(channel_rules, router=optional_router, profiles={p.id: p for p in profiles})
                 if channel_rules
@@ -757,14 +769,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "import-chat":
             from .messengers.backfill import import_telegram_export
             from .messengers.base import MessengerGateway
-            from .messengers.channels import ChannelMatcher, load_channel_rules_file, load_channel_rules_from_dict
+            from .messengers.channels import (
+                ChannelMatcher,
+                load_channel_rules_file,
+                load_channel_rules_from_dict,
+                load_channel_rules_from_profiles_dir,
+                merge_channel_rules,
+            )
             from .messengers.telegram import TelegramBotAdapter
 
-            channel_rules = (
+            contour_rules = (
+                load_channel_rules_from_profiles_dir(args.profiles_dir)
+                if getattr(args, "profiles_dir", None)
+                else ()
+            )
+            extra_rules = (
                 load_channel_rules_file(args.channels)
                 if getattr(args, "channels", None)
                 else load_channel_rules_from_dict(exec_cfg)
             )
+            channel_rules = merge_channel_rules(extra_rules, contour_rules)
             matcher = ChannelMatcher(channel_rules, router=optional_router, profiles={p.id: p for p in profiles})
             bot_for_reply = (
                 TelegramBotAdapter(MessengerGateway(service, allowed_user_ids=set(), channel_matcher=matcher))
