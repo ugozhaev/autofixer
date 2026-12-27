@@ -38,7 +38,14 @@ class DockerCandidateRunner:
         self.timeout_s = timeout_s
         self._exec_fn = exec_fn
 
-    def build_command(self, workspace_dir: Path, image: str) -> tuple[list[str], dict[str, str]]:
+    def build_command(
+        self,
+        workspace_dir: Path,
+        image: str,
+        *,
+        command: list[str] | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
         # Never forward proxy or VPN environment variables to the candidate container.
         env = {
             k: v
@@ -46,6 +53,16 @@ class DockerCandidateRunner:
             if not k.upper().endswith("_PROXY") and "VPN" not in k.upper()
         }
         env["AUTOFIXER_CANDIDATE_IMAGE"] = image
+        env_args: list[str] = []
+        for k, v in (extra_env or {}).items():
+            env_args.extend(["-e", f"{k}={v}"])
+        inner = command if command is not None else [
+            "python3",
+            "-B",
+            "-s",
+            "-c",
+            CANDIDATE_BOOTSTRAP,
+        ]
         cmd = [
             "docker",
             "compose",
@@ -55,36 +72,55 @@ class DockerCandidateRunner:
             "--rm",
             "--no-deps",
             "-T",
+            *env_args,
             "-v",
             f"{workspace_dir.resolve()}:/work:ro",
             "autofixer-candidate",
-            "python3",
-            "-B",
-            "-s",
-            "-c",
-            CANDIDATE_BOOTSTRAP,
+            *inner,
         ]
         return cmd, env
 
-    def _run_steps(self, workdir: Path, image: str, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _run_steps(
+        self,
+        workdir: Path,
+        image: str,
+        steps: list[dict[str, Any]],
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
         if not steps:
             return []
-        cmd, env = self.build_command(workdir, image)
-        payload = json.dumps({"steps": steps})
         if self._exec_fn is not None:
+            cmd, env = self.build_command(workdir, image, extra_env=extra_env)
+            payload = json.dumps({"steps": steps})
             raw = self._exec_fn(cmd, payload, env)
-        else:
-            raw = subprocess.check_output(
+            parsed = json.loads(raw)
+            return list(parsed["results"])
+
+        results: list[dict[str, Any]] = []
+        for step in steps:
+            cmd, env = self.build_command(
+                workdir,
+                image,
+                command=["sh", "-c", 'cd "$1" && exec sh -c "$2"', "autofixer", step["cwd"], step["cmd"]],
+                extra_env=extra_env,
+            )
+            proc = subprocess.run(
                 cmd,
                 cwd=self.compose_root,
                 env=env,
-                input=payload,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
-                timeout=self.timeout_s + 30,
+                timeout=int(step["timeout"]) + 30,
             )
-        parsed = json.loads(raw)
-        return list(parsed["results"])
+            results.append(
+                {
+                    "name": step["name"],
+                    "passed": proc.returncode == 0,
+                    "output": (proc.stdout + "\n" + proc.stderr).strip()[-2000:],
+                }
+            )
+        return results
 
     def verify(
         self,
@@ -135,7 +171,9 @@ class DockerCandidateRunner:
                     steps.append({"name": f"{alias}.repro_after", "cmd": repro_cmd, "cwd": f"/work/{alias}", "timeout": self.timeout_s})
                 for idx, cmd in enumerate(repo_cfg.verify_commands):
                     steps.append({"name": f"{alias}.verify_{idx}", "cmd": cmd, "cwd": f"/work/{alias}", "timeout": self.timeout_s})
-                for res in self._run_steps(root, repo_cfg.candidate_image, steps):
+                changed_list = sorted((patch.files_by_repo.get(alias) or {}).keys())
+                step_env = {"AUTOFIXER_CHANGED_FILES": " ".join(changed_list)} if changed_list else None
+                for res in self._run_steps(root, repo_cfg.candidate_image, steps, extra_env=step_env):
                     details[res["name"]] = res
                     if res["name"].endswith(".repro_after") and not res["passed"]:
                         repro_passed_after = False

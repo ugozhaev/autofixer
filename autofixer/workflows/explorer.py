@@ -1,5 +1,6 @@
 """Bounded read-only repository exploration stage for large multi-repo codebases."""
 import json
+import re
 from typing import Any
 
 from ..core.json_utils import digest
@@ -49,10 +50,10 @@ class RepoExplorer:
         if total_count <= self.inline_threshold_files and total_bytes <= self.max_total_bytes:
             return all_files
 
-        tree_paths = workspace.tree_paths()
+        tree_paths = self._rank_tree_paths(workspace.tree_paths(), task, limit=500)
         body = {
             "task": {"key": task.key, "title": redact_text(task.title), "description": redact_text(task.description)},
-            "tree": tree_paths[:500],
+            "tree": tree_paths,
             "max_files": self.max_files,
         }
         ctx = digest(body)
@@ -99,3 +100,61 @@ class RepoExplorer:
             schema=EXPLORE_SCHEMA,
             parse=parse,
         )
+
+    @staticmethod
+    def _rank_tree_paths(paths: list[str], task: Task, *, limit: int = 500) -> list[str]:
+        if len(paths) <= limit:
+            return paths
+        raw_text = f"{task.title} {task.description}".lower()
+        tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9_]{2,}", raw_text)
+            if tok not in {"the", "and", "for", "with", "from", "that", "this", "bug", "task", "support"}
+        }
+        nums = set(re.findall(r"\b\d{2,4}\b", raw_text))
+        tokens.update(nums)
+
+        def score(qpath: str) -> tuple[int, int, str]:
+            low = qpath.lower()
+            base = low.rsplit("/", 1)[-1]
+            pts = 0
+            if base in ("agents.md", "readme.md", "composer.json", "package.json", "pyproject.toml"):
+                pts += 50
+            parts = set(re.findall(r"[a-z0-9]+", low))
+            base_parts = set(re.findall(r"[a-z0-9]+", base))
+            for tok in tokens:
+                if tok in base_parts:
+                    pts += 30 if tok.isdigit() else 15
+                elif tok in parts:
+                    pts += 12 if tok.isdigit() else 6
+                elif len(tok) >= 4 and tok in low:
+                    pts += 4
+            return (-pts, len(qpath), qpath)
+
+        ranked = sorted(paths, key=score)
+        selected: list[str] = []
+        seen: set[str] = set()
+        # First take top task-matched paths (positive score)
+        for p in ranked:
+            if score(p)[0] < 0 and len(selected) < limit:
+                selected.append(p)
+                seen.add(p)
+        # Fill remaining budget round-robin across repo aliases so no repo is starved
+        by_repo: dict[str, list[str]] = {}
+        for p in paths:
+            if p in seen:
+                continue
+            alias = p.split("/", 1)[0]
+            by_repo.setdefault(alias, []).append(p)
+        aliases = sorted(by_repo)
+        idx = 0
+        while len(selected) < limit and aliases:
+            next_aliases: list[str] = []
+            for a in aliases:
+                bucket = by_repo[a]
+                if idx < len(bucket) and len(selected) < limit:
+                    selected.append(bucket[idx])
+                    next_aliases.append(a)
+            aliases = next_aliases
+            idx += 1
+        return selected
