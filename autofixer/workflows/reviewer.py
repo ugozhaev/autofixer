@@ -81,7 +81,7 @@ class IndependentReviewer:
             if use_agentic:
                 prompt = (
                     "You are an independent senior code reviewer. The patched sanitized multi-repo source snapshot is mounted "
-                    "read-only at /workspace/<repo_alias>. Use file search/read tools (grep/find/ls via run_command, read_file) "
+                    "read-only at /workspace/<repo_alias> (no .git directory — do not run git commands). Use file search/read tools (grep/find/ls via run_command, read_file) "
                     "and the listed read-only MCP tools to verify callers, neighboring repo contracts, correctness, security, "
                     "and edge cases around unified_diff. DATA ACCESS RULE: read live task/user/DB data ONLY via read-only MCP tools "
                     "(never scan runtime data directories or attempt direct DB/SSH/HTTP access); if a needed read-only MCP method "

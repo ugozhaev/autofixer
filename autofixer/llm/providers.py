@@ -495,14 +495,23 @@ class AgyProvider:
                     "allowNonWorkspaceAccess": False,
                     "enableTerminalSandbox": True,
                     "permissions": {
-                        "allow": [f"read_file({work_cwd})", f"write_file({work_cwd})", *cmd_allows, *mcp_allows],
+                        "allow": [
+                            f"read_file({work_cwd})",
+                            "read_file(/tmp/.gemini/antigravity-cli)",
+                            f"write_file({work_cwd})",
+                            *cmd_allows,
+                            *mcp_allows,
+                        ],
                         "deny": [
                             *cmd_denies,
                             "read_url(*)",
                             "execute_url(*)",
                             "read_file(/run)",
                             "write_file(/run)",
-                            "read_file(/tmp/.gemini)",
+                            "read_file(/tmp/.gemini/config)",
+                            "write_file(/tmp/.gemini/config)",
+                            "read_file(/tmp/.gemini/antigravity)",
+                            "write_file(/tmp/.gemini/antigravity)",
                             "write_file(/tmp/.gemini)",
                         ],
                     },
@@ -515,7 +524,12 @@ class AgyProvider:
                     "allowNonWorkspaceAccess": False,
                     "enableTerminalSandbox": True,
                     "permissions": {
-                        "allow": [f"read_file({work_cwd})", *cmd_allows, *mcp_allows],
+                        "allow": [
+                            f"read_file({work_cwd})",
+                            "read_file(/tmp/.gemini/antigravity-cli)",
+                            *cmd_allows,
+                            *mcp_allows,
+                        ],
                         "deny": [
                             "write_file(*)",
                             *cmd_denies,
@@ -523,7 +537,10 @@ class AgyProvider:
                             "execute_url(*)",
                             "read_file(/run)",
                             "write_file(/run)",
-                            "read_file(/tmp/.gemini)",
+                            "read_file(/tmp/.gemini/config)",
+                            "write_file(/tmp/.gemini/config)",
+                            "read_file(/tmp/.gemini/antigravity)",
+                            "write_file(/tmp/.gemini/antigravity)",
                             "write_file(/tmp/.gemini)",
                         ],
                     },
@@ -616,7 +633,7 @@ class AgyProvider:
                                 {"provider": self.name, "model_requested": self.model, "tool": tname},
                                 f"disallowed write tool during review: {tname}",
                             )
-                        if tname == "run_command":
+                        if tname == "run_command" and step.get("state") in (None, "DONE"):
                             tinfo = step.get("tool_info") or {}
                             tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
                             cmd_str = str(tparams.get("CommandLine") or "") if isinstance(tparams, dict) else ""

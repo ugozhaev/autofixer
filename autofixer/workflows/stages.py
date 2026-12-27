@@ -318,7 +318,8 @@ class StageController:
             ctx = digest(body)
             body["context"] = ctx
             prompt = (
-                "You are an autonomous software engineer working inside a sanitized multi-repo source copy at /workspace. "
+                "You are an autonomous software engineer working inside a sanitized multi-repo source copy at /workspace "
+                "(there is no .git directory in /workspace — do not run git commands). "
                 "Investigate the bug using file search/read tools (grep/find/ls via run_command, read_file) and the listed read-only MCP tools. "
                 "DATA ACCESS RULE: Read any live/production task, user, or database data EXCLUSIVELY via the listed read-only MCP tools "
                 "(never scan runtime data directories, never attempt direct DB/SSH/HTTP access). "
