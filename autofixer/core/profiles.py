@@ -191,6 +191,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
             candidate_image=str(cfg.get("candidate_image", "python:3.13-bookworm")).strip(),
             verify_commands=tuple(c.strip() for c in verify_raw),
             repro_command=str(cfg.get("repro_command", "")).strip(),
+            runtime_hint=str(cfg.get("runtime_hint", "")).strip(),
             delivery=delivery,
         )
 

@@ -239,6 +239,9 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         res = p_edit.structured("Fix bug", schema)
         self.assertEqual(res.reply, {"ok": True})
         self.assertEqual(res.metadata["tools_used"], ["read_file", "call_mcp_tool"])
+        from autofixer.llm.providers import _extract_json_reply
+        self.assertEqual(_extract_json_reply('```json\n{"ok": true}\n```'), {"ok": True})
+        self.assertEqual(_extract_json_reply('Done editing.\n{"ok": true}'), {"ok": True})
         self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rn vk_227 /workspace/node3 | head -n 30"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rnE '->count|=>' /workspace/web 2>/dev/null || true"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("cd /workspace/node3 && find module -name '*227*' 2>/dev/null"))

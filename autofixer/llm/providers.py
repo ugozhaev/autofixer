@@ -344,6 +344,46 @@ class ClaudeProvider:
             return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
 
 
+def _extract_json_reply(raw_text: str) -> Any:
+    """Parse strict JSON from a model response, tolerating markdown code fences or prose wrapping."""
+    text = raw_text.strip()
+    if not text:
+        raise ValueError("empty model response")
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+    try:
+        return loads_strict(text)
+    except ValueError:
+        pass
+    # Try extracting the last top-level JSON object when prose surrounds JSON
+    end = text.rfind("}")
+    if end != -1:
+        depth = 0
+        in_str = False
+        esc = False
+        for idx in range(end, -1, -1):
+            ch = text[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "}":
+                depth += 1
+            elif ch == "{":
+                depth -= 1
+                if depth == 0:
+                    return loads_strict(text[idx : end + 1])
+    raise ValueError("no valid JSON object in model response")
+
+
 class AgyProvider:
     """Isolated Google Antigravity CLI (`agy`) provider with strict tool-denial and JSON Schema enforcement."""
 
@@ -605,6 +645,7 @@ class AgyProvider:
             result_payload: dict[str, Any] | None = None
             usage: dict[str, Any] = {}
             tools_used: list[str] = []
+            last_text_step = ""
             allowed_mcp_set = set(self.allowed_mcp_tools)
             for raw_line in proc.stdout.splitlines():
                 line = raw_line.strip()
@@ -626,6 +667,10 @@ class AgyProvider:
                             {"provider": self.name, "model_requested": self.model},
                             "disallowed subagent event from agy",
                         )
+                    if stype in ("assistant", "planner_response", "message"):
+                        cand_txt = str(step.get("response") or step.get("text") or step.get("content") or "").strip()
+                        if cand_txt:
+                            last_text_step = cand_txt
                     if stype == "tool":
                         if not self.agentic_mode:
                             if step.get("state") in (None, "DONE"):
@@ -694,7 +739,8 @@ class AgyProvider:
                 if isinstance(raw_reply, dict):
                     reply = raw_reply
                 else:
-                    reply = loads_strict(str(result_payload.get("response", "")))
+                    resp_text = str(result_payload.get("response") or "").strip() or last_text_step
+                    reply = _extract_json_reply(resp_text)
                 validate_json_schema(reply, schema)
             except (TypeError, ValueError) as exc:
                 raise RejectedReply(stats, str(exc)) from exc

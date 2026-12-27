@@ -192,6 +192,7 @@ class StageController:
                 alias: {
                     "edit_paths": list(repo.edit_paths),
                     "forbidden_paths": list(repo.forbidden_paths),
+                    **({"runtime_hint": repo.runtime_hint} if repo.runtime_hint else {}),
                 }
                 for alias, repo in sorted(profile.repos.items())
             },
@@ -309,6 +310,7 @@ class StageController:
                         "edit_paths": list(repo.edit_paths),
                         "forbidden_paths": list(repo.forbidden_paths),
                         "max_changed_files": repo.max_changed_files,
+                        **({"runtime_hint": repo.runtime_hint} if repo.runtime_hint else {}),
                     }
                     for alias, repo in sorted(profile.repos.items())
                 },
@@ -327,6 +329,7 @@ class StageController:
                 "if the repository set includes the MCP server repo, only edit it when explicitly required by the task. "
                 "Make minimal, clean, backwards-compatible edits ONLY inside each repo's allowed edit_paths "
                 "(never touch forbidden_paths, never delete files, never add secrets). "
+                "Strictly follow each repository's runtime_hint language/version constraints (never use syntax or standard library functions unsupported by that runtime). "
                 "When edits are saved on disk in /workspace, echo context and return JSON matching schema.\nDATA\n"
                 + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
             )

@@ -53,6 +53,7 @@ class RepoConfig:
     candidate_image: str = "python:3.13-bookworm"
     verify_commands: tuple[str, ...] = ()
     repro_command: str = ""
+    runtime_hint: str = ""
     delivery: DeliveryPolicy = field(default_factory=DeliveryPolicy)
 
 

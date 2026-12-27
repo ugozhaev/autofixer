@@ -7,6 +7,7 @@ import tempfile
 from typing import Any, Callable
 
 from ..core.models import PatchSet, ProjectProfile, VerificationResult
+from ..core.security import redact_text
 from .base import _apply_overlay, _export_repo_tree
 
 CANDIDATE_BOOTSTRAP = """
@@ -195,12 +196,25 @@ class DockerCandidateRunner:
             and regression_passed
             and cross_ok
         )
+        if passed:
+            summary = "offline candidate checks passed"
+        else:
+            failed_parts = [
+                f"{name}: {redact_text(str(info.get('output', '')).strip())[-500:]}"
+                for name, info in details.items()
+                if isinstance(info, dict) and not info.get("passed", True)
+            ]
+            summary = (
+                "offline candidate checks failed: " + " | ".join(failed_parts)
+                if failed_parts
+                else "offline candidate checks failed"
+            )[:1200]
         return VerificationResult(
             passed=passed,
             repro_failed_before=repro_failed_before if repro_checked else False,
             repro_passed_after=repro_passed_after if repro_checked else False,
             regression_passed=regression_passed,
             cross_repo_passed=cross_ok,
-            summary="offline candidate checks passed" if passed else "offline candidate checks failed",
+            summary=summary,
             details=details,
         )
