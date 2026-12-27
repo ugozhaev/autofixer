@@ -137,8 +137,16 @@ class TelegramBotAdapter:
             uid = int(upd.get("update_id", 0))
             if uid >= next_offset:
                 next_offset = uid + 1
-            if self.process_update(upd) is not None:
-                processed += 1
+            try:
+                if self.process_update(upd) is not None:
+                    processed += 1
+            except Exception as exc:
+                logger.warning(
+                    "Telegram update %s failed (%s: %s); skipping to avoid retry storm",
+                    uid,
+                    type(exc).__name__,
+                    str(exc)[:180],
+                )
         return next_offset, processed
 
     def run_polling(self, *, poll_timeout: int = 25) -> None:

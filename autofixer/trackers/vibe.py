@@ -86,14 +86,22 @@ class VibeTracker:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        hello = self._rpc(
-            "initialize",
-            {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "autofixer", "version": "0.1.0"},
-            },
-        )
+        hello = None
+        for attempt in range(2):
+            try:
+                hello = self._rpc(
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "autofixer", "version": "0.1.0"},
+                    },
+                )
+                break
+            except TrackerError:
+                if attempt == 1:
+                    raise
+                time.sleep(1)
         if isinstance(hello, dict) and hello.get("protocolVersion"):
             self._headers["MCP-Protocol-Version"] = str(hello["protocolVersion"])
         self._rpc("notifications/initialized", {}, notification=True)
@@ -147,11 +155,13 @@ class VibeTracker:
         params = {"name": tool, "arguments": arguments}
         try:
             res = self._rpc("tools/call", params)
-        except TrackerError:
-            if tool not in ("list_tasks", "get_task"):
+        except TrackerError as exc:
+            self._initialized = False
+            msg = str(exc)
+            session_expired = any(code in msg for code in ("HTTP 400", "HTTP 404", "HTTP 410"))
+            if tool not in ("list_tasks", "get_task") and not session_expired:
                 raise
             time.sleep(1)
-            self._initialized = False
             self._ensure_session()
             res = self._rpc("tools/call", params)
 

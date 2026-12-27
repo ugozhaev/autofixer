@@ -85,6 +85,25 @@ class TestTelegramGateway(unittest.TestCase):
                 # Empty service messages and my_chat_member updates produce no noisy replies
                 self.assertIsNone(bot.process_update({"message": {"message_id": 12, "from": {"id": 1001}, "chat": {"id": 5001}}}))
                 self.assertIsNone(bot.process_update({"my_chat_member": {"chat": {"id": -100123, "type": "supergroup"}, "new_chat_member": {"status": "member"}}}))
+
+                # A failing update must still advance offset so polling never enters an infinite retry storm
+                def fake_failing_poll(method, payload):
+                    if method == "getUpdates":
+                        return {
+                            "ok": True,
+                            "result": [
+                                {"update_id": 50, "message": {"message_id": 20, "from": {"id": 1001}, "chat": {"id": 5001}, "text": "/status"}},
+                                {"update_id": 51, "message": {"message_id": 21, "from": {"id": 1001}, "chat": {"id": 5001}, "text": "/status"}},
+                            ],
+                        }
+                    if payload.get("chat_id") == "5001" and len(sent) < 999:
+                        raise RuntimeError("transient send failure")
+                    return {"ok": True}
+
+                failing_bot = TelegramBotAdapter(gateway, http_call=fake_failing_poll)
+                next_off2, processed2 = failing_bot.poll_once(offset=43, poll_timeout=1)
+                self.assertEqual(next_off2, 52)
+                self.assertEqual(processed2, 0)
             finally:
                 store.close()
 
