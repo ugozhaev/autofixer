@@ -88,6 +88,14 @@ export default class AutofixerPanel extends View {
     });
   }
 
+  statusColor(t, status) {
+    const s = String(status || "").toLowerCase();
+    if (["running", "working", "in_progress", "queued", "pending"].includes(s)) return t.working;
+    if (["failed", "error", "rejected", "cancelled", "timed_out", "blocked"].includes(s)) return t.blocked;
+    if (["completed", "published", "succeeded", "done", "merged", "ok"].includes(s)) return t.done;
+    return t.muted;
+  }
+
   render(cx) {
     const t = theme();
     const paused = Boolean(this.status?.budgets?.global_paused);
@@ -97,138 +105,377 @@ export default class AutofixerPanel extends View {
     const btn = (id, label, onClick, danger = false) =>
       div()
         .id(id)
-        .px(8)
+        .flex_none()
+        .px(9)
         .py(4)
-        .rounded(5)
+        .rounded(6)
         .bg(danger ? t.blocked : t.raised)
         .border_1()
-        .border_color(t.border)
+        .border_color(danger ? t.blocked : t.border)
         .text_size(11.5)
+        .font_medium()
         .text_color(t.foreground)
+        .hover((s) => s.bg(danger ? t.blocked : t.hover))
+        .cursor_pointer()
         .on_click(onClick)
         .child(label);
 
+    const sectionTitle = (label, count) =>
+      h_flex()
+        .w_full()
+        .min_w(0)
+        .items_center()
+        .gap(6)
+        .child(div().text_size(11).font_medium().text_color(t.dim).child(label))
+        .child(div().text_size(10.5).text_color(t.muted).child(String(count)));
+
     return v_flex()
+      .id("autofixer-panel")
       .size_full()
-      .p(12)
-      .gap(10)
+      .min_h(0)
+      .overflow_hidden()
       .bg(t.background)
       .text_color(t.foreground)
       .child(
-        h_flex()
+        v_flex()
+          .flex_none()
+          .w_full()
+          .min_w(0)
           .gap(8)
-          .items_center()
-          .child(div().text_size(14).child(`Autofixer · ${paused ? "PAUSED" : "ACTIVE"} · $${cost}`))
-          .child(div().flex_1())
+          .px(12)
+          .pt(10)
+          .pb(10)
+          .border_b_1()
+          .border_color(t.border)
           .child(
-            btn("af-refresh", this.loading ? "..." : "Refresh", (_ev, clickCx) => {
-              this._actionTask = clickCx.spawn(async (taskCx) => {
-                await this.refresh(taskCx);
-              });
-            })
+            h_flex()
+              .w_full()
+              .min_w(0)
+              .items_center()
+              .gap(6)
+              .child(div().size(8).rounded_full().flex_none().bg(paused ? t.blocked : t.done))
+              .child(div().min_w(0).truncate().text_size(13.5).font_semibold().child("Autofixer"))
+              .child(
+                div()
+                  .flex_none()
+                  .px(6)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(paused ? t.blocked : t.border)
+                  .text_size(10)
+                  .font_medium()
+                  .text_color(paused ? t.blocked : t.done)
+                  .child(paused ? "PAUSED" : "ACTIVE")
+              )
+              .child(div().flex_1().min_w(0))
+              .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`$${cost}`))
           )
-          .child(btn("af-poll", "Poll", (_ev, clickCx) => this.triggerAction(clickCx, "/api/v1/control/poll")))
           .child(
-            btn(
-              "af-toggle-pause",
-              paused ? "Resume" : "Pause",
-              (_ev, clickCx) =>
-                this.triggerAction(
-                  clickCx,
-                  paused ? "/api/v1/control/resume" : "/api/v1/control/pause",
-                  { reason: "herdr" }
-                ),
-              !paused
-            )
+            h_flex()
+              .w_full()
+              .min_w(0)
+              .gap(6)
+              .items_center()
+              .child(
+                btn("af-refresh", this.loading ? "..." : "Refresh", (_ev, clickCx) => {
+                  this._actionTask = clickCx.spawn(async (taskCx) => {
+                    await this.refresh(taskCx);
+                  });
+                })
+              )
+              .child(btn("af-poll", "Poll", (_ev, clickCx) => this.triggerAction(clickCx, "/api/v1/control/poll")))
+              .child(div().flex_1().min_w(0))
+              .child(
+                btn(
+                  "af-toggle-pause",
+                  paused ? "Resume" : "Pause",
+                  (_ev, clickCx) =>
+                    this.triggerAction(
+                      clickCx,
+                      paused ? "/api/v1/control/resume" : "/api/v1/control/pause",
+                      { reason: "herdr" }
+                    ),
+                  !paused
+                )
+              )
           )
       )
       .when(Boolean(this.error), (el) =>
-        el.child(div().text_size(11.5).text_color(t.blocked).child(`Error: ${this.error}`))
+        el.child(
+          div()
+            .flex_none()
+            .mx(12)
+            .mt(8)
+            .px(8)
+            .py(6)
+            .rounded(6)
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.blocked)
+            .min_w(0)
+            .whitespace_normal()
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(`Error: ${this.error}`)
+        )
       )
       .child(
         v_flex()
-          .gap(4)
-          .child(div().text_size(11).text_color(t.muted).child(`Projects (${projects.length})`))
-          .children(
-            projects.map((p) =>
-              h_flex()
-                .gap(8)
-                .px(8)
-                .py(5)
-                .rounded(5)
-                .bg(t.raised)
-                .child(div().text_size(12).child(`${p.id} [${p.tracker_type}]`))
-                .child(div().text_size(11).text_color(t.muted).child(p.repos.join(", ")))
-                .child(div().flex_1())
-                .child(div().text_size(11).text_color(p.paused ? t.blocked : t.muted).child(p.paused ? "paused" : "ok"))
-            )
+          .id("af-scroll")
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .px(12)
+          .py(10)
+          .gap(12)
+          .overflow_y_scrollbar()
+          .mode("hover")
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .flex_none()
+              .gap(5)
+              .child(sectionTitle("Projects", projects.length))
+              .when(projects.length === 0, (el) =>
+                el.child(div().px(2).text_size(11).text_color(t.dim).child("No projects configured"))
+              )
+              .children(
+                projects.map((p) => {
+                  const reposText = (p.repos || []).join(", ");
+                  return v_flex()
+                    .w_full()
+                    .min_w(0)
+                    .gap(3)
+                    .px(8)
+                    .py(6)
+                    .rounded(6)
+                    .bg(t.raised)
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .min_w(0)
+                        .items_center()
+                        .gap(6)
+                        .child(div().size(6).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .text_size(12)
+                            .font_medium()
+                            .tooltip(p.id)
+                            .child(p.id)
+                        )
+                        .child(
+                          div()
+                            .flex_none()
+                            .px(5)
+                            .py(1)
+                            .rounded(4)
+                            .bg(t.hover)
+                            .text_size(10)
+                            .text_color(t.dim)
+                            .child(p.tracker_type)
+                        )
+                        .child(
+                          div()
+                            .flex_none()
+                            .text_size(10.5)
+                            .text_color(p.paused ? t.blocked : t.done)
+                            .child(p.paused ? "paused" : "ok")
+                        )
+                    )
+                    .when(Boolean(reposText), (el) =>
+                      el.child(
+                        div()
+                          .w_full()
+                          .min_w(0)
+                          .pl(12)
+                          .whitespace_normal()
+                          .text_size(10.5)
+                          .text_color(t.dim)
+                          .child(reposText)
+                      )
+                    );
+                })
+              )
           )
-      )
-      .child(
-        v_flex()
-          .gap(4)
-          .child(div().text_size(11).text_color(t.muted).child(`Recent Runs (${this.runs.length})`))
-          .children(
-            this.runs.slice(0, 6).map((r) =>
-              h_flex()
-                .gap(8)
-                .px(8)
-                .py(4)
-                .rounded(5)
-                .bg(t.raised)
-                .child(div().text_size(11.5).child(`${r.project_id}/${r.task_key}`))
-                .child(div().text_size(11).text_color(t.muted).child(`[${r.status}]`))
-                .child(div().flex_1())
-                .child(div().text_size(11).text_color(t.muted).child(r.branch || `$${Number(r.cost_usd || 0).toFixed(2)}`))
-            )
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .flex_none()
+              .gap(5)
+              .child(sectionTitle("Recent Runs", this.runs.length))
+              .when(this.runs.length === 0, (el) =>
+                el.child(div().px(2).text_size(11).text_color(t.dim).child("No runs yet"))
+              )
+              .children(
+                this.runs.slice(0, 8).map((r) => {
+                  const runLabel = `${r.project_id}/${r.task_key}`;
+                  const runColor = this.statusColor(t, r.status);
+                  const runCost = `$${Number(r.cost_usd || 0).toFixed(2)}`;
+                  return v_flex()
+                    .w_full()
+                    .min_w(0)
+                    .gap(2)
+                    .px(8)
+                    .py(5)
+                    .rounded(6)
+                    .bg(t.raised)
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .min_w(0)
+                        .items_center()
+                        .gap(6)
+                        .child(div().size(6).rounded_full().flex_none().bg(runColor))
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .text_size(11.5)
+                            .tooltip(runLabel)
+                            .child(runLabel)
+                        )
+                        .child(div().flex_none().text_size(10.5).text_color(runColor).child(r.status || "-"))
+                        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(runCost))
+                    )
+                    .when(Boolean(r.branch), (el) =>
+                      el.child(
+                        div()
+                          .w_full()
+                          .min_w(0)
+                          .pl(12)
+                          .truncate()
+                          .text_size(10)
+                          .text_color(t.dim)
+                          .tooltip(r.branch)
+                          .child(r.branch)
+                      )
+                    )
+                    .when(Boolean(r.human_summary), (el) =>
+                      el.child(
+                        div()
+                          .w_full()
+                          .min_w(0)
+                          .pl(12)
+                          .whitespace_normal()
+                          .text_size(10.5)
+                          .text_color(t.muted)
+                          .child(r.human_summary)
+                      )
+                    );
+                })
+              )
           )
-      )
-      .child(
-        v_flex()
-          .gap(4)
-          .child(div().text_size(11).text_color(t.muted).child(`Recent Events (${this.events.length})`))
-          .children(
-            this.events.slice(0, 6).map((e) =>
-              div()
-                .px(8)
-                .py(3)
-                .rounded(4)
-                .bg(t.raised)
-                .text_size(10.5)
-                .text_color(t.muted)
-                .child(`${(e.occurred_at || "").slice(11, 19)} [${e.task_key || e.project_id || "-"}] ${e.stage}:${e.state}`)
-            )
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .flex_none()
+              .gap(5)
+              .child(sectionTitle("Recent Events", this.events.length))
+              .when(this.events.length === 0, (el) =>
+                el.child(div().px(2).text_size(11).text_color(t.dim).child("No events yet"))
+              )
+              .children(
+                this.events.slice(0, 8).map((e) => {
+                  const timeStr = (e.occurred_at || "").slice(11, 19);
+                  const target = e.task_key || e.project_id || "-";
+                  const msg = `[${target}] ${e.stage}:${e.state}`;
+                  const evColor = this.statusColor(t, e.state);
+                  return h_flex()
+                    .w_full()
+                    .min_w(0)
+                    .items_center()
+                    .gap(6)
+                    .px(8)
+                    .py(4)
+                    .rounded(5)
+                    .bg(t.raised)
+                    .child(div().flex_none().text_size(10).text_color(t.dim).child(timeStr))
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .text_size(10.5)
+                        .text_color(evColor === t.done ? t.muted : evColor)
+                        .tooltip(`${timeStr} ${msg}`)
+                        .child(msg)
+                    );
+                })
+              )
           )
-      )
-      .child(
-        v_flex()
-          .gap(4)
-          .child(div().text_size(11).text_color(t.muted).child(`Pending Approvals (${this.approvals.length})`))
-          .children(
-            this.approvals.map((ap) =>
-              h_flex()
-                .gap(6)
-                .items_center()
-                .px(8)
-                .py(5)
-                .rounded(5)
-                .bg(t.raised)
-                .child(div().text_size(12).child(`${ap.project_id}: ${ap.kind}`))
-                .child(div().flex_1())
-                .child(
-                  btn(`ap-ok-${ap.approval_id}`, "Approve", (_ev, clickCx) =>
-                    this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/approve`)
-                  )
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .flex_none()
+              .gap(5)
+              .child(sectionTitle("Pending Approvals", this.approvals.length))
+              .when(this.approvals.length === 0, (el) =>
+                el.child(div().px(2).text_size(11).text_color(t.dim).child("No pending approvals"))
+              )
+              .children(
+                this.approvals.map((ap) =>
+                  v_flex()
+                    .w_full()
+                    .min_w(0)
+                    .gap(6)
+                    .px(8)
+                    .py(6)
+                    .rounded(6)
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                      div()
+                        .w_full()
+                        .min_w(0)
+                        .whitespace_normal()
+                        .text_size(11.5)
+                        .font_medium()
+                        .child(`${ap.project_id}${ap.task_key ? ` · ${ap.task_key}` : ""} (${ap.kind})`)
+                    )
+                    .when(Boolean(ap.human_summary), (el) =>
+                      el.child(
+                        div()
+                          .w_full()
+                          .min_w(0)
+                          .whitespace_normal()
+                          .text_size(10.5)
+                          .text_color(t.muted)
+                          .child(ap.human_summary)
+                      )
+                    )
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .gap(6)
+                        .justify_end()
+                        .child(
+                          btn(`ap-ok-${ap.approval_id}`, "Approve", (_ev, clickCx) =>
+                            this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/approve`)
+                          )
+                        )
+                        .child(
+                          btn(
+                            `ap-no-${ap.approval_id}`,
+                            "Reject",
+                            (_ev, clickCx) => this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/reject`),
+                            true
+                          )
+                        )
+                    )
                 )
-                .child(
-                  btn(
-                    `ap-no-${ap.approval_id}`,
-                    "Reject",
-                    (_ev, clickCx) => this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/reject`),
-                    true
-                  )
-                )
-            )
+              )
           )
       );
   }

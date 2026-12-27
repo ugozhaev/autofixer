@@ -45,16 +45,28 @@
     runsBox.innerHTML = runsData.runs.length ? "" : "No runs yet";
     for (const run of runsData.runs) {
       const div = document.createElement("div");
-      div.className = "item";
+      div.className = "item item-col";
+      const header = document.createElement("div");
+      header.className = "item-head";
+      const title = document.createElement("span");
       const cost = typeof run.cost_usd === "number" ? ` $${run.cost_usd.toFixed(3)}` : "";
-      div.innerHTML = `<span><strong>${run.project_id}/${run.task_key}</strong> [${run.status}]${cost} ${run.branch || ""}</span>`;
+      const strong = document.createElement("strong");
+      strong.textContent = `${run.project_id}/${run.task_key}`;
+      title.append(strong, document.createTextNode(` [${run.status}]${cost}${run.branch ? " · " + run.branch : ""}`));
       const btn = document.createElement("button");
       btn.textContent = "Diff";
       btn.onclick = async () => {
         const diff = await api(`/api/v1/runs/${encodeURIComponent(run.run_id)}/diff`);
         $("diffBox").textContent = diff.diff || "(no diff recorded)";
       };
-      div.appendChild(btn);
+      header.append(title, btn);
+      div.appendChild(header);
+      if (run.human_summary) {
+        const summary = document.createElement("div");
+        summary.className = "summary";
+        summary.textContent = run.human_summary;
+        div.appendChild(summary);
+      }
       runsBox.appendChild(div);
     }
 
@@ -62,8 +74,14 @@
     apBox.innerHTML = approvalsData.approvals.length ? "" : "None";
     for (const ap of approvalsData.approvals) {
       const div = document.createElement("div");
-      div.className = "item";
-      div.innerHTML = `<span>${ap.project_id}: ${ap.kind} (${ap.approval_id.slice(0, 8)})</span>`;
+      div.className = "item item-col";
+      const header = document.createElement("div");
+      header.className = "item-head";
+      const title = document.createElement("strong");
+      const tk = ap.task_key ? ` · ${ap.task_key}` : "";
+      title.textContent = `${ap.project_id}${tk} (${ap.kind})`;
+      const actions = document.createElement("div");
+      actions.className = "row";
       const ok = document.createElement("button");
       ok.textContent = "Approve";
       ok.onclick = async () => { await api(`/api/v1/approvals/${ap.approval_id}/approve`, "POST", {}); await refresh(); };
@@ -71,7 +89,15 @@
       no.className = "danger";
       no.textContent = "Reject";
       no.onclick = async () => { await api(`/api/v1/approvals/${ap.approval_id}/reject`, "POST", {}); await refresh(); };
-      div.append(ok, no);
+      actions.append(ok, no);
+      header.append(title, actions);
+      div.appendChild(header);
+      if (ap.human_summary) {
+        const summary = document.createElement("div");
+        summary.className = "summary";
+        summary.textContent = ap.human_summary;
+        div.appendChild(summary);
+      }
       apBox.appendChild(div);
     }
 

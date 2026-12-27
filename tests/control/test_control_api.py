@@ -76,15 +76,43 @@ class TestControlApi(unittest.TestCase):
                 self.assertEqual(st2, 200)
                 self.assertEqual(r1["idea"]["idea_id"], r2["idea"]["idea_id"])
 
-                # Control token can pause & approve idempotently
-                store.upsert_run(run_id="r1", project_id="p1", board_id="b1", task_key="P-1", task_version=1, status="awaiting_approval")
-                store.create_approval("ap-1", "r1", "p1", "feature_plan", {"plan": "do X"})
+                # Control token can pause & approve idempotently; list_approvals/list_runs include human_summary
+                resumed_tickets: list[tuple[str, str, str]] = []
+                service.approval_resume_handler = lambda pid, tk, kind: (
+                    resumed_tickets.append((pid, tk, kind))
+                    or {"resumed": True, "task_key": tk, "moved_to": "TO DO"}
+                )
+                store.upsert_run(run_id="r1", project_id="p1", board_id="b1", task_key="P-1", task_version=1, status="awaiting_approval", summary="Plan ready")
+                store.create_approval(
+                    "ap-1",
+                    "r1",
+                    "p1",
+                    "feature_plan",
+                    {
+                        "task_key": "P-1",
+                        "task_title": "Improve chart contrast",
+                        "analysis": {"cause": "Bars are too faint on dark background."},
+                        "plan": {"plan": "Increase bar fill contrast.", "paths": ["web/chart.php"]},
+                    },
+                )
+                st_list, ap_list = self._req(f"{base}/api/v1/approvals?status=pending", token="t-read")
+                self.assertEqual(st_list, 200)
+                self.assertEqual(ap_list["approvals"][0]["task_key"], "P-1")
+                self.assertIn("Improve chart contrast", ap_list["approvals"][0]["human_summary"])
+                self.assertIn("Затронет файлов: 1", ap_list["approvals"][0]["human_summary"])
+
+                st_runs, runs_list = self._req(f"{base}/api/v1/runs?limit=5", token="t-read")
+                self.assertEqual(st_runs, 200)
+                self.assertTrue(runs_list["runs"][0]["human_summary"])
+
                 st_ap1, ap1 = self._req(f"{base}/api/v1/approvals/ap-1/approve", method="POST", token="t-ctrl", body={}, idem="ap-idem")
                 st_ap2, ap2 = self._req(f"{base}/api/v1/approvals/ap-1/approve", method="POST", token="t-ctrl", body={}, idem="ap-idem")
                 self.assertEqual(st_ap1, 200)
                 self.assertEqual(st_ap2, 200)
                 self.assertEqual(ap1["approval"]["status"], "approved")
                 self.assertEqual(ap2["approval"]["status"], "approved")
+                self.assertEqual(ap1["resumed_ticket"]["moved_to"], "TO DO")
+                self.assertEqual(resumed_tickets, [("p1", "P-1", "feature_plan")])
 
                 # Approving mcp_capability_needed creates a follow-up MCP extension ticket via intake_handler
                 created_followups: list[tuple[str, str, str]] = []

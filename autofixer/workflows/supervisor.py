@@ -10,6 +10,7 @@ from uuid import uuid4
 from ..core.budgets import BudgetManager
 from ..core.models import ProjectProfile
 from ..core.security import redact_text
+from ..core.summary import format_approval_summary, format_run_summary
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
@@ -66,6 +67,7 @@ class SupervisorEngine:
         trackers_by_board: dict[str, TrackerAdapter],
         intake_handler: Callable[..., dict[str, Any]] | None = None,
         notify_fn: Callable[[str], None] | None = None,
+        notify_approval_fn: Callable[[str, str], None] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -74,6 +76,7 @@ class SupervisorEngine:
         self.trackers_by_board = trackers_by_board
         self.intake_handler = intake_handler
         self.notify_fn = notify_fn
+        self.notify_approval_fn = notify_approval_fn
 
     def _invoke_intake(
         self,
@@ -94,12 +97,15 @@ class SupervisorEngine:
             kwargs["idempotency_key"] = idempotency_key
         return self.intake_handler("supervisor", "supervisor", project_id, text, **kwargs)
 
-    def _notify_once(self, flag_key: str, message: str, *, apply: bool) -> bool:
+    def _notify_once(self, flag_key: str, message: str, *, apply: bool, approval_id: str = "") -> bool:
         if self.store.get_flag(flag_key) is not None:
             return False
         if apply:
-            if self.notify_fn is not None:
-                self.notify_fn(redact_text(message))
+            clean = redact_text(message)
+            if approval_id and self.notify_approval_fn is not None:
+                self.notify_approval_fn(approval_id, clean)
+            elif self.notify_fn is not None:
+                self.notify_fn(clean)
             self.store.set_flag(flag_key, "1")
         return True
 
@@ -399,13 +405,13 @@ class SupervisorEngine:
             flag = f"supervisor:notified:approval:{ap_id}"
             payload = ap.get("payload") or {}
             tk = str(payload.get("task_key") or ap.get("run_id", "")[:8])
+            human = format_approval_summary(ap)
             msg = (
-                f"[Autofixer · Одобрение] {ap['project_id']} · {tk} ({ap['kind']})\n"
-                f"ID: {ap_id}\n"
-                f"Подтвердить: /approve {ap_id}\n"
-                f"Отклонить: /reject {ap_id}"
+                f"[Autofixer · Нужен аппрув] {ap['project_id']} · {tk}\n"
+                f"{human}\n"
+                f"Команды: /approve {ap_id} | /reject {ap_id}"
             )
-            if self._notify_once(flag, msg, apply=apply):
+            if self._notify_once(flag, msg, apply=apply, approval_id=ap_id):
                 report["notifications"].append({"type": "approval", "id": ap_id, "project_id": ap["project_id"], "task_key": tk})
 
         for run in self.store.list_runs(limit=30):
@@ -413,10 +419,11 @@ class SupervisorEngine:
                 continue
             rid = str(run["run_id"])
             flag = f"supervisor:notified:published:{rid}"
+            human = format_run_summary(run)
             msg = (
                 f"[Autofixer · Готова ветка] {run['project_id']} · {run['task_key']}\n"
-                f"Ветка: {run['branch']}\n"
-                f"{str(run.get('summary') or '')[:240]}"
+                f"{human}\n"
+                f"Ветка: {run['branch']}"
             )
             if self._notify_once(flag, msg, apply=apply):
                 report["notifications"].append({"type": "published", "run_id": rid, "project_id": run["project_id"], "task_key": run["task_key"], "branch": run["branch"]})

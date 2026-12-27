@@ -13,6 +13,7 @@ from ..core.models import (
 )
 from ..core.receipts import ReceiptStore, task_fingerprint
 from ..core.security import contains_sensitive, redact_text
+from ..core.summary import build_published_summary
 from ..llm.router import ModelRouter
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
@@ -137,6 +138,19 @@ class WorkflowEngine:
         total_tokens = 0
         total_cost = 0.0
         history: list[dict[str, Any]] = []
+        prior_approved = {
+            str(a.get("kind") or ""): a
+            for a in self.store.list_approvals(status="approved")
+            if a.get("project_id") == profile.id
+            and isinstance(a.get("payload"), dict)
+            and a["payload"].get("task_key") == task.key
+        }
+        if approved_plan is None and "feature_plan" in prior_approved:
+            ap_payload = prior_approved["feature_plan"].get("payload") or {}
+            if isinstance(ap_payload.get("analysis"), dict) and isinstance(ap_payload.get("plan"), dict):
+                approved_plan = {"analysis": ap_payload["analysis"], "plan": ap_payload["plan"]}
+        risk_approved = (approved_plan is not None) or ("risk_path" in prior_approved)
+        audit_approved = (approved_plan is not None) or ("audit_confirm" in prior_approved)
 
         try:
             with self.budgets.acquire_slot(profile.id, profile.max_concurrency):
@@ -155,7 +169,7 @@ class WorkflowEngine:
                             else complexity
                         )
 
-                    run_audit = self.auditor is not None and profile.backlog.audit_required and approved_plan is None
+                    run_audit = self.auditor is not None and profile.backlog.audit_required and not audit_approved
                     if run_audit and profile.models.agentic_executor and not is_backlog:
                         from ..vcs.git_audit import collect_git_evidence
                         git_pre = collect_git_evidence(profile, task, ws.bases)
@@ -211,7 +225,11 @@ class WorkflowEngine:
                                 run_id,
                                 profile.id,
                                 "audit_confirm",
-                                {"task_key": task.key, "audit": audit_report.to_dict()},
+                                {
+                                    "task_key": task.key,
+                                    "task_title": redact_text(task.title),
+                                    "audit": audit_report.to_dict(),
+                                },
                             )
                             self.store.upsert_run(
                                 run_id=run_id, project_id=profile.id, board_id=task.board_id,
@@ -233,7 +251,7 @@ class WorkflowEngine:
 
                     explored_qpaths = [f"{a}/{rel}" for a, fs in files_by_repo.items() for rel in fs]
                     risk_hits = find_risk_paths(profile, explored_qpaths)
-                    if risk_hits and approved_plan is None and work_type != "research":
+                    if risk_hits and not risk_approved and work_type != "research":
                         approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/risk_path"))
                         summary = f"Sensitive paths require approval: {', '.join(risk_hits)}"
                         self.store.create_approval(
@@ -241,7 +259,11 @@ class WorkflowEngine:
                             run_id,
                             profile.id,
                             "risk_path",
-                            {"task_key": task.key, "risk_paths": list(risk_hits)},
+                            {
+                                "task_key": task.key,
+                                "task_title": redact_text(task.title),
+                                "risk_paths": list(risk_hits),
+                            },
                         )
                         self.journal.emit(
                             run_id, "risk_gate", "paused", {"approval_id": approval_id, "risk_paths": list(risk_hits)},
@@ -296,7 +318,12 @@ class WorkflowEngine:
                             run_id,
                             profile.id,
                             "feature_plan",
-                            {"analysis": analysis, "plan": plan, "task_key": task.key},
+                            {
+                                "analysis": analysis,
+                                "plan": plan,
+                                "task_key": task.key,
+                                "task_title": redact_text(task.title),
+                            },
                         )
                         self.journal.emit(
                             run_id, "feature_plan", "paused", {"approval_id": approval_id, "paths": plan["paths"]},
@@ -356,6 +383,7 @@ class WorkflowEngine:
                                 "mcp_capability_needed",
                                 {
                                     "task_key": task.key,
+                                    "task_title": redact_text(task.title),
                                     "missing_mcp_capabilities": list(exc.capabilities),
                                     "summary": exc.summary,
                                     "model": exc.model,
@@ -445,6 +473,7 @@ class WorkflowEngine:
                                     "mcp_capability_needed",
                                     {
                                         "task_key": task.key,
+                                        "task_title": redact_text(task.title),
                                         "missing_mcp_capabilities": list(exc.capabilities),
                                         "summary": exc.summary,
                                         "model": exc.model,
@@ -503,7 +532,7 @@ class WorkflowEngine:
                                 project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                             )
                             agent_risk_hits = find_risk_paths(profile, changed_qpaths)
-                            if agent_risk_hits and approved_plan is None:
+                            if agent_risk_hits and not risk_approved:
                                 approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/risk_path"))
                                 summary = f"Sensitive paths require approval: {', '.join(agent_risk_hits)}"
                                 self.store.create_approval(
@@ -511,7 +540,13 @@ class WorkflowEngine:
                                     run_id,
                                     profile.id,
                                     "risk_path",
-                                    {"task_key": task.key, "risk_paths": list(agent_risk_hits)},
+                                    {
+                                        "task_key": task.key,
+                                        "task_title": redact_text(task.title),
+                                        "risk_paths": list(agent_risk_hits),
+                                        "cause": redact_text(str(agent_meta.get("cause", "")))[:300],
+                                        "summary": redact_text(str(agent_meta.get("summary", "")))[:400],
+                                    },
                                 )
                                 self.journal.emit(
                                     run_id, "risk_gate", "paused", {"approval_id": approval_id, "risk_paths": list(agent_risk_hits)},
@@ -667,7 +702,26 @@ class WorkflowEngine:
                             {"branch": pub.branch, "commits": pub.commits, "pr_urls": pr_urls},
                             project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                         )
-                        summary = f"Published {pub.branch} across {len(pub.commits)} repo(s) after {attempt} attempt(s)"
+                        cause_txt = (
+                            str(agent_meta.get("cause", ""))
+                            if profile.models.agentic_executor
+                            else str(analysis.get("cause", ""))
+                        )
+                        fix_txt = (
+                            str(agent_meta.get("summary", ""))
+                            if profile.models.agentic_executor
+                            else str(plan.get("plan", ""))
+                        )
+                        changed_count = sum(len(m) for m in patch.files_by_repo.values())
+                        summary = build_published_summary(
+                            task_title=task.title,
+                            cause=cause_txt,
+                            fix_summary=fix_txt,
+                            review_summary=review.summary,
+                            branch=pub.branch,
+                            repo_count=len(pub.commits),
+                            file_count=changed_count,
+                        )
                         self.store.upsert_run(
                             run_id=run_id, project_id=profile.id, board_id=task.board_id,
                             task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,

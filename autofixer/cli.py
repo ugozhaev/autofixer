@@ -649,6 +649,26 @@ def main(argv: list[str] | None = None) -> int:
                 items.append(refill_active_sprint(p, adapter, budgets, dry_run=dry_run))
         return {"ok": True, "action": action, "items": items}
 
+    def approval_resume_handler(project_id: str, task_key: str, kind: str) -> dict[str, Any]:
+        prof = {p.id: p for p in profiles}.get(project_id)
+        if prof is None:
+            return {"resumed": False, "reason": f"unknown project {project_id}"}
+        adapter = unique_trackers.get(prof.tracker.board_id)
+        if adapter is None:
+            return {"resumed": False, "reason": "tracker not available"}
+        task = adapter.get_task(task_key)
+        adapter.post_comment(
+            task.key,
+            f"Одобрено ({kind}) — возвращено в колонку «{prof.tracker.todo}» для продолжения работы.",
+            idempotency_key=f"autofixer-{task.key}-{kind}-approved-resume-comment",
+        )
+        adapter.transition(
+            task,
+            prof.tracker.todo,
+            idempotency_key=f"autofixer-{task.key}-{kind}-approved-resume",
+        )
+        return {"resumed": True, "task_key": task.key, "moved_to": prof.tracker.todo}
+
     receipt_stores = {p.id: ReceiptStore(sdir / "receipts" / f"{p.id}.json") for p in profiles}
     service = ControlService(
         store=store,
@@ -659,6 +679,7 @@ def main(argv: list[str] | None = None) -> int:
         intake_handler=intake_handler,
         poll_handler=poll_readonly,
         sprint_handler=sprint_handler,
+        approval_resume_handler=approval_resume_handler,
     )
 
     try:
@@ -864,6 +885,7 @@ def main(argv: list[str] | None = None) -> int:
             if not profiles:
                 parser.error("provide --profile or --profiles-dir")
             notify_fn = None
+            notify_approval_fn = None
             bot_token = os.environ.get("AUTOFIXER_TELEGRAM_BOT_TOKEN", "").strip()
             allowed_raw = os.environ.get("AUTOFIXER_TELEGRAM_ALLOWED_USERS", "").strip()
             chat_ids = [x.strip() for x in allowed_raw.split(",") if x.strip()]
@@ -876,7 +898,20 @@ def main(argv: list[str] | None = None) -> int:
                 def _notify(msg: str) -> None:
                     tg_client.send_message(admin_chat, msg)
 
+                def _notify_approval(ap_id: str, msg: str) -> None:
+                    tg_client.send_message(
+                        admin_chat,
+                        msg,
+                        reply_markup={
+                            "inline_keyboard": [[
+                                {"text": "✅ Одобрить", "callback_data": f"approve:{ap_id}"},
+                                {"text": "❌ Отклонить", "callback_data": f"reject:{ap_id}"},
+                            ]]
+                        },
+                    )
+
                 notify_fn = _notify
+                notify_approval_fn = _notify_approval
             sup = SupervisorEngine(
                 store=store,
                 journal=journal,
@@ -885,6 +920,7 @@ def main(argv: list[str] | None = None) -> int:
                 trackers_by_board=unique_trackers,
                 intake_handler=intake_handler,
                 notify_fn=notify_fn,
+                notify_approval_fn=notify_approval_fn,
             )
             res = sup.sweep(
                 apply=bool(args.apply),

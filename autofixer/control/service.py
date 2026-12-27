@@ -8,6 +8,7 @@ from ..core.budgets import BudgetManager
 from ..core.models import ProjectProfile
 from ..core.receipts import ReceiptStore
 from ..core.security import redact_text
+from ..core.summary import format_approval_summary, format_run_summary
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 
@@ -43,6 +44,7 @@ class ControlService:
         intake_handler: Callable[..., dict[str, Any]] | None = None,
         poll_handler: Callable[[], dict[str, Any]] | None = None,
         sprint_handler: Callable[[str, str, bool], dict[str, Any]] | None = None,
+        approval_resume_handler: Callable[[str, str, str], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -52,6 +54,7 @@ class ControlService:
         self.intake_handler = intake_handler
         self.poll_handler = poll_handler
         self.sprint_handler = sprint_handler
+        self.approval_resume_handler = approval_resume_handler
 
     @staticmethod
     def _require_scope(auth: AuthContext, required: TokenScope) -> None:
@@ -132,6 +135,7 @@ class ControlService:
         runs = self.store.list_runs(project_id=project_id, status=status, limit=min(max(1, limit), 200))
         for item in runs:
             item.pop("diff_text", None)
+            item["human_summary"] = format_run_summary(item)
         return runs
 
     def get_run(self, auth: AuthContext, run_id: str) -> dict[str, Any]:
@@ -151,7 +155,14 @@ class ControlService:
 
     def list_approvals(self, auth: AuthContext, *, status: str | None = "pending") -> list[dict[str, Any]]:
         self._require_scope(auth, "read")
-        return self.store.list_approvals(status=status)
+        items = self.store.list_approvals(status=status)
+        for ap in items:
+            raw_payload = ap.get("payload")
+            payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+            ap["task_key"] = str(payload.get("task_key") or "")
+            ap["task_title"] = redact_text(str(payload.get("task_title") or ""))
+            ap["human_summary"] = format_approval_summary(ap)
+        return items
 
     def list_ideas(self, auth: AuthContext, *, limit: int = 50) -> list[dict[str, Any]]:
         self._require_scope(auth, "read")
@@ -349,6 +360,24 @@ class ControlService:
                     **kwargs,
                 )
 
+            resumed: dict[str, Any] = {}
+            if (
+                decision == "approved"
+                and existing.get("kind") in ("feature_plan", "risk_path", "audit_confirm")
+                and self.approval_resume_handler is not None
+            ):
+                payload = existing.get("payload") or {}
+                tk = str(payload.get("task_key") or "").strip()
+                if tk:
+                    try:
+                        resumed = self.approval_resume_handler(
+                            str(updated["project_id"]),
+                            tk,
+                            str(existing.get("kind") or ""),
+                        )
+                    except Exception as exc:
+                        resumed = {"error": redact_text(str(exc))}
+
             run = self.store.get_run(updated["run_id"])
             if run is not None:
                 ticket_note = f" (follow-up {followup['ticket_key']})" if followup.get("ticket_key") else ""
@@ -372,6 +401,7 @@ class ControlService:
                     "run_id": updated["run_id"],
                     "actor": auth.actor,
                     **({"followup_ticket": followup["ticket_key"]} if followup.get("ticket_key") else {}),
+                    **({"resumed_ticket": resumed} if resumed else {}),
                 },
                 project_id=updated["project_id"],
                 run_id=updated["run_id"],
@@ -381,6 +411,8 @@ class ControlService:
                 result["followup_ticket"] = followup["ticket_key"]
                 if followup.get("ticket_url"):
                     result["followup_ticket_url"] = followup["ticket_url"]
+            if resumed:
+                result["resumed_ticket"] = resumed
             return result
 
         return self._run_idempotent(f"approval:{approval_id}:{decision}", idempotency_key, _do)

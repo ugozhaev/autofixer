@@ -51,10 +51,19 @@ class TelegramBotAdapter:
         with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def send_message(self, chat_id: str, text: str, *, reply_to_message_id: str = "") -> dict[str, Any]:
+    def send_message(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        reply_to_message_id: str = "",
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
         if reply_to_message_id and reply_to_message_id.isdigit():
             payload["reply_to_message_id"] = int(reply_to_message_id)
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         return self._call_api("sendMessage", payload)
 
     def get_me(self) -> dict[str, Any]:
@@ -92,6 +101,21 @@ class TelegramBotAdapter:
             if out is not None:
                 logger.info("Handled callback chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
                 self._call_api("answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": out.text[:180]})
+                cb_msg = cb.get("message") or {}
+                if cb_msg.get("message_id") is not None and msg.chat_id:
+                    try:
+                        self._call_api(
+                            "editMessageReplyMarkup",
+                            {
+                                "chat_id": msg.chat_id,
+                                "message_id": cb_msg["message_id"],
+                                "reply_markup": {"inline_keyboard": []},
+                            },
+                        )
+                    except Exception:
+                        pass
+                if msg.chat_id:
+                    self.send_message(msg.chat_id, out.text)
                 return out.text
             return None
 
