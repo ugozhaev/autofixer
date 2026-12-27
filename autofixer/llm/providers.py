@@ -8,6 +8,7 @@ import tempfile
 import time
 from typing import Any, Callable, Protocol
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -84,7 +85,27 @@ def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "$") -> 
             raise ValueError(f"{path}: expected number")
 
 
-def _proxy_opener() -> urllib.request.OpenerDirector:
+def _matches_no_proxy(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    for item in raw.split(","):
+        pat = item.strip().lower()
+        if not pat:
+            continue
+        if pat == "*":
+            return True
+        if pat.startswith(".") and (host == pat[1:] or host.endswith(pat)):
+            return True
+        if host == pat or host.endswith("." + pat):
+            return True
+    return False
+
+
+def _proxy_opener(url: str = "") -> urllib.request.OpenerDirector:
+    if url and _matches_no_proxy(url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
     proxies: dict[str, str] = {}
     for scheme in ("http", "https"):
         val = os.environ.get(f"{scheme.upper()}_PROXY") or os.environ.get(f"{scheme}_proxy") or os.environ.get("ALL_PROXY")
@@ -154,7 +175,7 @@ class OpenAICompatProvider:
             },
         )
         start = time.monotonic()
-        opener = _proxy_opener()
+        opener = _proxy_opener(self.endpoint)
         try:
             with opener.open(req, timeout=150) as resp:
                 envelope = loads_strict(resp.read())

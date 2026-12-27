@@ -5,7 +5,7 @@ import unittest
 from autofixer.core.budgets import BudgetExceeded, BudgetManager
 from autofixer.core.models import BudgetPolicy, ModelPolicy
 from autofixer.llm.executor import AuthorExecutor, NetworkConfig, VpnPreflightError
-from autofixer.llm.providers import FakeProvider, RejectedReply
+from autofixer.llm.providers import FakeProvider, RejectedReply, _matches_no_proxy
 from autofixer.llm.router import ModelCatalog, ModelRouter
 from autofixer.llm.store import ProposalStore
 from autofixer.observability.store import StateStore
@@ -116,6 +116,18 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         scmd, _ = ex_sidecar.build_compose_command()
         self.assertIn("docker/vpn.compose.yaml", scmd)
         self.assertIn("autofixer-author-vpn", scmd)
+
+        import os
+        old_np = os.environ.get("NO_PROXY")
+        try:
+            os.environ["NO_PROXY"] = "localhost,127.0.0.1,api.deepseek.com"
+            self.assertTrue(_matches_no_proxy("https://api.deepseek.com/v1/chat/completions"))
+            self.assertFalse(_matches_no_proxy("https://api.openai.com/v1/models"))
+        finally:
+            if old_np is None:
+                os.environ.pop("NO_PROXY", None)
+            else:
+                os.environ["NO_PROXY"] = old_np
 
 
 if __name__ == "__main__":
