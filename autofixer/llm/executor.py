@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 
 from ..core.json_utils import loads_strict
+from ..core.security import redact_text
 from .providers import LLMProvider, ProviderResult, RejectedReply
 
 NetworkMode = Literal["direct", "proxy", "vpn_sidecar"]
@@ -234,15 +235,19 @@ class AuthorExecutor:
         if self._run_fn is not None:
             raw = self._run_fn(cmd, packet, env)
         else:
-            raw = subprocess.check_output(
-                cmd,
-                cwd=self.compose_root,
-                env=env,
-                input=packet,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=190,
-            )
+            try:
+                raw = subprocess.check_output(
+                    cmd,
+                    cwd=self.compose_root,
+                    env=env,
+                    input=packet,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=190,
+                )
+            except subprocess.CalledProcessError as exc:
+                tail = redact_text((exc.stderr or "").strip())[-500:]
+                raise OSError(f"author container failed (rc={exc.returncode}): {tail}") from exc
         parsed = loads_strict(raw)
         if "rejected" in parsed:
             raise RejectedReply(parsed["rejected"])

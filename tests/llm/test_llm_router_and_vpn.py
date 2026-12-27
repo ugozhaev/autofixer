@@ -155,15 +155,23 @@ class TestLlmRouterAndVpn(unittest.TestCase):
                 ),
             ]
         )
+        seen_calls = []
+
+        def fake_run(cmd, **kw):
+            seen_calls.append((cmd, kw.get("input", "")))
+            return subprocess.CompletedProcess(cmd, 0, stdout=good_stream, stderr="")
+
         p_ok = AgyProvider(
             model="gemini-4-neon-high",
             effort="high",
-            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=good_stream, stderr=""),
+            run_cmd=fake_run,
         )
         res = p_ok.structured("Return ok=true", schema)
         self.assertEqual(res.reply, {"ok": True})
         self.assertEqual(res.input_tokens, 120)
         self.assertEqual(res.output_tokens, 15)
+        self.assertIn("--input-format", seen_calls[0][0])
+        self.assertEqual(json.loads(seen_calls[0][1]), {"event": "user", "message": {"content": "Return ok=true"}})
 
         tool_stream = "\n".join(
             [

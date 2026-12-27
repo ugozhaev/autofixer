@@ -390,6 +390,8 @@ class AgyProvider:
                 "agy",
                 "--no-server",
                 "--disable-slash-commands",
+                "--input-format",
+                "stream-json",
                 "--output-format",
                 "stream-json",
                 "--model",
@@ -400,12 +402,28 @@ class AgyProvider:
                 str(schema_file),
                 "--settings",
                 json.dumps(settings_payload, separators=(",", ":")),
-                f"-p={prompt}",
             ]
+            stdin_payload = (
+                json.dumps(
+                    {"event": "user", "message": {"content": prompt}},
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                + "\n"
+            )
             start = time.monotonic()
-            proc = self._run_cmd(cmd, cwd=folder, env=env, timeout=180, capture_output=True, text=True)
+            proc = self._run_cmd(
+                cmd,
+                cwd=folder,
+                env=env,
+                input=stdin_payload,
+                timeout=180,
+                capture_output=True,
+                text=True,
+            )
             if proc.returncode:
-                raise OSError(f"agy exited with status {proc.returncode}")
+                err_tail = (proc.stderr or "").strip()[-400:]
+                raise OSError(f"agy exited with status {proc.returncode}: {err_tail}")
 
             result_payload: dict[str, Any] | None = None
             usage: dict[str, Any] = {}
