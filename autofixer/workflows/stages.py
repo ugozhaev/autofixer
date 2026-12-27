@@ -151,6 +151,13 @@ class StageController:
                 "description": redact_text(task.description),
                 "comments": [redact_text(c) for c in task.comments],
             },
+            "edit_policy": {
+                alias: {
+                    "edit_paths": list(repo.edit_paths),
+                    "forbidden_paths": list(repo.forbidden_paths),
+                }
+                for alias, repo in sorted(profile.repos.items())
+            },
             "sources": files_by_repo,
             "history": history or [],
         }

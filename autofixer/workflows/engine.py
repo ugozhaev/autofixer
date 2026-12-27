@@ -304,12 +304,20 @@ class WorkflowEngine:
                             analysis = approved_plan["analysis"]
                             plan = approved_plan["plan"]
                         else:
-                            analysis, plan, tok_p, cost_p = self.stages.generate_plan(
-                                profile=profile, run_id=run_id, task=working_task, files_by_repo=files_by_repo,
-                                complexity=complexity, attempt=attempt, history=history,
-                            )
-                            total_tokens += tok_p
-                            total_cost += cost_p
+                            try:
+                                analysis, plan, tok_p, cost_p = self.stages.generate_plan(
+                                    profile=profile, run_id=run_id, task=working_task, files_by_repo=files_by_repo,
+                                    complexity=complexity, attempt=attempt, history=history,
+                                )
+                                total_tokens += tok_p
+                                total_cost += cost_p
+                            except ValueError as exc:
+                                history.append({"attempt": attempt, "stage": "plan", "failure": str(exc)})
+                                self.journal.emit(
+                                    run_id, "plan", "rejected", {"error": str(exc)},
+                                    project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                )
+                                continue
 
                         self.journal.emit(
                             run_id, "plan", "confirmed", {"paths": plan["paths"]},
