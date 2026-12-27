@@ -93,6 +93,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         approve_features=bool(aut_raw.get("approve_features", True)),
         approve_ambiguous_triage=bool(aut_raw.get("approve_ambiguous_triage", True)),
         approve_monitors=bool(aut_raw.get("approve_monitors", False)),
+        report_language=str(aut_raw.get("report_language", "")).strip(),
     )
 
     tr = raw.get("tracker")

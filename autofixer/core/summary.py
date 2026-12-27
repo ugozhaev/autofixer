@@ -30,6 +30,31 @@ _STATUS_LABELS: dict[str, str] = {
 }
 
 
+_LANG_NAMES: dict[str, str] = {
+    "ru": "Russian",
+    "en": "English",
+    "es": "Spanish",
+    "de": "German",
+    "fr": "French",
+    "zh": "Chinese",
+}
+
+
+def language_instruction(report_language: str = "") -> str:
+    """Return a concise prompt instruction controlling human-facing output language."""
+    code = (report_language or "").strip().lower()
+    if code:
+        lang = _LANG_NAMES.get(code, report_language.strip())
+        return (
+            f"Write all human-facing explanation fields (cause, plan, summary, rationale, findings) "
+            f"strictly in {lang} using plain, concise language understandable without reading the diff. "
+        )
+    return (
+        "Write all human-facing explanation fields (cause, plan, summary, rationale, findings) "
+        "in the same language as the task ticket, using plain, concise language understandable without reading the diff. "
+    )
+
+
 def _clean_text(text: Any, max_len: int = 240) -> str:
     raw = redact_text(str(text or "")).strip()
     if not raw:

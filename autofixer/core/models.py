@@ -27,6 +27,7 @@ class AutonomyPolicy:
     approve_features: bool = True
     approve_ambiguous_triage: bool = True
     approve_monitors: bool = False
+    report_language: str = ""
 
 
 @dataclass(frozen=True)

@@ -6,6 +6,7 @@ from typing import Any
 from ..core.json_utils import digest
 from ..core.models import AuditStatus, AuditVerdict, ComplexityTier, ProjectProfile, Task
 from ..core.security import redact_text
+from ..core.summary import language_instruction
 from ..llm.router import ModelRouter
 from ..vcs.git_audit import GitAuditEvidence, collect_git_evidence
 from ..vcs.workspace import MultiRepoWorkspace, open_multi_repo_workspace, path_matches_any
@@ -176,7 +177,8 @@ class TicketAuditor:
             "resolved it (already_done), partially resolved it (partially_done with remaining_scope), made it "
             "irrelevant (obsolete), lack required information (needs_info), require human confirmation "
             "(needs_approval), or remain valid (still_valid). Also recommend complexity (low/medium/high). "
-            "Echo context.\nDATA\n"
+            + language_instruction(profile.autonomy.report_language)
+            + "Echo context.\nDATA\n"
             + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
         )
         total_tokens = 0
