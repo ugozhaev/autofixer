@@ -761,6 +761,187 @@ class AgyProvider:
             return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
 
 
+class DshProvider:
+    """Isolated DeepSeek Harness (`@deepseek-ai/dsh`) headless CLI provider with NDJSON tool/usage audit."""
+
+    name = "dsh"
+    DISALLOWED_TOOLS = frozenset(
+        {"bash", "pwsh", "shell", "web_search", "web_fetch", "subagent", "subagent_fork", "agent_team"}
+    )
+    WRITE_TOOLS = frozenset({"edit", "write", "write_file", "edit_file", "delete", "apply_patch"})
+
+    def __init__(
+        self,
+        model: str = "deepseek-v4-pro",
+        effort: str = "high",
+        *,
+        agentic_mode: str = "",
+        workspace_dir: str = "",
+        dsh_bin: str = "/opt/dsh/node_modules/.bin/dsh",
+        timeout_s: int = 360,
+        run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ):
+        self.model = model
+        self.effort = effort
+        self.agentic_mode = agentic_mode
+        self.workspace_dir = workspace_dir
+        self.dsh_bin = dsh_bin
+        self.timeout_s = timeout_s
+        self._run_cmd = run_cmd or subprocess.run
+
+    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
+        with tempfile.TemporaryDirectory() as folder:
+            dsh_home = Path(folder) / "dsh-home"
+            dsh_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+            patch_lines = [
+                "- id: agent-default-model",
+                "  config:",
+                "    provider: deepseek-official",
+                f"    model: {self.model}",
+                "- id: session-telemetry-otel",
+                "  disabled: true",
+                "- id: tool-bash",
+                "  disabled: true",
+                "- id: tool-pwsh",
+                "  disabled: true",
+                "- id: tool-web",
+                "  disabled: true",
+                "- id: tool-subagent",
+                "  disabled: true",
+                "- id: tool-subagent-fork",
+                "  disabled: true",
+                "- id: tool-agent-team",
+                "  disabled: true",
+                "- id: tool-jobs",
+                "  disabled: true",
+            ]
+            if not self.agentic_mode:
+                patch_lines.extend([
+                    "- id: tool-fs",
+                    "  disabled: true",
+                    "- id: tool-fs-search",
+                    "  disabled: true",
+                ])
+            patch_file = Path(folder) / "patch.yml"
+            patch_file.write_text("\n".join(patch_lines) + "\n", encoding="utf-8")
+
+            env = {
+                k: os.environ[k]
+                for k in ("PATH", "HOME", "LANG", "DEEPSEEK_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+                if k in os.environ
+            }
+            env["DSH_HOME"] = str(dsh_home)
+
+            work_cwd = self.workspace_dir if (self.agentic_mode and self.workspace_dir) else folder
+            perm_mode = "workspace-write" if self.agentic_mode == "edit" else "read-only"
+            cmd = [
+                "node",
+                self.dsh_bin,
+                "--profile",
+                "headless",
+                "--patch",
+                str(patch_file),
+                "--permission-mode",
+                perm_mode,
+                "--approval-policy",
+                "never",
+                "--json",
+                "-",
+            ]
+            full_prompt = (
+                prompt
+                + "\n\nOUTPUT REQUIREMENT: Respond with ONLY a single strict JSON object matching this JSON Schema (no markdown prose):\n"
+                + json.dumps(schema, ensure_ascii=False, sort_keys=True)
+            )
+            start = time.monotonic()
+            proc = self._run_cmd(
+                cmd,
+                cwd=work_cwd,
+                env=env,
+                input=full_prompt,
+                timeout=self.timeout_s,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode:
+                err_tail = (proc.stderr or "").strip()[-400:]
+                raise OSError(f"dsh exited with status {proc.returncode}: {err_tail}")
+
+            final_text = ""
+            last_text = ""
+            tools_used: list[str] = []
+            in_tok = 0
+            out_tok = 0
+            cache_read_tok = 0
+            completed = False
+
+            for raw_line in proc.stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                etype = ev.get("type")
+                if etype == "tool_call":
+                    tname = str(ev.get("tool") or "")
+                    if not self.agentic_mode:
+                        raise RejectedReply(
+                            {"provider": self.name, "model_requested": self.model, "tool": tname},
+                            f"disallowed tool event from dsh: {tname}",
+                        )
+                    if tname in self.DISALLOWED_TOOLS or tname.startswith("web_"):
+                        raise RejectedReply(
+                            {"provider": self.name, "model_requested": self.model, "tool": tname},
+                            f"disallowed agentic tool from dsh: {tname}",
+                        )
+                    if self.agentic_mode == "review" and tname in self.WRITE_TOOLS:
+                        raise RejectedReply(
+                            {"provider": self.name, "model_requested": self.model, "tool": tname},
+                            f"disallowed write tool during review: {tname}",
+                        )
+                    if tname:
+                        tools_used.append(tname)
+                elif etype == "status" and ev.get("phase") == "step_end":
+                    u = ev.get("usage")
+                    if isinstance(u, dict):
+                        in_tok += int(u.get("inputTokens", 0)) + int(u.get("cacheReadTokens", 0))
+                        out_tok += int(u.get("outputTokens", 0))
+                        cache_read_tok += int(u.get("cacheReadTokens", 0))
+                elif etype == "text":
+                    txt = str(ev.get("text") or "").strip()
+                    if txt:
+                        last_text = txt
+                elif etype == "final":
+                    reason = ev.get("reason")
+                    completed = isinstance(reason, dict) and reason.get("kind") == "completed"
+                    final_text = str(ev.get("text") or "").strip()
+
+            if not completed and not final_text and not last_text:
+                raise OSError("unconfirmed dsh result")
+
+            stats: dict[str, Any] = {
+                "provider": self.name,
+                "model_requested": self.model,
+                "effort_requested": self.effort,
+                "agentic_mode": self.agentic_mode,
+                "tools_used": tools_used[:80],
+                "duration_ms": round((time.monotonic() - start) * 1000),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cache_read_tokens": cache_read_tok,
+            }
+            try:
+                reply = _extract_json_reply(final_text or last_text)
+                validate_json_schema(reply, schema)
+            except (TypeError, ValueError) as exc:
+                raise RejectedReply(stats, f"{exc} (tools={len(tools_used)}, resp_len={len(final_text or last_text)})") from exc
+            return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
+
+
 class FakeProvider:
     """Deterministic test provider supporting scripted replies and tool/schema fault injection."""
 

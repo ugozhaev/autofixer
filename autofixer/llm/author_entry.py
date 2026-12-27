@@ -7,9 +7,9 @@ import subprocess
 import sys
 
 try:
-    from .providers import AgyProvider, ClaudeProvider, CodexProvider, OpenAICompatProvider, RejectedReply
+    from .providers import AgyProvider, ClaudeProvider, CodexProvider, DshProvider, OpenAICompatProvider, RejectedReply
 except ImportError:
-    from providers import AgyProvider, ClaudeProvider, CodexProvider, OpenAICompatProvider, RejectedReply  # type: ignore[no-redef]
+    from providers import AgyProvider, ClaudeProvider, CodexProvider, DshProvider, OpenAICompatProvider, RejectedReply  # type: ignore[no-redef]
 
 
 def main() -> None:
@@ -30,6 +30,40 @@ def main() -> None:
                 model=request["model"],
                 effort=request.get("effort", "low"),
                 token_path=Path("/run/provider-auth"),
+            ).structured(request["text"], request["schema"])
+        except RejectedReply as exc:
+            print(json.dumps({"rejected": exc.metadata, "reason": str(exc)}))
+            return
+        print(
+            json.dumps(
+                {
+                    "reply": res.reply,
+                    "metadata": res.metadata,
+                    "input_tokens": res.input_tokens,
+                    "output_tokens": res.output_tokens,
+                },
+                allow_nan=False,
+            )
+        )
+        return
+
+    if provider == "dsh":
+        auth_file = Path("/run/provider-auth")
+        if auth_file.is_file() and auth_file.stat().st_size:
+            os.environ["DEEPSEEK_API_KEY"] = auth_file.read_text(encoding="utf-8").strip()
+        if request.get("probe"):
+            version = subprocess.check_output(
+                ["node", "/opt/dsh/node_modules/.bin/dsh", "--version"], timeout=10, text=True
+            ).strip()
+            print(json.dumps({"version": version}))
+            return
+        try:
+            res = DshProvider(
+                model=request["model"],
+                effort=request.get("effort", "high"),
+                agentic_mode=str(request.get("agentic_mode", "")),
+                workspace_dir=str(request.get("workspace_dir", "")),
+                timeout_s=int(request.get("timeout_s", 360)),
             ).structured(request["text"], request["schema"])
         except RejectedReply as exc:
             print(json.dumps({"rejected": exc.metadata, "reason": str(exc)}))

@@ -242,6 +242,34 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         from autofixer.llm.providers import _extract_json_reply
         self.assertEqual(_extract_json_reply('```json\n{"ok": true}\n```'), {"ok": True})
         self.assertEqual(_extract_json_reply('Done editing.\n{"ok": true}'), {"ok": True})
+
+        from autofixer.llm.providers import DshProvider
+        dsh_stream = "\n".join(
+            [
+                json.dumps({"type": "tool_call", "tool": "read", "input": {"file_path": "/workspace/a.py"}}),
+                json.dumps({"type": "status", "phase": "step_end", "usage": {"inputTokens": 1000, "outputTokens": 50, "cacheReadTokens": 800}}),
+                json.dumps({"type": "final", "reason": {"kind": "completed"}, "text": '{"ok": true}'}),
+            ]
+        )
+        dsh_ok = DshProvider(
+            model="deepseek-v4-pro",
+            agentic_mode="edit",
+            workspace_dir="/workspace",
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=dsh_stream, stderr=""),
+        )
+        dsh_res = dsh_ok.structured("Fix", schema)
+        self.assertEqual(dsh_res.reply, {"ok": True})
+        self.assertEqual(dsh_res.input_tokens, 1800)
+        self.assertEqual(dsh_res.output_tokens, 50)
+        bad_dsh_stream = json.dumps({"type": "tool_call", "tool": "bash", "input": {"command": "id"}})
+        dsh_bad = DshProvider(
+            model="deepseek-v4-pro",
+            agentic_mode="edit",
+            workspace_dir="/workspace",
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=bad_dsh_stream, stderr=""),
+        )
+        with self.assertRaises(RejectedReply):
+            dsh_bad.structured("Fix", schema)
         self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rn vk_227 /workspace/node3 | head -n 30"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rnE '->count|=>' /workspace/web 2>/dev/null || true"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("cd /workspace/node3 && find module -name '*227*' 2>/dev/null"))

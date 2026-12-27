@@ -53,7 +53,7 @@ class IndependentReviewer:
             use_agentic = (
                 profile.models.agentic_reviewer
                 and workspace is not None
-                and tier.provider == "agy"
+                and tier.provider in ("agy", "dsh")
             )
             body: dict[str, Any] = {
                 "task": {

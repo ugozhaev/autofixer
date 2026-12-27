@@ -63,9 +63,12 @@ def default_auth_file(provider: str) -> Path | None:
         return Path(os.environ.get("CODEX_HOME", str(home / ".codex"))) / "auth.json"
     if provider == "claude":
         return home / ".claude/.credentials.json"
-    if provider in ("deepseek", "openai-compat"):
+    if provider in ("deepseek", "openai-compat", "dsh"):
         env_path = os.environ.get("AUTOFIXER_PROVIDER_AUTH_FILE", "").strip()
-        return Path(env_path) if env_path else None
+        if env_path:
+            return Path(env_path)
+        default_key = home / ".config/autofixer/deepseek.key"
+        return default_key if default_key.is_file() else None
     if provider == "agy":
         env_dir = os.environ.get("AUTOFIXER_AGY_AUTH_DIR", "").strip()
         if env_dir:
@@ -151,6 +154,15 @@ class AuthorExecutor:
         if provider in ("codex", "claude"):
             binary = native_cli(provider)
             mounts.extend(["-v", f"{binary}:/usr/local/bin/{provider}:ro"])
+        elif provider == "dsh":
+            node_bin = native_cli("node")
+            dsh_dir = Path(os.environ.get("AUTOFIXER_DSH_DIR", "").strip() or (Path.home() / ".local/share/dsh"))
+            if dsh_dir.is_symlink() or not (dsh_dir / "node_modules/.bin/dsh").exists():
+                raise OSError(f"dsh installation missing or invalid: {dsh_dir}")
+            mounts.extend([
+                "-v", f"{node_bin}:/usr/local/bin/node:ro",
+                "-v", f"{dsh_dir.resolve()}:/opt/dsh:ro",
+            ])
         return mounts
 
     def preflight(self) -> None:
@@ -277,18 +289,19 @@ class AuthorExecutor:
         inner_timeout = 180
 
         with tempfile.TemporaryDirectory(prefix="autofixer-mcp-") as mcp_tmp:
-            if agentic is not None and provider == "agy":
+            if agentic is not None and provider in ("agy", "dsh"):
                 agentic_mode = agentic.mode
                 workspace_in_container = "/workspace"
                 inner_timeout = agentic.timeout_s
                 req_timeout = agentic.timeout_s + 30
                 ro_flag = "ro" if agentic.mode == "review" else "rw"
                 mounts.extend(["-v", f"{agentic.workspace_dir.resolve()}:/workspace:{ro_flag}"])
-                cfg_file, allowed_mcp_tools, extra_no_proxy = self._build_mcp_config_file(
-                    agentic.mcp_servers, Path(mcp_tmp)
-                )
-                if cfg_file is not None:
-                    mounts.extend(["-v", f"{cfg_file.resolve()}:/run/mcp-config.json:ro"])
+                if provider == "agy":
+                    cfg_file, allowed_mcp_tools, extra_no_proxy = self._build_mcp_config_file(
+                        agentic.mcp_servers, Path(mcp_tmp)
+                    )
+                    if cfg_file is not None:
+                        mounts.extend(["-v", f"{cfg_file.resolve()}:/run/mcp-config.json:ro"])
 
             cmd, env = self.build_compose_command(mounts)
             if extra_no_proxy and "AUTOFIXER_NO_PROXY" in env:
