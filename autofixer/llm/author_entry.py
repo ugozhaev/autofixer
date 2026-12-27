@@ -48,6 +48,7 @@ def main() -> None:
         return
 
     if provider == "dsh":
+        os.environ["NARB_DISABLE_NATIVE_CACHE"] = "1"
         auth_file = Path("/run/provider-auth")
         if auth_file.is_file() and auth_file.stat().st_size:
             os.environ["DEEPSEEK_API_KEY"] = auth_file.read_text(encoding="utf-8").strip()

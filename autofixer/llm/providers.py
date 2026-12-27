@@ -831,6 +831,7 @@ class DshProvider:
                 if k in os.environ
             }
             env["DSH_HOME"] = str(dsh_home)
+            env["NARB_DISABLE_NATIVE_CACHE"] = "1"
 
             work_cwd = self.workspace_dir if (self.agentic_mode and self.workspace_dir) else folder
             perm_mode = "workspace-write" if self.agentic_mode == "edit" else "read-only"
