@@ -390,7 +390,10 @@ class AgyProvider:
     name = "agy"
 
     SAFE_SEARCH_COMMANDS = frozenset(
-        {"grep", "egrep", "fgrep", "rg", "find", "ls", "head", "tail", "wc", "sort", "cut", "cat"}
+        {
+            "grep", "egrep", "fgrep", "rg", "find", "ls", "head", "tail", "wc", "sort", "cut", "cat",
+            "echo", "printf", "pwd", "uniq", "stat", "basename", "dirname", "nl", "tr",
+        }
     )
     DENIED_COMMANDS = (
         "curl", "wget", "python", "python3", "node", "php", "sh", "bash", "dash", "zsh",
@@ -669,6 +672,13 @@ class AgyProvider:
                         )
                     if stype in ("assistant", "planner_response", "message"):
                         cand_txt = str(step.get("response") or step.get("text") or step.get("content") or "").strip()
+                        if not cand_txt:
+                            for subkey in ("planner_response", "assistant", "message"):
+                                sub = step.get(subkey)
+                                if isinstance(sub, dict):
+                                    cand_txt = str(sub.get("response") or sub.get("text") or sub.get("content") or "").strip()
+                                    if cand_txt:
+                                        break
                         if cand_txt:
                             last_text_step = cand_txt
                     if stype == "tool":
@@ -743,7 +753,11 @@ class AgyProvider:
                     reply = _extract_json_reply(resp_text)
                 validate_json_schema(reply, schema)
             except (TypeError, ValueError) as exc:
-                raise RejectedReply(stats, str(exc)) from exc
+                fin = str(result_payload.get("finished_reason") or "")
+                raise RejectedReply(
+                    stats,
+                    f"{exc} (finished_reason={fin}, tools={len(tools_used)}, resp_len={len(str(result_payload.get('response') or ''))})",
+                ) from exc
             return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
 
 
