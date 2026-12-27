@@ -1,0 +1,121 @@
+from pathlib import Path
+import tempfile
+import unittest
+
+from autofixer.core.budgets import BudgetExceeded, BudgetManager
+from autofixer.core.models import BudgetPolicy, ModelPolicy
+from autofixer.llm.executor import AuthorExecutor, NetworkConfig, VpnPreflightError
+from autofixer.llm.providers import FakeProvider, RejectedReply
+from autofixer.llm.router import ModelCatalog, ModelRouter
+from autofixer.llm.store import ProposalStore
+from autofixer.observability.store import StateStore
+
+
+class TestLlmRouterAndVpn(unittest.TestCase):
+    def test_catalog_loads_example_and_escalates_tiers_with_separate_reviewer(self):
+        root = Path(__file__).resolve().parents[2]
+        catalog = ModelCatalog.load(root / "examples/models.toml")
+        policy = ModelPolicy(low="fast-default", medium="balanced-default", high="strong-default", reviewer="strong-reviewer", escalation=True)
+        seen_models: list[str] = []
+
+        def factory(tier):
+            seen_models.append(tier.model)
+            return FakeProvider(lambda p, s: {"ok": True}, model=tier.model, input_tokens=200, output_tokens=100)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                budgets = BudgetManager(store)
+                router = ModelRouter(catalog, factory, budgets=budgets)
+                t1 = router.select_executor_tier(policy, "low", attempt=1)
+                t2 = router.select_executor_tier(policy, "low", attempt=2)
+                t3 = router.select_executor_tier(policy, "low", attempt=3)
+                rev = router.select_reviewer_tier(policy)
+
+                self.assertEqual(t1.name, "fast-default")
+                self.assertEqual(t2.name, "balanced-default")
+                self.assertEqual(t3.name, "strong-default")
+                self.assertEqual(rev.name, "strong-reviewer")
+                self.assertNotEqual(t1.model, rev.model)
+
+                schema = {"type": "object", "required": ["ok"], "additionalProperties": False, "properties": {"ok": {"type": "boolean"}}}
+                res, cost = router.invoke(
+                    project_id="demo",
+                    run_id="r1",
+                    tier=t1,
+                    budget_policy=BudgetPolicy(max_tokens_per_task=400),
+                    prompt="fix",
+                    schema=schema,
+                )
+                self.assertTrue(res.reply["ok"])
+                self.assertGreater(cost, 0.0)
+
+                # Next call exceeds task budget (300 already spent, check + spend)
+                router.invoke(
+                    project_id="demo",
+                    run_id="r1",
+                    tier=t1,
+                    budget_policy=BudgetPolicy(max_tokens_per_task=1000),
+                    prompt="fix2",
+                    schema=schema,
+                )
+                with self.assertRaises(BudgetExceeded):
+                    router.invoke(
+                        project_id="demo",
+                        run_id="r1",
+                        tier=t1,
+                        budget_policy=BudgetPolicy(max_tokens_per_task=500),
+                        prompt="fix3",
+                        schema=schema,
+                    )
+            finally:
+                store.close()
+
+    def test_proposal_store_caches_reply_and_rejects_tool_calls(self):
+        schema = {"type": "object", "required": ["x"], "additionalProperties": False, "properties": {"x": {"type": "string"}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            p = FakeProvider(lambda prompt, s: {"x": "ok"})
+            ps = ProposalStore(Path(tmp) / "p1", lambda text: p.structured(text, schema))
+            r1 = ps.obtain("hello", 1)
+            r2 = ps.obtain("hello", 1)
+            self.assertEqual(r1.reply, r2.reply)
+            self.assertEqual(len(p.calls), 1)
+
+            bad = FakeProvider(lambda prompt, s: {"__tool_call__": True})
+            ps_bad = ProposalStore(Path(tmp) / "p2", lambda text: bad.structured(text, schema))
+            with self.assertRaises(RejectedReply):
+                ps_bad.obtain("bad", 1)
+
+    def test_vpn_preflight_fails_closed_and_builds_sidecar_command(self):
+        ex_direct_req = AuthorExecutor(NetworkConfig(mode="direct", require_vpn=True))
+        with self.assertRaises(VpnPreflightError):
+            ex_direct_req.preflight()
+
+        ex_proxy_fail = AuthorExecutor(
+            NetworkConfig(mode="proxy", require_vpn=True, proxy_url="http://host.docker.internal:7890"),
+            probe_fn=lambda net: False,
+        )
+        with self.assertRaises(VpnPreflightError):
+            ex_proxy_fail.preflight()
+
+        ex_proxy_ok = AuthorExecutor(
+            NetworkConfig(mode="proxy", require_vpn=True, proxy_url="http://host.docker.internal:7890"),
+            probe_fn=lambda net: True,
+        )
+        ex_proxy_ok.preflight()
+        cmd, env = ex_proxy_ok.build_compose_command()
+        self.assertIn("docker/author.compose.yaml", cmd)
+        self.assertIn("host.docker.internal:host-gateway", cmd)
+        self.assertEqual(env["AUTOFIXER_HTTPS_PROXY"], "http://host.docker.internal:7890")
+
+        ex_sidecar = AuthorExecutor(
+            NetworkConfig(mode="vpn_sidecar", require_vpn=True),
+            probe_fn=lambda net: True,
+        )
+        scmd, _ = ex_sidecar.build_compose_command()
+        self.assertIn("docker/vpn.compose.yaml", scmd)
+        self.assertIn("autofixer-author-vpn", scmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

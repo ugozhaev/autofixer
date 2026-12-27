@@ -1,0 +1,227 @@
+"""Two-phase multi-repo local branch publication via Git plumbing with crash recovery."""
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+import tempfile
+from typing import Any, Callable
+
+from ..core.models import PatchSet, ProjectProfile, RepoConfig
+from ..core.receipts import ReceiptStore
+from .patch import validate_edit_path
+from .workspace import check_repo_clean, git_run
+
+SAFE_TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def repair_branch_name(task_key: str, task_version: int) -> str:
+    if not isinstance(task_key, str) or not SAFE_TASK_RE.fullmatch(task_key) or ".." in task_key:
+        raise ValueError(f"invalid task key for branch: {task_key!r}")
+    if type(task_version) is not int or task_version < 1:
+        raise ValueError("task_version must be positive int")
+    return f"repair/{task_key.lower()}-v{task_version}"
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    branch: str
+    commits: dict[str, str]
+    bases: dict[str, str]
+    file_hashes: dict[str, dict[str, str]]
+
+
+def _is_ref_published(repo: RepoConfig, branch: str, base_sha: str, commit_sha: str) -> bool:
+    root = repo.path.resolve()
+    ref = "refs/heads/" + branch
+    current = git_run(root, "for-each-ref", "--format=%(objectname)", ref).decode().strip()
+    if current != commit_sha:
+        return False
+    accepted = git_run(root, "rev-parse", "--verify", "refs/heads/" + repo.base).decode().strip()
+    if accepted != base_sha:
+        return False
+    parent = git_run(root, "show", "-s", "--format=%P", commit_sha).decode().strip()
+    return parent == base_sha
+
+
+def _prepare_repo_commit(
+    repo: RepoConfig,
+    base_sha: str,
+    files: dict[str, str],
+    commit_message: str,
+) -> tuple[str, dict[str, str]]:
+    root = repo.path.resolve()
+    check_repo_clean(repo, expected_base=base_sha)
+    if not files or len(files) > repo.max_changed_files:
+        raise ValueError(f"invalid change set size for repo {repo.alias}")
+
+    hashes: dict[str, str] = {}
+    encoded_files: dict[str, bytes] = {}
+    for rel, text in files.items():
+        validate_edit_path(repo, rel)
+        body = text.encode("utf-8")
+        if not 0 < len(body) <= repo.max_file_bytes:
+            raise ValueError(f"invalid file byte length for {repo.alias}/{rel}")
+        dest = root / rel
+        if dest.exists() and dest.is_symlink():
+            raise ValueError(f"symlink destination rejected: {repo.alias}/{rel}")
+        encoded_files[rel] = body
+        hashes[rel] = hashlib.sha256(body).hexdigest()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        index = str(Path(tmp) / "index")
+        git_run(root, "read-tree", base_sha, index=index)
+        for rel, body in encoded_files.items():
+            blob = git_run(root, "hash-object", "-w", "--stdin", data=body).decode().strip()
+            git_run(root, "update-index", "--add", "--cacheinfo", "100644", blob, rel, index=index)
+        tree = git_run(root, "write-tree", index=index).decode().strip()
+
+    diff_raw = git_run(root, "diff", "--no-renames", "--name-only", "-z", base_sha, tree)
+    changed = {p for p in diff_raw.decode("utf-8").split("\0") if p}
+    if not changed.issubset(set(encoded_files)):
+        raise ValueError(f"unexpected paths in prepared tree for {repo.alias}")
+    commit = git_run(root, "commit-tree", tree, "-p", base_sha, "-m", commit_message).decode().strip()
+    return commit, hashes
+
+
+def _verify_prepared_commit(
+    repo: RepoConfig,
+    base_sha: str,
+    commit_sha: str,
+    expected_hashes: dict[str, str],
+) -> bool:
+    root = repo.path.resolve()
+    if git_run(root, "show", "-s", "--format=%P", commit_sha).decode().strip() != base_sha:
+        return False
+    for rel, expected_sha in expected_hashes.items():
+        validate_edit_path(repo, rel)
+        if not git_run(root, "ls-tree", commit_sha, "--", rel).startswith(b"100644 blob "):
+            return False
+        blob = git_run(root, "show", f"{commit_sha}:{rel}")
+        if hashlib.sha256(blob).hexdigest() != expected_sha:
+            return False
+    diff_raw = git_run(root, "diff", "--no-renames", "--name-only", "-z", base_sha, commit_sha)
+    changed = {p for p in diff_raw.decode("utf-8").split("\0") if p}
+    return changed.issubset(set(expected_hashes))
+
+
+def publish_multi_repo(
+    profile: ProjectProfile,
+    bases: dict[str, str],
+    patch: PatchSet,
+    task_key: str,
+    task_version: int,
+    *,
+    receipt_store: ReceiptStore | None = None,
+    receipt_context: dict[str, Any] | None = None,
+    can_publish: Callable[[], bool] | None = None,
+    commit_summary: str = "",
+    fail_after_repo: str | None = None,
+) -> PublishResult:
+    """Two-phase publish across all modified repos with durable recovery receipt."""
+    branch = repair_branch_name(task_key, task_version)
+    affected = patch.affected_repos
+    if not affected:
+        raise ValueError("no modified repositories to publish")
+
+    # Phase 1: create commit objects in every affected repository (no ref mutations yet).
+    prepared_commits: dict[str, str] = {}
+    file_hashes: dict[str, dict[str, str]] = {}
+    affected_bases: dict[str, str] = {}
+    msg = commit_summary or f"Autofixer: repair {task_key} (v{task_version})"
+    for alias in affected:
+        repo_cfg = profile.repos[alias]
+        base_sha = bases[alias]
+        affected_bases[alias] = base_sha
+        commit_sha, hashes = _prepare_repo_commit(repo_cfg, base_sha, patch.files_by_repo[alias], msg)
+        prepared_commits[alias] = commit_sha
+        file_hashes[alias] = hashes
+
+    # Persist durable publishing intent before touching any branch ref.
+    published_refs = {alias: False for alias in affected}
+    base_receipt = dict(receipt_context or {})
+    base_receipt.update(
+        {
+            "status": "publishing",
+            "key": task_key,
+            "version": task_version,
+            "branch": branch,
+            "bases": affected_bases,
+            "prepared_commits": prepared_commits,
+            "file_hashes": file_hashes,
+            "published_refs": published_refs,
+        }
+    )
+    if receipt_store is not None:
+        receipt_store.write(base_receipt)
+
+    # Re-verify ownership, lease, and clean base revisions before ref updates.
+    if can_publish is not None and not can_publish():
+        raise RuntimeError("ownership or workspace verification failed before ref update")
+    for alias in affected:
+        check_repo_clean(profile.repos[alias], expected_base=affected_bases[alias])
+
+    # Phase 2: atomically create identical branch ref in each affected repo.
+    ref = "refs/heads/" + branch
+    for alias in affected:
+        repo_cfg = profile.repos[alias]
+        commit_sha = prepared_commits[alias]
+        git_run(repo_cfg.path.resolve(), "update-ref", ref, commit_sha, "0" * len(commit_sha))
+        published_refs[alias] = True
+        if receipt_store is not None:
+            receipt_store.write(dict(base_receipt, published_refs=dict(published_refs)))
+        if fail_after_repo == alias:
+            raise RuntimeError(f"simulated crash after publishing {alias}")
+
+    return PublishResult(
+        branch=branch,
+        commits=prepared_commits,
+        bases=affected_bases,
+        file_hashes=file_hashes,
+    )
+
+
+def resume_publication(
+    profile: ProjectProfile,
+    receipt_store: ReceiptStore,
+    *,
+    can_publish: Callable[[], bool],
+) -> PublishResult | None:
+    """Recover an interrupted two-phase multi-repo publication from durable receipt."""
+    data = receipt_store.read()
+    if not data or data.get("status") != "publishing":
+        return None
+    branch = data["branch"]
+    bases: dict[str, str] = data["bases"]
+    prepared_commits: dict[str, str] = data["prepared_commits"]
+    file_hashes: dict[str, dict[str, str]] = data["file_hashes"]
+    published_refs: dict[str, bool] = dict(data.get("published_refs") or {})
+    ref = "refs/heads/" + branch
+
+    try:
+        for alias, base_sha in bases.items():
+            repo_cfg = profile.repos[alias]
+            check_repo_clean(repo_cfg, expected_base=base_sha)
+            commit_sha = prepared_commits[alias]
+            if not _verify_prepared_commit(repo_cfg, base_sha, commit_sha, file_hashes[alias]):
+                raise ValueError(f"prepared commit integrity failed for {alias}")
+            existing = git_run(repo_cfg.path.resolve(), "for-each-ref", "--format=%(objectname)", ref).decode().strip()
+            if existing and existing != commit_sha:
+                raise ValueError(f"branch ref diverged for {alias}")
+        if not can_publish():
+            raise RuntimeError("ownership lost before completing publication")
+        for alias, commit_sha in prepared_commits.items():
+            repo_cfg = profile.repos[alias]
+            if not _is_ref_published(repo_cfg, branch, bases[alias], commit_sha):
+                git_run(repo_cfg.path.resolve(), "update-ref", ref, commit_sha, "0" * len(commit_sha))
+            published_refs[alias] = True
+            receipt_store.write(dict(data, published_refs=dict(published_refs)))
+    except (ValueError, RuntimeError, OSError) as exc:
+        receipt_store.quarantine(
+            data["key"],
+            dict(data, published_refs=published_refs, recovery_error=str(exc)),
+            reason="partial_publish_recovery_failed",
+        )
+        return None
+
+    return PublishResult(branch=branch, commits=prepared_commits, bases=bases, file_hashes=file_hashes)

@@ -1,0 +1,127 @@
+"""Forgejo / Gitea Issues tracker adapter."""
+import json
+import os
+from typing import Any, Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from ..core.models import Task, TrackerConfig
+from .base import TrackerCapabilities, TrackerError
+
+
+class ForgejoIssuesTracker:
+    def __init__(
+        self,
+        config: TrackerConfig,
+        *,
+        http_call: Callable[[str, str, dict[str, Any] | None], Any] | None = None,
+    ):
+        self.config = config
+        self.capabilities = TrackerCapabilities(
+            optimistic_locking=False,
+            idempotency_keys=False,
+            supports_create=True,
+        )
+        self._http_call = http_call
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        if self._http_call is not None:
+            return self._http_call(method, path, body)
+        if not self.config.endpoint:
+            raise TrackerError("forgejo tracker.endpoint is required")
+        token = os.environ.get(self.config.token_env, "").strip() if self.config.token_env else ""
+        if not token:
+            raise TrackerError(f"missing forgejo token in env var {self.config.token_env!r}")
+        base = self.config.endpoint.rstrip("/")
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            f"{base}/api/v1{path}",
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"token {token}",
+                **({"Content-Type": "application/json"} if data is not None else {}),
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            raise TrackerError(f"forgejo API error: {exc}") from exc
+
+    def _to_task(self, issue: dict[str, Any]) -> Task:
+        labels = tuple(lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (issue.get("labels") or []))
+        status = self.config.todo
+        for candidate in (self.config.progress, self.config.review, self.config.rework):
+            if candidate in labels:
+                status = candidate
+                break
+        num = int(issue["number"])
+        return Task(
+            board_id=self.config.board_id,
+            key=f"FJ-{num}",
+            version=1,
+            title=str(issue.get("title", "")),
+            description=str(issue.get("body") or ""),
+            status=status,
+            labels=labels,
+            url=str(issue.get("html_url", "")),
+            metadata={"issue_number": num},
+        )
+
+    def list_pending(self) -> list[Task]:
+        q = {"state": "open", "type": "issues", "limit": "50"}
+        if self.config.labels:
+            q["labels"] = ",".join(self.config.labels)
+        qs = urllib.parse.urlencode(q)
+        issues = self._request("GET", f"/repos/{self.config.repo}/issues?{qs}")
+        result = []
+        for issue in issues:
+            task = self._to_task(issue)
+            if task.status == self.config.todo:
+                result.append(task)
+        return result
+
+    def get_task(self, key: str) -> Task:
+        num = int(key.removeprefix("FJ-"))
+        return self._to_task(self._request("GET", f"/repos/{self.config.repo}/issues/{num}"))
+
+    def claim(self, task: Task, *, idempotency_key: str) -> Task:
+        return self.transition(task, self.config.progress, idempotency_key=idempotency_key)
+
+    def post_comment(self, key: str, content: str, *, idempotency_key: str) -> None:
+        num = int(key.removeprefix("FJ-"))
+        self._request("POST", f"/repos/{self.config.repo}/issues/{num}/comments", {"body": content})
+
+    def transition(self, task: Task, column: str, *, idempotency_key: str) -> Task:
+        num = int(task.key.removeprefix("FJ-"))
+        self._request("POST", f"/repos/{self.config.repo}/issues/{num}/comments", {"body": f"Status -> {column}"})
+        return Task(
+            board_id=task.board_id,
+            key=task.key,
+            version=task.version + 1,
+            title=task.title,
+            description=task.description,
+            status=column,
+            labels=task.labels,
+            url=task.url,
+            metadata=task.metadata,
+        )
+
+    def create_task(
+        self,
+        *,
+        title: str,
+        description: str,
+        labels: tuple[str, ...] = (),
+        task_type: str = "Bug",
+    ) -> Task:
+        created = self._request(
+            "POST",
+            f"/repos/{self.config.repo}/issues",
+            {"title": title, "body": description},
+        )
+        return self._to_task(created)

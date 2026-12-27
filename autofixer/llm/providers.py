@@ -1,0 +1,367 @@
+"""Isolated LLM providers (CLI and HTTP) with strict JSON Schema output enforcement."""
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable, Protocol
+import urllib.error
+import urllib.request
+
+try:
+    from ..core.json_utils import loads_strict
+except ImportError:
+    from json_utils import loads_strict  # type: ignore[no-redef]
+
+
+class RejectedReply(ValueError):
+    def __init__(self, metadata: dict[str, Any], message: str = "unusable model result"):
+        super().__init__(message)
+        self.metadata = metadata
+
+
+@dataclass(frozen=True)
+class ProviderResult:
+    reply: dict[str, Any]
+    metadata: dict[str, Any]
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+
+class LLMProvider(Protocol):
+    name: str
+    model: str
+    effort: str
+
+    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult: ...
+
+
+def validate_json_schema(data: Any, schema: dict[str, Any], path: str = "$") -> None:
+    """Lightweight strict JSON Schema validator for structured LLM replies."""
+    stype = schema.get("type")
+    if stype == "object":
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: expected object")
+        required = schema.get("required", [])
+        for key in required:
+            if key not in data:
+                raise ValueError(f"{path}: missing required key {key!r}")
+        props = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            extra = set(data) - set(props)
+            if extra:
+                raise ValueError(f"{path}: unexpected keys {sorted(extra)}")
+        for key, val in data.items():
+            if key in props:
+                validate_json_schema(val, props[key], f"{path}.{key}")
+    elif stype == "array":
+        if not isinstance(data, list):
+            raise ValueError(f"{path}: expected array")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(data):
+                validate_json_schema(item, item_schema, f"{path}[{idx}]")
+    elif stype == "string":
+        if not isinstance(data, str) or "\0" in data:
+            raise ValueError(f"{path}: expected clean string")
+        enum = schema.get("enum")
+        if enum is not None and data not in enum:
+            raise ValueError(f"{path}: value {data!r} not in enum {enum}")
+    elif stype == "boolean":
+        if type(data) is not bool:
+            raise ValueError(f"{path}: expected boolean")
+    elif stype == "integer":
+        if type(data) is not int:
+            raise ValueError(f"{path}: expected integer")
+    elif stype == "number":
+        if type(data) not in (int, float):
+            raise ValueError(f"{path}: expected number")
+
+
+def _proxy_opener() -> urllib.request.OpenerDirector:
+    proxies: dict[str, str] = {}
+    for scheme in ("http", "https"):
+        val = os.environ.get(f"{scheme.upper()}_PROXY") or os.environ.get(f"{scheme}_proxy") or os.environ.get("ALL_PROXY")
+        if val:
+            proxies[scheme] = val
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies)) if proxies else urllib.request.build_opener()
+
+
+class OpenAICompatProvider:
+    """OpenAI-compatible JSON-mode HTTP provider (covers DeepSeek, OpenAI, OpenRouter, local vLLM)."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "openai-compat",
+        endpoint: str = "https://api.deepseek.com/v1/chat/completions",
+        model: str = "deepseek-chat",
+        effort: str = "low",
+        token_path: Path | None = None,
+        token_env: str = "DEEPSEEK_API_KEY",
+    ):
+        self.name = name
+        self.endpoint = endpoint
+        self.model = model
+        self.effort = effort
+        self.token_path = token_path
+        self.token_env = token_env
+
+    def _read_token(self) -> str:
+        if self.token_path is not None and self.token_path.is_file() and not self.token_path.is_symlink():
+            token = self.token_path.read_text(encoding="utf-8").strip()
+            if token:
+                return token
+        auth_file = Path("/run/provider-auth")
+        if auth_file.is_file() and not auth_file.is_symlink():
+            token = auth_file.read_text(encoding="utf-8").strip()
+            if token:
+                return token
+        token = os.environ.get(self.token_env, "").strip()
+        if not token:
+            raise OSError(f"missing API credential for {self.name}")
+        return token
+
+    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
+        token = self._read_token()
+        system = (
+            "Return ONLY one valid JSON object matching this JSON Schema. "
+            "No markdown fences, comments, or extra prose.\nSCHEMA\n"
+            + json.dumps(schema, ensure_ascii=False, sort_keys=True)
+        )
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        start = time.monotonic()
+        opener = _proxy_opener()
+        try:
+            with opener.open(req, timeout=150) as resp:
+                envelope = loads_strict(resp.read())
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise OSError(f"{self.name} request failed: {exc}") from exc
+        usage = envelope.get("usage") if isinstance(envelope, dict) else {}
+        in_tok = int(usage.get("prompt_tokens", 0)) if isinstance(usage, dict) else 0
+        out_tok = int(usage.get("completion_tokens", 0)) if isinstance(usage, dict) else 0
+        stats = {
+            "provider": self.name,
+            "model_requested": self.model,
+            "effort_requested": self.effort,
+            "duration_ms": round((time.monotonic() - start) * 1000),
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+        }
+        try:
+            content = envelope["choices"][0]["message"]["content"]
+            reply = loads_strict(content)
+            validate_json_schema(reply, schema)
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise RejectedReply(stats, str(exc)) from exc
+        return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
+
+
+class CodexProvider:
+    name = "codex"
+
+    def __init__(self, model: str = "codex-balanced", effort: str = "low"):
+        self.model = model
+        self.effort = effort
+
+    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
+        env = {
+            k: os.environ[k]
+            for k in ("PATH", "HOME", "CODEX_HOME", "LANG", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+            if k in os.environ
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            schema_file = Path(folder) / "schema.json"
+            result_file = Path(folder) / "result.json"
+            schema_file.write_text(json.dumps(schema), encoding="utf-8")
+            cmd = [
+                "codex",
+                "exec",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--skip-git-repo-check",
+                "--no-subagents",
+                "--sandbox",
+                "read-only",
+                "--disable",
+                "apps",
+                "--disable",
+                "plugins",
+                "--disable",
+                "shell_tool",
+                "--disable",
+                "multi_agent_v2",
+                "-c",
+                'web_search="disabled"',
+                "-c",
+                "project_doc_max_bytes=0",
+                "-m",
+                self.model,
+                "-c",
+                "model_reasoning_effort=" + json.dumps(self.effort),
+                "--output-schema",
+                str(schema_file),
+                "--json",
+                "-o",
+                str(result_file),
+                "-",
+            ]
+            start = time.monotonic()
+            proc = subprocess.run(cmd, cwd=folder, env=env, timeout=150, input=prompt, capture_output=True, text=True)
+            if proc.returncode or result_file.is_symlink() or not result_file.is_file():
+                raise OSError("codex did not return a valid result")
+            usage: dict[str, Any] = {}
+            for line in proc.stdout.splitlines():
+                ev = json.loads(line)
+                if ev.get("type") == "turn.completed":
+                    usage = ev.get("usage") or {}
+                if ev.get("type") in ("turn.failed", "error") or ev.get("item", {}).get("type") in (
+                    "command_execution",
+                    "mcp_tool_call",
+                    "file_change",
+                    "web_search",
+                ):
+                    raise OSError("rejected disallowed tool or error event from codex")
+            in_tok = int(usage.get("input_tokens", 0))
+            out_tok = int(usage.get("output_tokens", 0))
+            stats = {
+                "provider": self.name,
+                "model_requested": self.model,
+                "effort_requested": self.effort,
+                "duration_ms": round((time.monotonic() - start) * 1000),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+            }
+            try:
+                reply = loads_strict(result_file.read_text(encoding="utf-8"))
+                validate_json_schema(reply, schema)
+            except ValueError as exc:
+                raise RejectedReply(stats, str(exc)) from exc
+            return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
+
+
+class ClaudeProvider:
+    name = "claude"
+
+    def __init__(self, model: str = "sonnet", effort: str = "low"):
+        self.model = model
+        self.effort = effort
+
+    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
+        env = {
+            k: os.environ[k]
+            for k in ("PATH", "HOME", "LANG", "ANTHROPIC_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+            if k in os.environ
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            cmd = [
+                "claude",
+                "--print",
+                "--restricted",
+                "--strict-mcp-config",
+                "--tools",
+                "",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+                "--output-format",
+                "json",
+                "--model",
+                self.model,
+                "--effort",
+                self.effort,
+                "--json-schema",
+                json.dumps(schema),
+            ]
+            start = time.monotonic()
+            proc = subprocess.run(cmd, cwd=folder, env=env, timeout=150, input=prompt, capture_output=True, text=True)
+            if proc.returncode or len(proc.stdout) > 262144:
+                raise OSError("unconfirmed claude result")
+            envelope = loads_strict(proc.stdout)
+            usage = envelope.get("usage") if isinstance(envelope, dict) else {}
+            in_tok = int(usage.get("input_tokens", 0)) if isinstance(usage, dict) else 0
+            out_tok = int(usage.get("output_tokens", 0)) if isinstance(usage, dict) else 0
+            stats = {
+                "provider": self.name,
+                "model_requested": self.model,
+                "effort_requested": self.effort,
+                "duration_ms": round((time.monotonic() - start) * 1000),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+            }
+            if not isinstance(envelope, dict) or envelope.get("is_error") or not isinstance(envelope.get("structured_output"), dict):
+                raise RejectedReply(stats, "claude structured output missing or errored")
+            reply = envelope["structured_output"]
+            try:
+                validate_json_schema(reply, schema)
+            except ValueError as exc:
+                raise RejectedReply(stats, str(exc)) from exc
+            return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
+
+
+class FakeProvider:
+    """Deterministic test provider supporting scripted replies and tool/schema fault injection."""
+
+    def __init__(
+        self,
+        handler: Callable[[str, dict[str, Any]], dict[str, Any]],
+        *,
+        name: str = "fake",
+        model: str = "fake-model",
+        effort: str = "low",
+        input_tokens: int = 100,
+        output_tokens: int = 50,
+    ):
+        self.handler = handler
+        self.name = name
+        self.model = model
+        self.effort = effort
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
+        self.calls.append((prompt, schema))
+        raw = self.handler(prompt, schema)
+        stats = {
+            "provider": self.name,
+            "model_requested": self.model,
+            "effort_requested": self.effort,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+        }
+        if isinstance(raw, dict) and raw.get("__tool_call__"):
+            raise RejectedReply(stats, "disallowed tool call event")
+        try:
+            validate_json_schema(raw, schema)
+        except ValueError as exc:
+            raise RejectedReply(stats, str(exc)) from exc
+        return ProviderResult(
+            reply=raw,
+            metadata=stats,
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+        )
