@@ -334,10 +334,7 @@ class StageController:
         plan_feedback: list[str] | None = None,
     ) -> tuple[dict[str, Any], int, float, str]:
         """Phase 1 (read-only) investigation on strong planner tier (or low fallback) to establish solid assumptions before edits."""
-        if profile.models.planner and profile.models.planner in self.router.catalog.tiers:
-            tier = self.router.catalog.tiers[profile.models.planner]
-        else:
-            tier = self.router.select_executor_tier(profile.models, "low", 1)
+        tier = self.router.select_planner_tier(profile.models)
         with tempfile.TemporaryDirectory(prefix=f"autofixer-inv-{profile.id}-") as tmp:
             work_dir = Path(tmp) / "workspace"
             workspace.export_sanitized_dir(work_dir)

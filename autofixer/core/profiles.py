@@ -248,6 +248,19 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         reviewer_fallback = tuple(x.strip() for x in raw_rev_fb)
     else:
         raise ValueError("models.reviewer_fallback must be a tier name or list of tier names")
+    raw_auth_paths = mod_raw.get("auth_paths", {})
+    if not isinstance(raw_auth_paths, dict):
+        raise ValueError("models.auth_paths must be a table mapping provider or tier names to auth paths")
+    parsed_auth_paths: list[tuple[str, str]] = []
+    for key, val in sorted(raw_auth_paths.items()):
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"models.auth_paths key must be a non-empty string: {key!r}")
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"models.auth_paths[{key!r}] must be a non-empty path string")
+        expanded = Path(val.strip()).expanduser()
+        if not expanded.is_absolute() and source_path is not None:
+            expanded = source_path.parent / expanded
+        parsed_auth_paths.append((key.strip(), str(expanded)))
     models = ModelPolicy(
         low=str(mod_raw.get("low", "fast-default")).strip(),
         medium=str(mod_raw.get("medium", "balanced-default")).strip(),
@@ -262,6 +275,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         agentic_executor=bool(mod_raw.get("agentic_executor", False)),
         agentic_reviewer=bool(mod_raw.get("agentic_reviewer", False)),
         investigate_first=bool(mod_raw.get("investigate_first", True)),
+        auth_paths=tuple(parsed_auth_paths),
     )
 
     bud_raw = raw.get("budgets", {})

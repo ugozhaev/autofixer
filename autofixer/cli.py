@@ -241,6 +241,7 @@ def _build_optional_router(models_path: Path | None, budgets: BudgetManager) -> 
             model=tier.model,
             effort=tier.effort,
             endpoint=tier.endpoint,
+            auth_file=Path(tier.auth_path).expanduser() if tier.auth_path else None,
         )
 
     return ModelRouter(catalog, provider_factory, budgets=budgets)
@@ -373,6 +374,7 @@ def _run_poll_cycle(
             model=tier.model,
             effort=tier.effort,
             endpoint=tier.endpoint,
+            auth_file=Path(tier.auth_path).expanduser() if tier.auth_path else None,
         )
 
     router = ModelRouter(catalog, provider_factory, budgets=budgets)

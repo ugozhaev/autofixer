@@ -423,6 +423,119 @@ class TestLlmRouterAndVpn(unittest.TestCase):
             self.assertTrue(verdict.approved)
             self.assertEqual(verdict.model, "m-astra")
 
+    def test_per_tier_and_per_project_auth_paths_with_global_fallback(self):
+        import json
+        from autofixer.core.profiles import load_profile
+        from autofixer.llm.executor import ContainerLLMProvider
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tier_key = root / "deepseek-tier.key"
+            tier_key.write_text("k-tier\n", encoding="utf-8")
+            proj_key = root / "deepseek-proj.key"
+            proj_key.write_text("k-proj\n", encoding="utf-8")
+            agy_dir = root / "agy-proj-b"
+            agy_dir.mkdir()
+            sym_key = root / "sym.key"
+            sym_key.symlink_to(proj_key)
+
+            models_toml = root / "models.toml"
+            models_toml.write_text(
+                """
+schema_version = 1
+
+[tiers.ds-shared]
+provider = "deepseek"
+model = "deepseek-chat"
+
+[tiers.ds-custom]
+provider = "deepseek"
+model = "deepseek-chat"
+auth_path = "deepseek-tier.key"
+
+[tiers.agy-main]
+provider = "agy"
+model = "gemini-pro-orchestrator-neon"
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            catalog = ModelCatalog.load(models_toml)
+            self.assertEqual(catalog.tiers["ds-shared"].auth_path, "")
+            self.assertEqual(catalog.tiers["ds-custom"].auth_path, str(tier_key))
+            self.assertEqual(catalog.tiers["agy-main"].auth_path, "")
+
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            prof_toml = root / "proj.toml"
+            prof_toml.write_text(
+                f"""
+schema_version = 1
+
+[project]
+id = "proj-b"
+
+[tracker]
+board_id = "b1"
+type = "memory"
+
+[repos.app]
+path = "{repo_dir}"
+edit_paths = ["src/**"]
+
+[models]
+planner = "agy-main"
+low = "ds-shared"
+medium = "ds-custom"
+high = "agy-main"
+reviewer = "ds-custom"
+triage = "ds-shared"
+
+[models.auth_paths]
+agy = "agy-proj-b"
+ds-custom = "{proj_key}"
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            profile = load_profile(prof_toml)
+
+            router = ModelRouter(catalog, lambda tier: FakeProvider(lambda p, s: {"ok": True}, model=tier.model))
+            # No override -> global default (empty auth_path)
+            self.assertEqual(router.select_executor_tier(profile.models, "low", 1).auth_path, "")
+            # Project tier override beats catalog tier auth_path
+            self.assertEqual(router.select_executor_tier(profile.models, "medium", 1).auth_path, str(proj_key))
+            self.assertEqual(router.select_reviewer_tier(profile.models).auth_path, str(proj_key))
+            # Project provider override applies to planner & executor agy tier
+            self.assertEqual(router.select_planner_tier(profile.models).auth_path, str(agy_dir))
+            self.assertEqual(router.select_executor_tier(profile.models, "high", 1).auth_path, str(agy_dir))
+            # Without project override, catalog tier auth_path is preserved
+            plain_policy = ModelPolicy(low="ds-shared", medium="ds-custom", high="agy-main", reviewer="ds-custom")
+            self.assertEqual(router.select_executor_tier(plain_policy, "medium", 1).auth_path, str(tier_key))
+            self.assertEqual(router.select_executor_tier(plain_policy, "low", 1).auth_path, "")
+
+            # ContainerLLMProvider forwards auth_file into AuthorExecutor mounts (file, agy dir, None, symlink rejection)
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], packet: str, env: dict[str, str]) -> str:
+                seen_cmds.append(cmd)
+                return json.dumps({"reply": {"ok": True}, "metadata": {}, "input_tokens": 1, "output_tokens": 1})
+
+            executor = AuthorExecutor(NetworkConfig(mode="direct"), run_fn=fake_run)
+            schema = {"type": "object", "required": ["ok"], "additionalProperties": False, "properties": {"ok": {"type": "boolean"}}}
+
+            ContainerLLMProvider(executor, name="deepseek", model="deepseek-chat", effort="low", auth_file=None).structured("hi", schema)
+            self.assertNotIn("/run/provider-auth:ro", " ".join(seen_cmds[-1]))
+
+            ContainerLLMProvider(executor, name="deepseek", model="deepseek-chat", effort="low", auth_file=proj_key).structured("hi", schema)
+            self.assertIn(f"{proj_key.resolve()}:/run/provider-auth:ro", seen_cmds[-1])
+
+            ContainerLLMProvider(executor, name="agy", model="gemini-pro-orchestrator-neon", effort="high", auth_file=agy_dir).structured("hi", schema)
+            self.assertIn(f"{agy_dir.resolve()}:/run/agy-auth:ro", seen_cmds[-1])
+
+            with self.assertRaises(OSError):
+                ContainerLLMProvider(executor, name="deepseek", model="deepseek-chat", effort="low", auth_file=sym_key).structured("hi", schema)
+
 
 if __name__ == "__main__":
     unittest.main()

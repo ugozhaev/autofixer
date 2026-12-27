@@ -278,9 +278,15 @@ class AuthorExecutor:
         agentic: AgenticContext | None = None,
     ) -> ProviderResult:
         self.preflight()
-        mounts = self._provider_mounts(provider, auth_file) if self._run_fn is None else (
-            ["-v", f"{auth_file.resolve()}:/run/provider-auth:ro"] if auth_file else []
-        )
+        if self._run_fn is None:
+            mounts = self._provider_mounts(provider, auth_file)
+        elif auth_file is not None:
+            if auth_file.is_symlink():
+                raise OSError(f"provider auth path must not be a symlink: {auth_file}")
+            target_mount = "/run/agy-auth:ro" if (provider == "agy" and auth_file.is_dir()) else "/run/provider-auth:ro"
+            mounts = ["-v", f"{auth_file.resolve()}:{target_mount}"]
+        else:
+            mounts = []
         req_timeout = 390
         extra_no_proxy: list[str] = []
         allowed_mcp_tools: list[str] = []
@@ -358,12 +364,22 @@ class AuthorExecutor:
 class ContainerLLMProvider:
     """Adapter presenting AuthorExecutor as an LLMProvider for ModelRouter."""
 
-    def __init__(self, executor: AuthorExecutor, *, name: str, model: str, effort: str, endpoint: str = ""):
+    def __init__(
+        self,
+        executor: AuthorExecutor,
+        *,
+        name: str,
+        model: str,
+        effort: str,
+        endpoint: str = "",
+        auth_file: Path | None = None,
+    ):
         self.executor = executor
         self.name = name
         self.model = model
         self.effort = effort
         self.endpoint = endpoint
+        self.auth_file = auth_file
 
     def structured(
         self,
@@ -378,6 +394,7 @@ class ContainerLLMProvider:
             effort=self.effort,
             prompt=prompt,
             schema=schema,
+            auth_file=self.auth_file,
             endpoint=self.endpoint,
             agentic=agentic,
         )

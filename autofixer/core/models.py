@@ -102,6 +102,18 @@ class ModelPolicy:
     agentic_executor: bool = False
     agentic_reviewer: bool = False
     investigate_first: bool = True
+    auth_paths: tuple[tuple[str, str], ...] = ()
+
+    def auth_path_for(self, *, provider: str, tier_name: str = "") -> str:
+        """Resolve per-project auth path override (tier name takes precedence over provider name)."""
+        if not self.auth_paths:
+            return ""
+        mapping = dict(self.auth_paths)
+        if tier_name and tier_name in mapping:
+            return mapping[tier_name]
+        if provider and provider in mapping:
+            return mapping[provider]
+        return ""
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,5 @@
 """Per-project model routing, complexity tier escalation, and independent stronger reviewer."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import tomllib
 from typing import Any, Callable
@@ -21,6 +21,7 @@ class TierSpec:
     endpoint: str = ""
     cost_per_1k_input_usd: float = 0.0
     cost_per_1k_output_usd: float = 0.0
+    auth_path: str = ""
 
     def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
         return (input_tokens / 1000.0) * self.cost_per_1k_input_usd + (
@@ -52,6 +53,14 @@ class ModelCatalog:
         )
         tiers: dict[str, TierSpec] = {}
         for name, cfg in (raw.get("tiers") or {}).items():
+            raw_auth = str(cfg.get("auth_path", "")).strip()
+            if raw_auth:
+                expanded = Path(raw_auth).expanduser()
+                if not expanded.is_absolute():
+                    expanded = target.parent / expanded
+                auth_path = str(expanded)
+            else:
+                auth_path = ""
             tiers[name] = TierSpec(
                 name=name,
                 provider=str(cfg["provider"]),
@@ -60,6 +69,7 @@ class ModelCatalog:
                 endpoint=str(cfg.get("endpoint", "")),
                 cost_per_1k_input_usd=float(cfg.get("cost_per_1k_input_usd", 0.0)),
                 cost_per_1k_output_usd=float(cfg.get("cost_per_1k_output_usd", 0.0)),
+                auth_path=auth_path,
             )
         if not tiers:
             raise ValueError("models catalog must define at least one tier")
@@ -80,6 +90,16 @@ class ModelRouter:
         self.provider_factory = provider_factory
         self.budgets = budgets
 
+    @staticmethod
+    def _apply_policy_auth(tier: TierSpec, policy: ModelPolicy) -> TierSpec:
+        override = policy.auth_path_for(provider=tier.provider, tier_name=tier.name)
+        return replace(tier, auth_path=override) if override else tier
+
+    def select_planner_tier(self, policy: ModelPolicy) -> TierSpec:
+        if policy.planner and policy.planner in self.catalog.tiers:
+            return self._apply_policy_auth(self.catalog.tiers[policy.planner], policy)
+        return self.select_executor_tier(policy, "low", 1)
+
     def select_executor_tier(
         self,
         policy: ModelPolicy,
@@ -94,7 +114,7 @@ class ModelRouter:
         tier_name = getattr(policy, COMPLEXITY_LADDER[idx])
         if tier_name not in self.catalog.tiers:
             raise ValueError(f"unknown model tier {tier_name!r} in project policy")
-        return self.catalog.tiers[tier_name]
+        return self._apply_policy_auth(self.catalog.tiers[tier_name], policy)
 
     def select_reviewer_tiers(self, policy: ModelPolicy) -> list[TierSpec]:
         names: list[str] = [policy.reviewer]
@@ -105,7 +125,7 @@ class ModelRouter:
         for name in names:
             if name not in self.catalog.tiers:
                 raise ValueError(f"unknown reviewer tier {name!r}")
-            tiers.append(self.catalog.tiers[name])
+            tiers.append(self._apply_policy_auth(self.catalog.tiers[name], policy))
         return tiers
 
     def select_reviewer_tier(self, policy: ModelPolicy) -> TierSpec:
@@ -121,7 +141,7 @@ class ModelRouter:
         for name in names:
             if name not in self.catalog.tiers:
                 raise ValueError(f"unknown triage tier {name!r}")
-            tiers.append(self.catalog.tiers[name])
+            tiers.append(self._apply_policy_auth(self.catalog.tiers[name], policy))
         return tiers
 
     def select_triage_tier(self, policy: ModelPolicy) -> TierSpec:
