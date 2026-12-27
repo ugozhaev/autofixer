@@ -179,17 +179,12 @@ def import_telegram_export(
             full_text = f"{text}\n\n[Thread replies]\n{joined}"
 
         scanned += 1
-        matched_rule: ChatChannelRule | None = None
-        match_reason = ""
-        for r in selected_rules:
-            mres = matcher.match_rule(r, full_text)
-            if mres.matched and mres.rule is not None:
-                matched_rule = mres.rule
-                match_reason = mres.reason
-                break
-        if matched_rule is None:
+        mres = matcher.match_rules(selected_rules, full_text)
+        if not mres.matched or mres.rule is None:
             skipped += 1
             continue
+        matched_rule = mres.rule
+        match_reason = mres.reason
 
         idem = f"msg:telegram:{chat_id}:{msg_id}"
         existing = service.store.get_idempotency(idem)

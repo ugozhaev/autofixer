@@ -210,7 +210,7 @@ class TestTriageExplorerAndWorkflows(unittest.TestCase):
                 if "relevant" in schema["properties"]:
                     msg = json.loads(prompt.split("\nDATA\n", 1)[1])["message"]
                     if "спасибо" in msg:
-                        return {"context": ctx, "relevant": False, "confidence": 0.05, "reason": "chatter"}
+                        return {"context": ctx, "relevant": False, "confidence": 0.95, "reason": "chatter"}
                     if tier.name == "fast":
                         return {"context": ctx, "relevant": False, "confidence": 0.55, "reason": "borderline"}
                     return {"context": ctx, "relevant": True, "confidence": 0.88, "reason": "real bug"}
