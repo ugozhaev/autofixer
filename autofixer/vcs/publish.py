@@ -10,7 +10,7 @@ from typing import Any, Callable
 from ..core.models import PatchSet, ProjectProfile, RepoConfig
 from ..core.receipts import ReceiptStore
 from .patch import validate_edit_path
-from .workspace import check_repo_clean, git_run
+from .workspace import check_repo_clean, git_run, resolve_base_ref
 
 SAFE_TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
@@ -37,7 +37,7 @@ def _is_ref_published(repo: RepoConfig, branch: str, base_sha: str, commit_sha: 
     current = git_run(root, "for-each-ref", "--format=%(objectname)", ref).decode().strip()
     if current != commit_sha:
         return False
-    accepted = git_run(root, "rev-parse", "--verify", "refs/heads/" + repo.base).decode().strip()
+    accepted = git_run(root, "rev-parse", "--verify", resolve_base_ref(repo.base)).decode().strip()
     if accepted != base_sha:
         return False
     parent = git_run(root, "show", "-s", "--format=%P", commit_sha).decode().strip()

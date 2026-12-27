@@ -1,4 +1,5 @@
 """Bitbucket Cloud draft PR hosting adapter (never auto-merges)."""
+import base64
 import json
 import os
 from typing import Any, Callable
@@ -6,20 +7,31 @@ import urllib.request
 
 from ...core.models import RepoConfig
 from ...core.security import redact_text
-from .base import format_pr_body
+from .base import format_pr_body, lookup_netrc_credentials, push_branch_for_pr
 
 
 class BitbucketHostingProvider:
     def __init__(self, *, http_call: Callable[[str, str, dict[str, Any] | None], Any] | None = None):
         self._http_call = http_call
 
+    def _auth_header(self, repo_cfg: RepoConfig) -> str:
+        token = os.environ.get(repo_cfg.delivery.token_env, "").strip() if repo_cfg.delivery.token_env else ""
+        if token:
+            if ":" in token:
+                enc = base64.b64encode(token.encode("utf-8")).decode("ascii")
+                return f"Basic {enc}"
+            return f"Bearer {token}"
+        creds = lookup_netrc_credentials("bitbucket")
+        if creds is not None:
+            enc = base64.b64encode(f"{creds[0]}:{creds[1]}".encode("utf-8")).decode("ascii")
+            return f"Basic {enc}"
+        raise RuntimeError("missing Bitbucket delivery credentials (token_env or ~/.netrc)")
+
     def _request(self, repo_cfg: RepoConfig, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         if self._http_call is not None:
             return self._http_call(method, path, body)
         base = (repo_cfg.delivery.endpoint or "https://api.bitbucket.org/2.0").rstrip("/")
-        token = os.environ.get(repo_cfg.delivery.token_env, "").strip() if repo_cfg.delivery.token_env else ""
-        if not token:
-            raise RuntimeError("missing Bitbucket delivery token")
+        auth_header = self._auth_header(repo_cfg)
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(
             f"{base}{path}",
@@ -27,7 +39,7 @@ class BitbucketHostingProvider:
             method=method,
             headers={
                 "Accept": "application/json",
-                "Authorization": f"Bearer {token}",
+                "Authorization": auth_header,
                 **({"Content-Type": "application/json"} if data is not None else {}),
             },
         )
@@ -44,6 +56,9 @@ class BitbucketHostingProvider:
         sibling_prs: dict[str, str] | None = None,
         merge_order: tuple[str, ...] = (),
     ) -> str:
+        if self._http_call is None:
+            push_branch_for_pr(repo_cfg, branch)
+        target = repo_cfg.delivery.target_branch or repo_cfg.base.rsplit("/", 1)[-1]
         res = self._request(
             repo_cfg,
             "POST",
@@ -51,7 +66,7 @@ class BitbucketHostingProvider:
             {
                 "title": f"[DRAFT] {title}",
                 "source": {"branch": {"name": branch}},
-                "destination": {"branch": {"name": repo_cfg.base}},
+                "destination": {"branch": {"name": target}},
                 "description": format_pr_body(body, sibling_prs=sibling_prs, merge_order=merge_order),
                 "close_source_branch": False,
             },

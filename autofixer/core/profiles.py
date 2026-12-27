@@ -176,6 +176,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
             provider=deliv_provider,
             remote=str(deliv_raw.get("remote", "origin")).strip() or "origin",
             repo=str(deliv_raw.get("repo", "")).strip(),
+            target_branch=str(deliv_raw.get("target_branch", "")).strip(),
             merge_order=int(deliv_raw.get("merge_order", 0)),
             endpoint=str(deliv_raw.get("endpoint", "")).strip(),
             token_env=str(deliv_raw.get("token_env", "")).strip(),

@@ -36,6 +36,7 @@ class DeliveryPolicy:
     provider: str = ""
     remote: str = "origin"
     repo: str = ""
+    target_branch: str = ""
     merge_order: int = 0
     endpoint: str = ""
     token_env: str = ""

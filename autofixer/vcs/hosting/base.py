@@ -1,7 +1,61 @@
 """Optional draft PR/MR hosting protocol and cross-repo description formatter (never auto-merges)."""
+from pathlib import Path
+import shlex
 from typing import Protocol
 
 from ...core.models import RepoConfig
+from ..workspace import git_run
+
+
+def lookup_netrc_credentials(host_hint: str) -> tuple[str, str] | None:
+    """Line-by-line ~/.netrc lookup tolerant of custom headers/comments; returns (login, password) or None."""
+    netrc_path = Path.home() / ".netrc"
+    if not netrc_path.is_file() or netrc_path.is_symlink():
+        return None
+    hint = host_hint.strip().lower()
+    if not hint:
+        return None
+    current_match = False
+    login = ""
+    password = ""
+    for raw_line in netrc_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        i = 0
+        while i < len(tokens):
+            key = tokens[i].lower()
+            if key == "machine" and i + 1 < len(tokens):
+                if current_match and login and password:
+                    return login, password
+                mach = tokens[i + 1].strip().lower()
+                current_match = (mach == hint) or (hint in mach) or (mach in hint)
+                login = ""
+                password = ""
+                i += 2
+                continue
+            if current_match and key == "login" and i + 1 < len(tokens):
+                login = tokens[i + 1]
+                i += 2
+                continue
+            if current_match and key == "password" and i + 1 < len(tokens):
+                password = tokens[i + 1]
+                i += 2
+                continue
+            i += 1
+    if current_match and login and password:
+        return login, password
+    return None
+
+
+def push_branch_for_pr(repo_cfg: RepoConfig, branch: str) -> None:
+    """Push a locally published repair branch (strictly non-force) to the configured remote before opening a PR."""
+    remote = repo_cfg.delivery.remote or "origin"
+    git_run(repo_cfg.path.resolve(), "push", "-u", remote, branch, timeout=60)
 
 
 def format_pr_body(

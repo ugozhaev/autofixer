@@ -587,14 +587,27 @@ class SupervisorEngine:
             rid = str(run["run_id"])
             flag = f"supervisor:notified:published:{rid}"
             human = format_run_summary(run)
+            raw_prs = run.get("pr_urls")
+            pr_map = raw_prs if isinstance(raw_prs, dict) else {}
+            if pr_map:
+                pr_lines = "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_map.items()))
+                pr_block = f"\nPR по задаче:\n{pr_lines}" if "PR:" not in human else ""
+                done_line = f"открыты PR ({len(pr_map)} репо) из ветки {run['branch']}, офлайн-тесты и ревью пройдены (в прод ничего не выкатывалось)."
+                you_line = "перейди по ссылкам PR выше, проверь изменения и смержи вручную."
+                hdr = f"[Autofixer · Готовы PR] {run['project_id']} · {run['task_key']}"
+            else:
+                pr_block = ""
+                done_line = f"правка собрана в локальной ветке {run['branch']}, офлайн-тесты и ревью пройдены (в прод ничего не выкатывалось)."
+                you_line = f"проверь ветку {run['branch']} и при необходимости смержи вручную."
+                hdr = f"[Autofixer · Готова ветка] {run['project_id']} · {run['task_key']}"
             msg = (
-                f"[Autofixer · Готова ветка] {run['project_id']} · {run['task_key']}\n"
-                f"{human}\n"
-                f"Что сделано: правка собрана в локальной ветке {run['branch']}, офлайн-тесты и ревью пройдены (в прод ничего не выкатывалось).\n"
-                f"Что будет дальше: ветка ждёт ручного ревью и мержа.\n"
-                f"Что делать тебе: проверь ветку {run['branch']} и при необходимости смержи вручную."
+                f"{hdr}\n"
+                f"{human}{pr_block}\n"
+                f"Что сделано: {done_line}\n"
+                f"Что будет дальше: изменения ждут ручного ревью и мержа.\n"
+                f"Что делать тебе: {you_line}"
             )
             if self._notify_once(flag, msg, apply=apply):
-                report["notifications"].append({"type": "published", "run_id": rid, "project_id": run["project_id"], "task_key": run["task_key"], "branch": run["branch"]})
+                report["notifications"].append({"type": "published", "run_id": rid, "project_id": run["project_id"], "task_key": run["task_key"], "branch": run["branch"], "pr_urls": pr_map})
 
         return report

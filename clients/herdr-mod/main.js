@@ -370,6 +370,23 @@ export default class AutofixerPanel extends View {
                           .text_color(t.muted)
                           .child(r.human_summary)
                       )
+                    )
+                    .when(Boolean(r.pr_urls && Object.keys(r.pr_urls).length), (el) =>
+                      el.children(
+                        Object.entries(r.pr_urls)
+                          .sort()
+                          .map(([alias, url]) =>
+                            div()
+                              .w_full()
+                              .min_w(0)
+                              .pl(12)
+                              .truncate()
+                              .text_size(10.5)
+                              .text_color(t.accent || t.working)
+                              .tooltip(String(url))
+                              .child(`PR ${alias}: ${url}`)
+                          )
+                      )
                     );
                 })
               )

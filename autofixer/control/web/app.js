@@ -67,6 +67,21 @@
         summary.textContent = run.human_summary;
         div.appendChild(summary);
       }
+      if (run.pr_urls && Object.keys(run.pr_urls).length) {
+        const prRow = document.createElement("div");
+        prRow.className = "pr-links";
+        for (const [alias, url] of Object.entries(run.pr_urls).sort()) {
+          if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
+            const a = document.createElement("a");
+            a.href = url;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = `PR: ${alias}`;
+            prRow.appendChild(a);
+          }
+        }
+        if (prRow.childNodes.length) div.appendChild(prRow);
+      }
       runsBox.appendChild(div);
     }
 

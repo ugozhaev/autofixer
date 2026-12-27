@@ -39,13 +39,41 @@ class TestHostingAndRunners(unittest.TestCase):
         comments = gh.list_review_comments(repo_cfg=repo_cfg, pr_number=1)
         self.assertNotIn("abc123", comments[0])
 
-        fj = ForgejoHostingProvider(http_call=lambda m, p, b: {"html_url": "https://git.example.com/org/api/pulls/3"})
-        self.assertIn("/pulls/3", fj.open_draft_pr(repo_cfg=repo_cfg, branch="repair/x-v1", title="Fix", body="B"))
-
-        bb = BitbucketHostingProvider(
-            http_call=lambda m, p, b: {"links": {"html": {"href": "https://bitbucket.org/org/api/pull-requests/4"}}}
+        fj_calls = []
+        fj = ForgejoHostingProvider(
+            http_call=lambda m, p, b: (fj_calls.append((m, p, b)) or {"html_url": "https://git.example.com/org/api/pulls/3"})
         )
-        self.assertIn("/pull-requests/4", bb.open_draft_pr(repo_cfg=repo_cfg, branch="repair/x-v1", title="Fix", body="B"))
+        self.assertIn("/pulls/3", fj.open_draft_pr(repo_cfg=repo_cfg, branch="repair/x-v1", title="Fix", body="B"))
+        self.assertEqual(fj_calls[0][2]["base"], "main")
+
+        bb_calls = []
+        bb_repo = RepoConfig(
+            alias="web",
+            path=Path("/tmp/web"),
+            base="origin/master",
+            edit_paths=("src/**",),
+            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/web", target_branch="master"),
+        )
+        bb = BitbucketHostingProvider(
+            http_call=lambda m, p, b: (bb_calls.append((m, p, b)) or {"links": {"html": {"href": "https://bitbucket.org/org/web/pull-requests/4"}}})
+        )
+        self.assertIn("/pull-requests/4", bb.open_draft_pr(repo_cfg=bb_repo, branch="repair/x-v1", title="Fix", body="B"))
+        self.assertEqual(bb_calls[0][2]["destination"]["branch"]["name"], "master")
+
+        from autofixer.core.summary import build_published_summary
+        from autofixer.vcs.workspace import resolve_base_ref
+
+        self.assertEqual(resolve_base_ref("origin/master"), "refs/remotes/origin/master")
+        self.assertEqual(resolve_base_ref("master"), "refs/heads/master")
+        summary = build_published_summary(
+            task_title="Fix bug",
+            branch="repair/x-v1",
+            repo_count=2,
+            file_count=3,
+            pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/4", "api": "https://git.example.com/org/api/pulls/3"},
+        )
+        self.assertIn("- api: https://git.example.com/org/api/pulls/3", summary)
+        self.assertIn("- web: https://bitbucket.org/org/web/pull-requests/4", summary)
 
     def test_external_plugin_runner_and_remote_runner(self):
         with tempfile.TemporaryDirectory() as tmp:

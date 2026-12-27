@@ -7,7 +7,7 @@ import urllib.request
 
 from ...core.models import RepoConfig
 from ...core.security import redact_text
-from .base import format_pr_body
+from .base import format_pr_body, push_branch_for_pr
 
 
 class GitHubHostingProvider:
@@ -46,6 +46,9 @@ class GitHubHostingProvider:
         sibling_prs: dict[str, str] | None = None,
         merge_order: tuple[str, ...] = (),
     ) -> str:
+        if self._http_call is None:
+            push_branch_for_pr(repo_cfg, branch)
+        target = repo_cfg.delivery.target_branch or repo_cfg.base.rsplit("/", 1)[-1]
         res = self._request(
             repo_cfg,
             "POST",
@@ -53,7 +56,7 @@ class GitHubHostingProvider:
             {
                 "title": title,
                 "head": branch,
-                "base": repo_cfg.base,
+                "base": target,
                 "body": format_pr_body(body, sibling_prs=sibling_prs, merge_order=merge_order),
                 "draft": True,
             },

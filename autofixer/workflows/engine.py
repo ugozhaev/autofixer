@@ -812,23 +812,36 @@ class WorkflowEngine:
                         )
 
                         pr_urls: dict[str, str] = {}
+                        pr_errors: dict[str, str] = {}
                         if self.hosting_factory is not None:
-                            for alias in pub.commits:
+                            ordered_aliases = [
+                                a for a in profile.cross_repo.merge_order if a in pub.commits
+                            ] + [a for a in sorted(pub.commits) if a not in profile.cross_repo.merge_order]
+                            for alias in ordered_aliases:
                                 deliv = profile.repos[alias].delivery
                                 if deliv.mode == "draft_pr" and deliv.provider:
-                                    provider = self.hosting_factory(deliv.provider)
-                                    pr_urls[alias] = provider.open_draft_pr(
-                                        repo_cfg=profile.repos[alias],
-                                        branch=pub.branch,
-                                        title=f"[{task.key}] {redact_text(task.title)}",
-                                        body=f"Automated draft PR for {task.key}.\n\n{review.summary}",
-                                        sibling_prs=dict(pr_urls),
-                                        merge_order=profile.cross_repo.merge_order,
-                                    )
+                                    try:
+                                        provider = self.hosting_factory(deliv.provider)
+                                        pr_urls[alias] = provider.open_draft_pr(
+                                            repo_cfg=profile.repos[alias],
+                                            branch=pub.branch,
+                                            title=f"[{task.key}] {redact_text(task.title)}",
+                                            body=f"Automated draft PR for {task.key}.\n\n{review.summary}",
+                                            sibling_prs=dict(pr_urls),
+                                            merge_order=profile.cross_repo.merge_order,
+                                        )
+                                    except Exception as exc:
+                                        err_s = redact_text(str(exc))[:240]
+                                        pr_errors[alias] = err_s
+                                        self.journal.emit(
+                                            run_id, "publish_pr", "rejected",
+                                            {"repo": alias, "branch": pub.branch, "error": err_s},
+                                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                        )
 
                         self.journal.emit(
                             run_id, "publish", "confirmed",
-                            {"branch": pub.branch, "commits": pub.commits, "pr_urls": pr_urls},
+                            {"branch": pub.branch, "commits": pub.commits, "pr_urls": pr_urls, **({"pr_errors": pr_errors} if pr_errors else {})},
                             project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                         )
                         cause_txt = (
@@ -850,6 +863,7 @@ class WorkflowEngine:
                             branch=pub.branch,
                             repo_count=len(pub.commits),
                             file_count=changed_count,
+                            pr_urls=pr_urls,
                         )
                         self.store.upsert_run(
                             run_id=run_id, project_id=profile.id, board_id=task.board_id,

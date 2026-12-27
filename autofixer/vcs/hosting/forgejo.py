@@ -1,25 +1,38 @@
 """Forgejo / Gitea draft PR hosting adapter (never auto-merges)."""
+import base64
 import json
 import os
 from typing import Any, Callable
+import urllib.parse
 import urllib.request
 
 from ...core.models import RepoConfig
 from ...core.security import redact_text
-from .base import format_pr_body
+from .base import format_pr_body, lookup_netrc_credentials, push_branch_for_pr
 
 
 class ForgejoHostingProvider:
     def __init__(self, *, http_call: Callable[[str, str, dict[str, Any] | None], Any] | None = None):
         self._http_call = http_call
 
+    def _auth_header(self, repo_cfg: RepoConfig, base: str) -> str:
+        token = os.environ.get(repo_cfg.delivery.token_env, "").strip() if repo_cfg.delivery.token_env else ""
+        if token:
+            return f"token {token}"
+        host = (urllib.parse.urlparse(base).hostname or "").strip()
+        creds = lookup_netrc_credentials(host) if host else None
+        if creds is not None:
+            enc = base64.b64encode(f"{creds[0]}:{creds[1]}".encode("utf-8")).decode("ascii")
+            return f"Basic {enc}"
+        raise RuntimeError("missing Forgejo delivery credentials (token_env or ~/.netrc)")
+
     def _request(self, repo_cfg: RepoConfig, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         if self._http_call is not None:
             return self._http_call(method, path, body)
         base = repo_cfg.delivery.endpoint.rstrip("/")
-        token = os.environ.get(repo_cfg.delivery.token_env, "").strip() if repo_cfg.delivery.token_env else ""
-        if not base or not token:
-            raise RuntimeError("missing Forgejo endpoint or token")
+        if not base:
+            raise RuntimeError("missing Forgejo endpoint")
+        auth_header = self._auth_header(repo_cfg, base)
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(
             f"{base}/api/v1{path}",
@@ -27,7 +40,7 @@ class ForgejoHostingProvider:
             method=method,
             headers={
                 "Accept": "application/json",
-                "Authorization": f"token {token}",
+                "Authorization": auth_header,
                 **({"Content-Type": "application/json"} if data is not None else {}),
             },
         )
@@ -44,6 +57,9 @@ class ForgejoHostingProvider:
         sibling_prs: dict[str, str] | None = None,
         merge_order: tuple[str, ...] = (),
     ) -> str:
+        if self._http_call is None:
+            push_branch_for_pr(repo_cfg, branch)
+        target = repo_cfg.delivery.target_branch or repo_cfg.base.rsplit("/", 1)[-1]
         draft_title = title if title.startswith("WIP:") else f"WIP: {title}"
         res = self._request(
             repo_cfg,
@@ -52,7 +68,7 @@ class ForgejoHostingProvider:
             {
                 "title": draft_title,
                 "head": branch,
-                "base": repo_cfg.base,
+                "base": target,
                 "body": format_pr_body(body, sibling_prs=sibling_prs, merge_order=merge_order),
             },
         )

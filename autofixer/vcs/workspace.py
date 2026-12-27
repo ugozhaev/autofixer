@@ -17,14 +17,23 @@ from ..core.security import is_forbidden_path, is_safe_relative_path, validate_s
 logger = logging.getLogger("autofixer.vcs.workspace")
 
 
-def git_run(repo_root: Path, *args: str, data: bytes | None = None, index: str | None = None) -> bytes:
+def git_run(
+    repo_root: Path,
+    *args: str,
+    data: bytes | None = None,
+    index: str | None = None,
+    timeout: int = 20,
+) -> bytes:
     env = {
         "HOME": os.environ.get("HOME", "/tmp"),
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HUSKY": "0",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
     }
+    if os.environ.get("SSH_AUTH_SOCK"):
+        env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
     if index:
         env["GIT_INDEX_FILE"] = index
     return subprocess.run(
@@ -46,7 +55,7 @@ def git_run(repo_root: Path, *args: str, data: bytes | None = None, index: str |
         input=data,
         capture_output=True,
         check=True,
-        timeout=20,
+        timeout=timeout,
     ).stdout
 
 
@@ -74,19 +83,30 @@ def path_matches_any(path: str, patterns: tuple[str, ...]) -> bool:
     return any(match_glob(path, pat) for pat in patterns)
 
 
+def resolve_base_ref(base: str) -> str:
+    """Resolve `origin/master` -> `refs/remotes/origin/master` or `master` -> `refs/heads/master`."""
+    if base.startswith("refs/"):
+        return base
+    if "/" in base:
+        return "refs/remotes/" + base
+    return "refs/heads/" + base
+
+
 def check_repo_clean(repo: RepoConfig, expected_base: str | None = None) -> str:
     root = repo.path.resolve()
     if root != repo.path.resolve() or not root.is_dir():
         raise ValueError(f"repository path does not exist: {repo.path}")
-    accepted = git_run(root, "rev-parse", "--verify", "refs/heads/" + repo.base).decode().strip()
-    head = git_run(root, "rev-parse", "--verify", "HEAD").decode().strip()
-    if head != accepted:
-        raise ValueError(f"repo {repo.alias}: HEAD ({head[:8]}) != accepted base {repo.base} ({accepted[:8]})")
+    base_ref = resolve_base_ref(repo.base)
+    accepted = git_run(root, "rev-parse", "--verify", base_ref).decode().strip()
+    if base_ref.startswith("refs/heads/"):
+        head = git_run(root, "rev-parse", "--verify", "HEAD").decode().strip()
+        if head != accepted:
+            raise ValueError(f"repo {repo.alias}: HEAD ({head[:8]}) != accepted base {repo.base} ({accepted[:8]})")
+        dirty = git_run(root, "status", "--porcelain", "--untracked-files=all")
+        if dirty:
+            raise ValueError(f"repo {repo.alias}: working tree has uncommitted or untracked files")
     if expected_base is not None and accepted != expected_base:
         raise ValueError(f"repo {repo.alias}: base branch drifted from {expected_base[:8]} to {accepted[:8]}")
-    dirty = git_run(root, "status", "--porcelain", "--untracked-files=all")
-    if dirty:
-        raise ValueError(f"repo {repo.alias}: working tree has uncommitted or untracked files")
     return accepted
 
 
@@ -302,8 +322,15 @@ def open_multi_repo_workspace(profile: ProjectProfile, task_key: str, task_versi
             try:
                 repo_root = repo_cfg.path.resolve()
                 if not git_run(repo_root, "status", "--porcelain").strip():
-                    git_run(repo_root, "fetch", "origin", repo_cfg.base)
+                    git_run(repo_root, "fetch", "origin", repo_cfg.base, timeout=30)
                     git_run(repo_root, "merge", "--ff-only", f"origin/{repo_cfg.base}")
+            except subprocess.SubprocessError:
+                pass
+        elif resolve_base_ref(repo_cfg.base).startswith("refs/remotes/") and "/" in repo_cfg.base:
+            # Best-effort refresh of remote tracking ref (e.g. origin/master) without touching working tree.
+            try:
+                remote_name, remote_branch = repo_cfg.base.split("/", 1)
+                git_run(repo_cfg.path.resolve(), "fetch", remote_name, remote_branch, timeout=30)
             except subprocess.SubprocessError:
                 pass
         bases[alias] = check_repo_clean(repo_cfg)

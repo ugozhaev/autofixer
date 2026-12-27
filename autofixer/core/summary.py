@@ -84,6 +84,7 @@ def build_published_summary(
     branch: str = "",
     repo_count: int = 0,
     file_count: int = 0,
+    pr_urls: dict[str, str] | None = None,
 ) -> str:
     """Build a concise human-readable summary stored on published runs and board comments."""
     lines: list[str] = []
@@ -105,6 +106,10 @@ def build_published_summary(
         scope_bits.append(f"файлов: {file_count}")
     scope_txt = f" ({', '.join(scope_bits)})" if scope_bits else ""
     lines.append(f"Проверка: офлайн-тесты и ревью пройдены{scope_txt}.")
+    if pr_urls:
+        lines.append("PR:")
+        for alias, url in sorted(pr_urls.items()):
+            lines.append(f"- {alias}: {url}")
     return "\n".join(lines)
 
 
