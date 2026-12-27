@@ -279,6 +279,26 @@ class VibeTracker:
         except TrackerError:
             return []
 
+    def _merge_updated(self, original: Task, updated: dict[str, Any], *, fallback_status: str = "") -> Task:
+        mapped = self._to_task(updated)
+        return Task(
+            board_id=original.board_id,
+            key=mapped.key or original.key,
+            version=mapped.version or original.version,
+            title=mapped.title or original.title,
+            description=mapped.description or original.description,
+            status=mapped.status or fallback_status or original.status,
+            labels=mapped.labels or original.labels,
+            task_type=mapped.task_type or original.task_type,
+            assignee=mapped.assignee or original.assignee,
+            url=mapped.url or original.url,
+            created_at=mapped.created_at or original.created_at,
+            updated_at=mapped.updated_at or original.updated_at,
+            sprint_id=mapped.sprint_id or original.sprint_id,
+            comments=mapped.comments or original.comments,
+            metadata={**original.metadata, **mapped.metadata},
+        )
+
     def move_to_active_sprint(self, task: Task, *, idempotency_key: str) -> Task:
         ack = self._call(
             "update_task",
@@ -292,7 +312,7 @@ class VibeTracker:
         updated = ack.get("task") or {}
         if updated.get("key") != task.key:
             raise TrackerError("unconfirmed sprint move")
-        return self._to_task(updated)
+        return self._merge_updated(task, updated)
 
     def get_task(self, key: str) -> Task:
         data = self._call("get_task", {"keys": [key], "includeDescription": True})
@@ -353,7 +373,7 @@ class VibeTracker:
         updated = ack.get("task") or {}
         if updated.get("key") != task.key or int(updated.get("version", 0)) <= task.version:
             raise TrackerError("unconfirmed transition")
-        return self._to_task(updated)
+        return self._merge_updated(task, updated, fallback_status=column)
 
     def create_task(
         self,

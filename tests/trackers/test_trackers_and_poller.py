@@ -161,6 +161,8 @@ class TestTrackersAndPoller(unittest.TestCase):
                 }
             if tool == "list_task_comments":
                 return {"items": [{"content": "Already resolved in commit abc123"}]}
+            if tool == "update_task":
+                return {"task": {"key": "DEMO-1", "version": 2}}
             return {}
 
         vibe = VibeTracker(TrackerConfig(board_id="v1", type="vibe", project="DEMO"), transport=vibe_transport)
@@ -171,6 +173,12 @@ class TestTrackersAndPoller(unittest.TestCase):
 
         hydrated = vibe.get_task("DEMO-1")
         self.assertEqual(hydrated.comments, ("Already resolved in commit abc123",))
+        claimed = vibe.claim(hydrated, idempotency_key="claim-1")
+        self.assertEqual(claimed.version, 2)
+        self.assertEqual(claimed.title, "Old bug")
+        self.assertEqual(claimed.description, "Desc")
+        self.assertEqual(claimed.status, "IN PROGRESS")
+        self.assertEqual(claimed.comments, ("Already resolved in commit abc123",))
 
         gh = GitHubIssuesTracker(
             TrackerConfig(board_id="g1", type="github", repo="org/repo", todo="open"),
