@@ -60,7 +60,7 @@ class RepoExplorer:
         body["context"] = ctx
         prompt = (
             "Select up to max_files relevant <repo_alias>/<path> files from tree to inspect for this task. "
-            "Include AGENTS.md or key interfaces if helpful. Return JSON matching schema.\nDATA\n"
+            "Include AGENTS.md or key interfaces if helpful. Echo context exactly. Return JSON matching schema.\nDATA\n"
             + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
         )
         def parse(res: Any, _cost: float) -> tuple[bool, dict[str, dict[str, str]]]:

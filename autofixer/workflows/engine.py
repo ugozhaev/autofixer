@@ -158,16 +158,15 @@ class WorkflowEngine:
                     if run_audit and profile.models.agentic_executor and not is_backlog:
                         from ..vcs.git_audit import collect_git_evidence
                         git_pre = collect_git_evidence(profile, task, ws.bases)
-                        if (
-                            not git_pre.has_post_creation_commits
-                            and not git_pre.key_commits
-                            and not git_pre.active_dev_branches
-                        ):
+                        if not git_pre.key_commits and not git_pre.active_dev_branches:
                             run_audit = False
 
                     if run_audit and self.auditor is not None:
                         if profile.models.agentic_executor and self.explorer is not None and not files_by_repo:
-                            files_by_repo = self.explorer.select_files(profile, ws, task, run_id)
+                            try:
+                                files_by_repo = self.explorer.select_files(profile, ws, task, run_id)
+                            except (ValueError, OSError):
+                                files_by_repo = {}
                         audit_report = self.auditor.audit(
                             profile, task, ws, files_by_repo, run_id=run_id, base_complexity=complexity
                         )
