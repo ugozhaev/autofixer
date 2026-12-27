@@ -32,11 +32,11 @@
 
 ## 5. Echelon 3 — Embedded Web UI, Messengers, MCP Server, Herdr Mod & Optional Telemetry Sinks
 
-- [ ] 5.1 Implement embedded Web UI under `autofixer/control/web/` served by `autofixer control` over `/api/v1/*` and SSE (project/board status, live runs, budgets, quarantine, multi-repo diff viewer, pause/kill-switch, approve/reject controls); verify HTTP serving and API integration tests pass in Docker.
-- [ ] 5.2 Implement `autofixer/messengers/base.py` and `autofixer/messengers/telegram.py` with strict `allowed_user_ids`/`allowed_chat_ids` allowlist, status/pause/approval commands, idea inbox, and formalization to board tickets via `ControlService`; verify unauthorized-sender rejection and authorized command/intake tests pass in Docker.
-- [ ] 5.3 Implement `autofixer/control/mcp.py` (`autofixer mcp` stdio/HTTP MCP server exposing scoped Service API tools with JSON Schema) and create standalone optional `clients/herdr-mod/` (`gpui-kit` mod consuming `/api/v1/*` + README); verify MCP tool-call contract tests pass in Docker.
-- [ ] 5.4 Implement fail-safe optional telemetry sinks under `autofixer/observability/sinks/` (`clickhouse.py` configurable durable spool, `otlp.py` GenAI traces for self-hosted Langfuse v3 / Phoenix / Grafana metadata-only by default, and `sentry.py` scrubbed crash hook); verify sink failure isolation and payload sanitization tests pass in Docker.
-- [ ] 5.5 Update `README.md`, `AGENTS.md`, `STATE.md`, and `check.sh` with full usage/architecture documentation and run full end-to-end verification (`bash check.sh tests` + `docker compose config -q` across all `docker/*.compose.yaml` + repo-hygiene check); verify 100% pass in Docker.
+- [x] 5.1 Implement embedded Web UI under `autofixer/control/web/` served by `autofixer control` over `/api/v1/*` and SSE (project/board status, live runs, budgets, quarantine, multi-repo diff viewer, pause/kill-switch, approve/reject controls); verify HTTP serving and API integration tests pass in Docker.
+- [x] 5.2 Implement `autofixer/messengers/base.py` and `autofixer/messengers/telegram.py` with strict `allowed_user_ids`/`allowed_chat_ids` allowlist, status/pause/approval commands, idea inbox, and formalization to board tickets via `ControlService`; verify unauthorized-sender rejection and authorized command/intake tests pass in Docker.
+- [x] 5.3 Implement `autofixer/control/mcp.py` (`autofixer mcp` stdio/HTTP MCP server exposing scoped Service API tools with JSON Schema) and create standalone optional `clients/herdr-mod/` (`gpui-kit` mod consuming `/api/v1/*` + README); verify MCP tool-call contract tests pass in Docker.
+- [x] 5.4 Implement fail-safe optional telemetry sinks under `autofixer/observability/sinks/` (`clickhouse.py` configurable durable spool, `otlp.py` GenAI traces for self-hosted Langfuse v3 / Phoenix / Grafana metadata-only by default, and `sentry.py` scrubbed crash hook); verify sink failure isolation and payload sanitization tests pass in Docker.
+- [x] 5.5 Update `README.md`, `AGENTS.md`, `STATE.md`, and `check.sh` with full usage/architecture documentation and run full end-to-end verification (`bash check.sh tests` + `docker compose config -q` across all `docker/*.compose.yaml` + repo-hygiene check); verify 100% pass in Docker.
 
 ## Workflow follow-up
 

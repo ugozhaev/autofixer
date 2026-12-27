@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Autofixer Control Panel</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <h1>Autofixer Control Panel</h1>
+    <div class="auth-bar">
+      <input id="token" type="password" placeholder="Bearer token" />
+      <button id="connectBtn">Connect</button>
+      <button id="pauseBtn" class="danger">Pause All</button>
+      <button id="resumeBtn">Resume All</button>
+    </div>
+  </header>
+  <main>
+    <section class="grid">
+      <article class="card">
+        <h2>Status &amp; Budgets</h2>
+        <pre id="statusBox">Not connected</pre>
+      </article>
+      <article class="card">
+        <h2>Pending Approvals</h2>
+        <div id="approvalsBox">None</div>
+      </article>
+    </section>
+    <section class="grid">
+      <article class="card">
+        <h2>Recent Runs</h2>
+        <div id="runsBox">No runs yet</div>
+      </article>
+      <article class="card">
+        <h2>Unified Multi-Repo Diff</h2>
+        <pre id="diffBox">Select a run to inspect diff</pre>
+      </article>
+    </section>
+    <section class="grid">
+      <article class="card">
+        <h2>Quick Intake / Idea</h2>
+        <textarea id="ideaText" rows="3" placeholder="Describe a bug, feature, or idea..."></textarea>
+        <div class="row">
+          <input id="ideaProject" placeholder="Project ID (optional)" />
+          <button id="sendIdeaBtn">Submit Idea</button>
+        </div>
+      </article>
+      <article class="card">
+        <h2>Live Events (SSE)</h2>
+        <pre id="eventsBox"></pre>
+      </article>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -16,7 +16,27 @@ Universal, open-source autonomous multi-repo development and repair platform wit
 - `autofixer/messengers/` — allowlisted messenger gateway (starting with Telegram).
 - `autofixer/observability/` — sanitized JSON stdout logs, zero-dependency SQLite WAL journal/state, and optional fail-safe sinks (`clickhouse`, `otlp` for Langfuse/Phoenix/Grafana, `sentry`).
 - `docker/` — autonomous Docker Compose definitions (`author`, `candidate`, `vpn`, `keeper`, `test`).
+- `clients/herdr-mod/` — optional standalone Herdr Desktop (`gpui-kit`) status/approval panel consuming `/api/v1/*`.
 - `examples/` — sanitized profile, model routing, and runtime configuration templates (real profiles and secrets live strictly outside this repository).
+
+## CLI Usage
+
+```sh
+# Validate an external multi-repo profile
+python3 -m autofixer.cli validate-profile --profile /path/to/profile.toml
+
+# Export profile JSON Schema
+python3 -m autofixer.cli validate-profile --schema
+
+# Inspect local state and budgets
+python3 -m autofixer.cli status --profiles-dir /path/to/profiles
+
+# Start HTTP/OpenAPI/SSE Control API + embedded Web UI
+AUTOFIXER_CONTROL_TOKEN=... python3 -m autofixer.cli control --profiles-dir /path/to/profiles --port 8420
+
+# Run stdio MCP server over the same Service API
+python3 -m autofixer.cli mcp --profiles-dir /path/to/profiles --scope read
+```
 
 ## Verification
 

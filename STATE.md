@@ -2,24 +2,24 @@
 
 ## Назначение
 
-Универсальный автономный автофиксер, который чинит произвольные целевые репозитории по задачам из трекера (на старте TH Vibe). В ядре нет привязки к конкретным проектам: любой проект подключается снаружи через доверенный профиль и `--repo`.
+Универсальная открытая мульти-репо платформа автономной разработки и автопочинки (`https://github.com/ugozhaev/autofixer`). Ядро не содержит доменной логики, внутренних URL или секретов; все рабочие профили, ключи, VPN-конфиги и оракулы подключаются снаружи.
 
 ## Текущий этап
 
-**Инициализирован OpenSpec и подготовлен полный план развития `autofixer-platform` (proposal, 7 capability-спецификаций, design, 22 задачи по 3 эшелонам). Базовые тесты легаси-кода в Docker: `23/23 OK`. Ожидается команда на реализацию (`apply`).**
+**Реализованы все 3 эшелона OpenSpec change `autofixer-platform` (23/23 задач), все изменения запушены в `https://github.com/ugozhaev/autofixer` (`main`), проверки в Docker (`bash check.sh all`) зелёные (`33/33 OK` + 5/5 compose-файлов + repo-hygiene).**
 
-### Что уже сделано
+### Что реализовано
 
-- Создан открытый пустой репозиторий `https://github.com/ugozhaev/autofixer` (пуш только после полной очистки от внутренних URL/путей и пересборки ядра).
-- Инициализирован OpenSpec (`openspec/config.yaml`) и создан валидный change `openspec/changes/autofixer-platform/` со спецификациями на всю платформу: внешние мульти-репо профили, двухфазный VCS + PR/rework, трекер-независимые доски + triage + мониторы логов, LLM-роутер + раздельный ревьюер + бюджеты + штатный VPN, офлайн `candidate` + плагин/remote раннеры + пайплайны (`bugfix`/`feature`/`chore`/`research`/`self-repair`), единый Control API + Web UI + мессенджеры + MCP + Herdr-мод, SQLite WAL + JSON-логи + опциональные синки (ClickHouse/OTLP/Sentry).
-- Docker Compose отвязан от внешних конфигов; базовые тесты в Docker (`bash check.sh tests`): **23/23 OK**.
+- **Эшелон 1 (ядро):** чистый пакет `autofixer/`, мульти-репо профили (`core/profiles.py`, JSON Schema), санитайз секретов/ПДн (`core/security.py`), квитанции/карантин (`core/receipts.py`), локальный/Keeper `lease`, бюджеты и kill-switch (`core/budgets.py`), SQLite WAL журнал и JSON-логи (`observability/`), координированный мульти-репо VCS + двухфазная публикация с восстановлением (`vcs/`), параллельный опрос досок Vibe/GitHub/Forgejo (`trackers/`), роутинг и эскалация моделей + раздельный сильный ревьюер + штатный VPN (`proxy` / `vpn_sidecar`, fail-closed `preflight`) (`llm/`), офлайн `candidate` runner (`runners/`), багфикс-движок (`workflows/`), Service API + HTTP `/api/v1` + OpenAPI 3.1 + SSE (`control/`), CLI (`cli.py`).
+- **Эшелон 2 (интеллект и процессы):** автоклассификатор проектов/типов/сложности и формализатор (`triage/`), ограниченная read-only навигация по большим репо (`workflows/explorer.py`), пайплайны `feature` (с HITL-одобрением плана), `chore`, `research`, `self-repair` (`workflows/self_repair.py`), draft PR/MR + rework для GitHub/Forgejo/Bitbucket (`vcs/hosting/`), внешние плагины-оракулы и удалённый runner (`runners/`), мониторинг логов (`monitors/` — `file_tail`, `docker_logs`, `clickhouse_logs`, `sentry_issues`, дедупликация, анти-шторм, санитайз).
+- **Эшелон 3 (интерфейсы и телеметрия):** встроенный Web UI (`control/web/`), Telegram-шлюз с whitelist и инбоксом идей (`messengers/`), MCP-сервер (`control/mcp.py`), опциональный клиент-мод `clients/herdr-mod/`, fail-safe синки (`observability/sinks/` — ClickHouse со спулом, OTLP для Langfuse v3/Phoenix/Grafana, Sentry).
 
-### Решения пользователя
+### Что проверено vs не запускалось вживую
 
-- **27 декабря:** `autofixer` — универсальная открытая мульти-репо платформа (`1 проект = N репо`), рабочие профили/секреты/VPN/оракулы строго вне репо; единый Service API → HTTP `/api/v1` + OpenAPI + SSE → Web UI (+ опциональный Herdr-мод, мессенджеры, MCP); штатный VPN для моделей (`proxy` / `vpn-sidecar`); мониторинг логов → автопостановка тикетов; трекер не привязан к Vibe; логи JSON + SQLite WAL по умолчанию, ClickHouse/OTLP (Langfuse)/Sentry опционально.
+- **Проверено в Docker (`bash check.sh all`):** 33/33 unit/integration тестов на синтетических мульти-репо Git, SQLite WAL, HTTP/SSE, MCP, Telegram, мониторах, синках и `test_repo_hygiene.py`; валидация всех 5 `docker/*.compose.yaml`; CLI `validate-profile` в Docker.
+- **Не запускалось вживую:** боевые вызовы реальных LLM-провайдеров через `autofixer-author` / `autofixer-vpn`, живой опрос боевой доски Vibe/GitHub/Forgejo, реальный Telegram Bot API и `herdr-app check` на хосте.
 
 ### Следующий шаг
 
-1. По команде пользователя перейти к реализации `openspec/changes/autofixer-platform/tasks.md` (Эшелон 1 → Эшелон 2 → Эшелон 3) с проверкой в Docker после каждого блока.
-2. По завершении Эшелона 1 (чистый репо без внутренних ссылок, зелёные тесты в Docker) — по отдельному поручению сделать первый чистый коммит и push в `https://github.com/ugozhaev/autofixer`.
-- **Критерий готовности:** все 22 задачи `autofixer-platform` выполнены, проверки в Docker (`bash check.sh tests` + валидация `docker/*.compose.yaml` + repo-hygiene) проходят на 100%.
+1. Выполнить `openspec archive` для `autofixer-platform` (синхронизировать главные спецификации в `openspec/specs/`), если ревью плана/кода устраивает.
+2. Подключить первый внешний профиль реального проекта (вне репо) и прогнать живой smoke-тест с реальным `autofixer-author` (через `proxy` или `vpn_sidecar`) и доской в read-only режиме.
