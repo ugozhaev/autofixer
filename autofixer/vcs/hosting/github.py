@@ -1,0 +1,65 @@
+"""GitHub draft PR hosting adapter (never auto-merges)."""
+import json
+import os
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+from ...core.models import RepoConfig
+from ...core.security import redact_text
+from .base import format_pr_body
+
+
+class GitHubHostingProvider:
+    def __init__(self, *, http_call: Callable[[str, str, dict[str, Any] | None], Any] | None = None):
+        self._http_call = http_call
+
+    def _request(self, repo_cfg: RepoConfig, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        if self._http_call is not None:
+            return self._http_call(method, path, body)
+        base = (repo_cfg.delivery.endpoint or "https://api.github.com").rstrip("/")
+        token = os.environ.get(repo_cfg.delivery.token_env, "").strip() if repo_cfg.delivery.token_env else ""
+        if not token:
+            raise RuntimeError("missing GitHub delivery token")
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "autofixer",
+                **({"Content-Type": "application/json"} if data is not None else {}),
+            },
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def open_draft_pr(
+        self,
+        *,
+        repo_cfg: RepoConfig,
+        branch: str,
+        title: str,
+        body: str,
+        sibling_prs: dict[str, str] | None = None,
+        merge_order: tuple[str, ...] = (),
+    ) -> str:
+        res = self._request(
+            repo_cfg,
+            "POST",
+            f"/repos/{repo_cfg.delivery.repo}/pulls",
+            {
+                "title": title,
+                "head": branch,
+                "base": repo_cfg.base,
+                "body": format_pr_body(body, sibling_prs=sibling_prs, merge_order=merge_order),
+                "draft": True,
+            },
+        )
+        return str(res["html_url"])
+
+    def list_review_comments(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]:
+        items = self._request(repo_cfg, "GET", f"/repos/{repo_cfg.delivery.repo}/pulls/{pr_number}/comments")
+        return [redact_text(str(item.get("body", ""))) for item in items if item.get("body")]
