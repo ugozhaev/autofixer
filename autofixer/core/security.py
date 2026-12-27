@@ -44,11 +44,17 @@ _MACHINE_ID_RE = re.compile(
 )
 
 
+_ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/.]\d{2}[-/.]\d{2}\b")
+_IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+
+
 def _is_non_phone_number(raw: str, full_text: str, start: int) -> bool:
     stripped = raw.strip()
     if start > 0 and full_text[start - 1] == "-" and stripped.startswith("100") and stripped.isdigit() and len(stripped) >= 12:
         return True
     if stripped.isdigit() and len(stripped) == 10 and 1_000_000_000 <= int(stripped) <= 2_200_000_000:
+        return True
+    if _ISO_DATE_RE.search(stripped) or _IPV4_RE.fullmatch(stripped):
         return True
     if _MACHINE_ID_RE.fullmatch(stripped):
         return True

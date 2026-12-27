@@ -126,6 +126,8 @@ edit_paths = ["src/**"]
         self.assertEqual(redact_text("chat_id=-1001234567890 user_id=286852125"), "chat_id=-1001234567890 user_id=286852125")
         self.assertEqual(redact_text("created_at=1797798463 ended_at=1797798587"), "created_at=1797798463 ended_at=1797798587")
         self.assertFalse(contains_sensitive("created_at=1797798463"))
+        self.assertFalse(contains_sensitive("msg #1234 (2026-09-15) on node 192.168.10.123"))
+        self.assertEqual(redact_text("msg #1234 (2026-09-15) on node 192.168.10.123"), "msg #1234 (2026-09-15) on node 192.168.10.123")
         self.assertTrue(contains_sensitive("phone 89991234567"))
 
         nested = redact_value({"password": "xyz", "note": "Bearer ghp_1234567890abcdef1234"})
