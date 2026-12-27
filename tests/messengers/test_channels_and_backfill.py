@@ -401,6 +401,119 @@ class TestChannelsAndBackfill(unittest.TestCase):
                 self.assertEqual(second["created"], 0)
                 self.assertEqual(second["already_imported"], 1)
                 self.assertEqual(len(tr.list_pending()), 1)
+
+                # Backfill populated chat_messages and linked SERVICE_A-1 to its source message
+                ctx_bf = store.list_task_chat_context("service-a", "SERVICE_A-1", days=3650)
+                self.assertTrue(len(ctx_bf["recent_resolution_messages"]) >= 1)
+            finally:
+                store.close()
+
+    def test_watched_chat_buffer_thread_resolution_suppression_redaction_and_pruning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store)
+                budgets = BudgetManager(store)
+                prof_a = _sample_profile(root, "service-a", "board-a")
+                prof_b = _sample_profile(root, "service-b", "board-b")
+                tr_a = InMemoryTracker(prof_a.tracker)
+                tr_b = InMemoryTracker(prof_b.tracker)
+                intake_fn = make_intake_handler([prof_a, prof_b], {"board-a": tr_a, "board-b": tr_b})
+                service = ControlService(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[prof_a, prof_b],
+                    intake_handler=intake_fn,
+                )
+                rules = load_channel_rules_from_dict(
+                    {
+                        "telegram": {
+                            "channels": [
+                                {
+                                    "id": "svc-a",
+                                    "chat_id": "-100999",
+                                    "allow_any_sender": True,
+                                    "project_id": "service-a",
+                                    "mode": "ticket",
+                                    "filter_mode": "keywords",
+                                    "include_patterns": [r"\bcollector\b"],
+                                    "reply_to_message": True,
+                                    "reply_template": "Accepted ({ref})",
+                                },
+                                {
+                                    "id": "svc-b",
+                                    "chat_id": "-100999",
+                                    "allow_any_sender": True,
+                                    "project_id": "service-b",
+                                    "mode": "ticket",
+                                    "filter_mode": "keywords",
+                                    "include_patterns": [r"\bexporter\b"],
+                                    "reply_to_message": False,
+                                },
+                            ]
+                        }
+                    }
+                )
+                gateway = MessengerGateway(service, allowed_user_ids={"1001"}, channel_matcher=ChannelMatcher(rules))
+                sent = []
+                bot = TelegramBotAdapter(gateway, http_call=lambda m, p: (sent.append((m, p)) or {"ok": True}))
+
+                # 1) Old unlinked message is pruned automatically on next live insert
+                store.record_chat_message(
+                    platform="telegram",
+                    chat_id="-100999",
+                    message_id="1",
+                    text="Very old resolved message",
+                    project_ids=["service-a"],
+                    is_resolution_hint=True,
+                    created_at="2020-01-01T00:00:00Z",
+                    prune=False,
+                )
+
+                # 2) Initial bug report creates SERVICE_A-1 and links message 100
+                rep = bot.process_update(
+                    {
+                        "message": {
+                            "message_id": 100,
+                            "from": {"id": 8888, "username": "reporter1"},
+                            "chat": {"id": -100999},
+                            "text": "The collector drops last_seen filter results",
+                        }
+                    }
+                )
+                self.assertEqual(rep, "Accepted (SERVICE_A-1)")
+                self.assertEqual(len(tr_a.list_pending()), 1)
+
+                # 3) Developer reply with fix cue + keyword in tracked thread is buffered & redacted, NOT a duplicate ticket
+                rep_fix = bot.process_update(
+                    {
+                        "message": {
+                            "message_id": 101,
+                            "from": {"id": 9999, "username": "dev1"},
+                            "chat": {"id": -100999},
+                            "text": "Починил collector и выкатил PR #42, token=secret999",
+                            "reply_to_message": {"message_id": 100, "text": "The collector drops last_seen filter results"},
+                        }
+                    }
+                )
+                self.assertIsNone(rep_fix)
+                self.assertEqual(len(tr_a.list_pending()), 1)
+
+                # 4) Context for SERVICE_A-1 contains redacted thread reply; old 2020 message was pruned
+                ctx1 = store.list_task_chat_context("service-a", "SERVICE_A-1")
+                self.assertEqual(len(ctx1["thread_replies"]), 1)
+                self.assertIn("PR #42", ctx1["thread_replies"][0]["text"])
+                self.assertNotIn("secret999", ctx1["thread_replies"][0]["text"])
+                self.assertTrue(ctx1["thread_replies"][0]["is_resolution_hint"])
+
+                # 5) Another ticket in the same project (or shared chat) sees the resolution announcement in recent_resolution_messages
+                ctx2 = store.list_task_chat_context("service-a", "SERVICE_A-99")
+                self.assertEqual(ctx2["thread_replies"], [])
+                self.assertEqual(len(ctx2["recent_resolution_messages"]), 1)
+                self.assertEqual(ctx2["recent_resolution_messages"][0]["message_id"], "101")
+                self.assertNotIn("Very old resolved message", str(ctx2))
             finally:
                 store.close()
 

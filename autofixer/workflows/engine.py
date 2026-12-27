@@ -172,10 +172,17 @@ class WorkflowEngine:
             or ("open_pr_overlap" in prior_approved)
             or ("duplicate_of" in prior_approved)
         )
+        chat_resolution_approved = "resolved_in_chat" in prior_approved
         open_prs: list[OpenPR] = collect_open_prs(profile, self.hosting_factory, exclude_task_key=task.key)
         open_prs_prompt = [pr.to_prompt_dict() for pr in open_prs]
         related_tasks = self.store.list_active_project_tasks(profile.id, exclude_task_key=task.key, limit=25)
         related_by_key = {str(t["task_key"]).upper(): t for t in related_tasks}
+        chat_context = self.store.list_task_chat_context(profile.id, task.key)
+        has_chat_context = bool(chat_context.get("thread_replies") or chat_context.get("recent_resolution_messages"))
+        chat_msg_index = {
+            (str(m.get("chat_id") or ""), str(m.get("message_id") or "")): m
+            for m in (chat_context.get("thread_replies") or []) + (chat_context.get("recent_resolution_messages") or [])
+        }
         covered_duplicate_tasks: list[str] = []
 
         def _pause_dedup(
@@ -442,6 +449,7 @@ class WorkflowEngine:
                                 task=working_task,
                                 open_prs=open_prs_prompt or None,
                                 related_tasks=related_tasks or None,
+                                chat_updates=chat_context if has_chat_context else None,
                             )
                             total_tokens += tok_i
                             total_cost += cost_i
@@ -491,6 +499,33 @@ class WorkflowEngine:
                                         },
                                         blocker_key=f"pr:{cov_repo}:{cov_num}|{cov_url}",
                                         dep_reason="covered_by_open_pr",
+                                    )
+
+                            # Check if Phase 1 detected a resolution announcement in watched Telegram/messenger chat.
+                            chat_res = phase1_investigation.get("resolved_in_chat")
+                            if isinstance(chat_res, dict) and not chat_resolution_approved:
+                                c_cid = str(chat_res.get("chat_id") or "").strip()
+                                c_mid = str(chat_res.get("message_id") or "").strip()
+                                matched_msg = chat_msg_index.get((c_cid, c_mid))
+                                if matched_msg is not None:
+                                    c_reason = redact_text(str(chat_res.get("reason") or "")).strip()
+                                    snippet = redact_text(str(matched_msg.get("text") or ""))[:200]
+                                    author = redact_text(str(matched_msg.get("author") or ""))
+                                    author_part = f" ({author})" if author else ""
+                                    summary = (
+                                        f"В чате уже сообщалось о решении{author_part}: «{snippet}»"
+                                        + (f" — {c_reason}" if c_reason else "")
+                                    )
+                                    return _pause_dedup(
+                                        kind="resolved_in_chat",
+                                        summary=summary,
+                                        payload={
+                                            "chat_id": c_cid,
+                                            "message_id": c_mid,
+                                            "author": author,
+                                            "snippet": snippet,
+                                            "reason": c_reason,
+                                        },
                                     )
 
                             # Check duplicate sibling tasks in the same project.
@@ -547,6 +582,7 @@ class WorkflowEngine:
                                         investigation=phase1_investigation,
                                         open_prs=open_prs_prompt or None,
                                         related_tasks=related_tasks or None,
+                                        chat_updates=chat_context if has_chat_context else None,
                                     )
                                     total_tokens += plan_verdict.tokens
                                     total_cost += plan_verdict.cost_usd
@@ -635,6 +671,7 @@ class WorkflowEngine:
                                         plan_feedback=feedback_items,
                                         open_prs=open_prs_prompt or None,
                                         related_tasks=related_tasks or None,
+                                        chat_updates=chat_context if has_chat_context else None,
                                     )
                                     total_tokens += tok_i2
                                     total_cost += cost_i2

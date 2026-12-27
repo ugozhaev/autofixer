@@ -126,6 +126,24 @@ CREATE TABLE IF NOT EXISTS task_dependencies (
     unblocked_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_deps_status ON task_dependencies(status, project_id);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    msg_uid TEXT PRIMARY KEY,
+    platform TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    reply_to_message_id TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
+    task_key TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    is_resolution_hint INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_ts ON chat_messages(chat_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_project_ts ON chat_messages(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_task ON chat_messages(task_key);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_reply ON chat_messages(chat_id, reply_to_message_id);
 """
 
 
@@ -676,3 +694,252 @@ class StateStore:
             if len(out) >= limit:
                 break
         return out
+
+    # -- Watched-chat message buffer (rolling redacted context for resolution detection) --
+
+    @staticmethod
+    def _encode_project_ids(project_ids: list[str] | tuple[str, ...] | set[str] | str) -> str:
+        if isinstance(project_ids, str):
+            raw = [p.strip() for p in project_ids.split(",") if p.strip()]
+        else:
+            raw = [str(p).strip() for p in project_ids if str(p).strip()]
+        uniq = sorted(set(raw))
+        return f",{','.join(uniq)}," if uniq else ""
+
+    def _resolve_thread_task_key_unlocked(self, platform: str, chat_id: str, reply_to_message_id: str) -> str:
+        cur = reply_to_message_id.strip()
+        seen: set[str] = set()
+        for _ in range(12):
+            if not cur or cur in seen:
+                break
+            seen.add(cur)
+            uid = f"{platform}:{chat_id}:{cur}"
+            row = self._conn.execute(
+                "SELECT task_key, reply_to_message_id FROM chat_messages WHERE msg_uid = ?",
+                (uid,),
+            ).fetchone()
+            if row is None:
+                break
+            tk = str(row["task_key"] or "").strip()
+            if tk:
+                return tk
+            cur = str(row["reply_to_message_id"] or "").strip()
+        return ""
+
+    def record_chat_message(
+        self,
+        *,
+        platform: str,
+        chat_id: str,
+        message_id: str,
+        text: str,
+        author: str = "",
+        reply_to_message_id: str = "",
+        project_ids: list[str] | tuple[str, ...] | set[str] | str = (),
+        task_key: str = "",
+        is_resolution_hint: bool = False,
+        created_at: str = "",
+        retention_days: int = 14,
+        prune: bool = True,
+    ) -> dict[str, Any]:
+        plat = platform.strip() or "telegram"
+        cid = str(chat_id).strip()
+        mid = str(message_id).strip()
+        rep_id = str(reply_to_message_id or "").strip()
+        msg_uid = f"{plat}:{cid}:{mid}"
+        now_ts = created_at.strip() or _now_iso()
+        clean_text = redact_value(text)[:2000]
+        clean_author = redact_value(author)[:80]
+        proj_blob = self._encode_project_ids(project_ids)
+        eff_task_key = task_key.strip()
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT project_id, task_key FROM chat_messages WHERE msg_uid = ?",
+                (msg_uid,),
+            ).fetchone()
+            if existing is not None:
+                old_projs = [p for p in str(existing["project_id"] or "").split(",") if p]
+                new_projs = [p for p in proj_blob.split(",") if p]
+                proj_blob = self._encode_project_ids(old_projs + new_projs)
+                if not eff_task_key:
+                    eff_task_key = str(existing["task_key"] or "").strip()
+            if not eff_task_key and rep_id:
+                eff_task_key = self._resolve_thread_task_key_unlocked(plat, cid, rep_id)
+
+            self._conn.execute(
+                "INSERT INTO chat_messages("
+                "msg_uid, platform, chat_id, message_id, reply_to_message_id, project_id, task_key, author, text, is_resolution_hint, created_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(msg_uid) DO UPDATE SET "
+                "reply_to_message_id=CASE WHEN excluded.reply_to_message_id != '' THEN excluded.reply_to_message_id ELSE chat_messages.reply_to_message_id END, "
+                "project_id=CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE chat_messages.project_id END, "
+                "task_key=CASE WHEN excluded.task_key != '' THEN excluded.task_key ELSE chat_messages.task_key END, "
+                "author=CASE WHEN excluded.author != '' THEN excluded.author ELSE chat_messages.author END, "
+                "text=excluded.text, "
+                "is_resolution_hint=MAX(chat_messages.is_resolution_hint, excluded.is_resolution_hint)",
+                (
+                    msg_uid,
+                    plat,
+                    cid,
+                    mid,
+                    rep_id,
+                    proj_blob,
+                    eff_task_key,
+                    clean_author,
+                    clean_text,
+                    1 if is_resolution_hint else 0,
+                    now_ts,
+                ),
+            )
+            if prune and retention_days > 0:
+                from datetime import timedelta
+
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat().replace("+00:00", "Z")
+                self._conn.execute(
+                    "DELETE FROM chat_messages WHERE created_at < ? AND task_key = ''",
+                    (cutoff,),
+                )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM chat_messages WHERE msg_uid = ?", (msg_uid,)).fetchone()
+        return dict(row)
+
+    def link_chat_message_to_task(
+        self,
+        *,
+        platform: str,
+        chat_id: str,
+        message_id: str,
+        project_id: str,
+        task_key: str,
+    ) -> None:
+        plat = platform.strip() or "telegram"
+        cid = str(chat_id).strip()
+        mid = str(message_id).strip()
+        tk = task_key.strip()
+        if not cid or not mid or not tk:
+            return
+        root_uid = f"{plat}:{cid}:{mid}"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT project_id FROM chat_messages WHERE msg_uid = ?",
+                (root_uid,),
+            ).fetchone()
+            if row is not None:
+                projs = [p for p in str(row["project_id"] or "").split(",") if p]
+                if project_id.strip():
+                    projs.append(project_id.strip())
+                proj_blob = self._encode_project_ids(projs)
+                self._conn.execute(
+                    "UPDATE chat_messages SET task_key = ?, project_id = ? WHERE msg_uid = ?",
+                    (tk, proj_blob, root_uid),
+                )
+            # Propagate task_key to any already-buffered replies in the same thread
+            frontier = {mid}
+            visited = {mid}
+            while frontier:
+                placeholders = ",".join("?" for _ in frontier)
+                children = self._conn.execute(
+                    f"SELECT message_id, project_id FROM chat_messages WHERE platform = ? AND chat_id = ? AND reply_to_message_id IN ({placeholders})",
+                    (plat, cid, *sorted(frontier)),
+                ).fetchall()
+                next_frontier: set[str] = set()
+                for ch in children:
+                    cmid = str(ch["message_id"])
+                    if cmid in visited:
+                        continue
+                    visited.add(cmid)
+                    next_frontier.add(cmid)
+                    c_projs = [p for p in str(ch["project_id"] or "").split(",") if p]
+                    if project_id.strip():
+                        c_projs.append(project_id.strip())
+                    self._conn.execute(
+                        "UPDATE chat_messages SET task_key = ?, project_id = ? WHERE platform = ? AND chat_id = ? AND message_id = ?",
+                        (tk, self._encode_project_ids(c_projs), plat, cid, cmid),
+                    )
+                frontier = next_frontier
+            self._conn.commit()
+
+    def find_chat_thread_task_key(self, *, platform: str, chat_id: str, reply_to_message_id: str) -> str:
+        if not reply_to_message_id.strip():
+            return ""
+        with self._lock:
+            return self._resolve_thread_task_key_unlocked(
+                platform.strip() or "telegram",
+                str(chat_id).strip(),
+                str(reply_to_message_id).strip(),
+            )
+
+    def list_task_chat_context(
+        self,
+        project_id: str,
+        task_key: str,
+        *,
+        limit_thread: int = 12,
+        limit_hints: int = 15,
+        days: int = 14,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return redacted thread replies for task_key plus recent project-wide resolution announcements."""
+        from datetime import timedelta
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        pid = project_id.strip()
+        tk = task_key.strip()
+        proj_like = f"%,{pid},%"
+        thread_replies: list[dict[str, Any]] = []
+        recent_hints: list[dict[str, Any]] = []
+        seen_uids: set[str] = set()
+
+        with self._lock:
+            if tk:
+                t_rows = self._conn.execute(
+                    "SELECT msg_uid, chat_id, message_id, reply_to_message_id, author, text, is_resolution_hint, created_at "
+                    "FROM chat_messages WHERE task_key = ? ORDER BY created_at ASC LIMIT ?",
+                    (tk, limit_thread + 1),
+                ).fetchall()
+                # First message linked to task_key is the root report; return subsequent replies in the thread.
+                for idx, r in enumerate(t_rows):
+                    seen_uids.add(str(r["msg_uid"]))
+                    if idx == 0 and not str(r["reply_to_message_id"] or "").strip():
+                        continue
+                    thread_replies.append(
+                        {
+                            "chat_id": str(r["chat_id"]),
+                            "message_id": str(r["message_id"]),
+                            "author": str(r["author"]),
+                            "text": str(r["text"])[:240],
+                            "is_resolution_hint": bool(r["is_resolution_hint"]),
+                            "created_at": str(r["created_at"])[:20],
+                        }
+                    )
+                    if len(thread_replies) >= limit_thread:
+                        break
+
+            if pid:
+                h_rows = self._conn.execute(
+                    "SELECT msg_uid, chat_id, message_id, task_key, author, text, created_at "
+                    "FROM chat_messages "
+                    "WHERE is_resolution_hint = 1 AND created_at >= ? AND project_id LIKE ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (cutoff, proj_like, limit_hints + len(seen_uids)),
+                ).fetchall()
+                for r in h_rows:
+                    if str(r["msg_uid"]) in seen_uids:
+                        continue
+                    item: dict[str, Any] = {
+                        "chat_id": str(r["chat_id"]),
+                        "message_id": str(r["message_id"]),
+                        "author": str(r["author"]),
+                        "text": str(r["text"])[:240],
+                        "created_at": str(r["created_at"])[:20],
+                    }
+                    if r["task_key"]:
+                        item["task_key"] = str(r["task_key"])
+                    recent_hints.append(item)
+                    if len(recent_hints) >= limit_hints:
+                        break
+
+        return {
+            "thread_replies": thread_replies,
+            "recent_resolution_messages": recent_hints,
+        }

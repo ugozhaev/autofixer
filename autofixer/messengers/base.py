@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from ..control.service import AuthContext, ControlService, ForbiddenError, NotFoundError
 from ..core.security import redact_text
 from ..workflows.sprints import format_sprint_summary_text
-from .channels import ChannelMatcher, ChatChannelRule
+from .channels import ChannelMatcher, ChatChannelRule, is_resolution_hint
 
 
 @dataclass(frozen=True)
@@ -116,6 +116,32 @@ class MessengerGateway:
         chat_rules: list[ChatChannelRule],
     ) -> OutgoingReply | None:
         assert self.channel_matcher is not None
+        chat_project_ids = sorted({r.project_id for r in chat_rules if r.project_id})
+        hint = is_resolution_hint(text)
+        linked_thread_task = ""
+        if msg.message_id:
+            recorded = self.service.store.record_chat_message(
+                platform=msg.platform,
+                chat_id=msg.chat_id,
+                message_id=msg.message_id,
+                text=text,
+                author=msg.sender_name or msg.user_id,
+                reply_to_message_id=msg.reply_to_message_id,
+                project_ids=chat_project_ids,
+                is_resolution_hint=hint,
+            )
+            linked_thread_task = str(recorded.get("task_key") or "").strip()
+        elif msg.reply_to_message_id:
+            linked_thread_task = self.service.store.find_chat_thread_task_key(
+                platform=msg.platform,
+                chat_id=msg.chat_id,
+                reply_to_message_id=msg.reply_to_message_id,
+            )
+
+        # Do not spawn a duplicate bug ticket when someone replies with a resolution update inside a tracked thread.
+        if linked_thread_task and hint:
+            return None
+
         is_admin = self.is_admin(msg.user_id)
         eligible = [r for r in chat_rules if r.allow_any_sender or is_admin]
         if not eligible:
@@ -154,7 +180,16 @@ class MessengerGateway:
                 task_type=rule.task_type,
                 idempotency_key=idem,
             )
-            ref = res["idea"].get("ticket_key") or res["idea"]["idea_id"][:8]
+            ticket_key = str(res["idea"].get("ticket_key") or "").strip()
+            if ticket_key and msg.message_id:
+                self.service.store.link_chat_message_to_task(
+                    platform=msg.platform,
+                    chat_id=msg.chat_id,
+                    message_id=msg.message_id,
+                    project_id=rule.project_id,
+                    task_key=ticket_key,
+                )
+            ref = ticket_key or res["idea"]["idea_id"][:8]
             reply_text = rule.reply_template.format(
                 ref=ref,
                 ticket=ref,
@@ -281,7 +316,26 @@ class MessengerGateway:
             task_type=task_type,
             idempotency_key=idem,
         )
-        ref = res["idea"].get("ticket_key") or res["idea"]["idea_id"][:8]
+        ticket_key = str(res["idea"].get("ticket_key") or "").strip()
+        if ticket_key and target_msg_id:
+            self.service.store.record_chat_message(
+                platform=msg.platform,
+                chat_id=msg.chat_id,
+                message_id=target_msg_id,
+                text=target_text,
+                author=msg.sender_name or msg.user_id,
+                project_ids=[project_id] if project_id else (),
+                task_key=ticket_key,
+                is_resolution_hint=is_resolution_hint(target_text),
+            )
+            self.service.store.link_chat_message_to_task(
+                platform=msg.platform,
+                chat_id=msg.chat_id,
+                message_id=target_msg_id,
+                project_id=project_id,
+                task_key=ticket_key,
+            )
+        ref = ticket_key or res["idea"]["idea_id"][:8]
         if rule is not None:
             reply_text = rule.reply_template.format(
                 ref=ref, ticket=ref, project=project_id or "inbox", channel=rule.id

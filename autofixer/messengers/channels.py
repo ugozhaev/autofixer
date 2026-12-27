@@ -18,6 +18,30 @@ FilterMode = Literal["keywords", "llm", "hybrid"]
 VALID_CHANNEL_MODES = frozenset({"inbox", "ticket"})
 VALID_FILTER_MODES = frozenset({"keywords", "llm", "hybrid"})
 
+RESOLUTION_HINT_RE = re.compile(
+    r"(?iu)(?:\b(?:"
+    r"исправил[аи]?|поправил[аи]?|починил[аи]?|выкатил[аи]?|задеплоил[аи]?|деплойнул[аи]?|"
+    r"решено|решил[аи]?|заработало|заработала|заработали|уже\s+работает|уже\s+исправлен[оаы]?|"
+    r"уже\s+починил[аи]?|проблема\s+решена|взял[аи]?\s+в\s+работу|открыл[аи]?\s+(?:pr|пр|mr)|"
+    r"смерджил[аи]?|влил[аи]?|"
+    r"fixed|resolved|deployed|merged|already\s+fixed|closing\s+this"
+    r")\b|(?:pull-requests/|/pulls/\d+|/pull/\d+|\bpr\s*#\d+))"
+)
+
+RESOLVED_THREAD_RE = re.compile(
+    r"(?iu)(?:\b(?:"
+    r"исправил[аи]?|поправил[аи]?|починил[аи]?|выкатил[аи]?|задеплоил[аи]?|деплойнул[аи]?|"
+    r"решено|решил[аи]?|заработало|заработала|заработали|уже\s+работает|уже\s+исправлен[оаы]?|"
+    r"уже\s+починил[аи]?|проблема\s+решена|принято\s+в\s+работу|тикет\s+создан|задача\s+создана|"
+    r"fixed|resolved|deployed|merged|already\s+fixed|closing\s+this"
+    r")\b|\b[A-Z]{2,10}-\d+\b|(?:pull-requests/|/pulls/\d+|/pull/\d+|\bpr\s*#\d+))"
+)
+
+
+def is_resolution_hint(text: str) -> bool:
+    """Return True when a chat message looks like a fix, deployment, PR, or resolution update."""
+    return bool(RESOLUTION_HINT_RE.search(text or ""))
+
 CHANNEL_FILTER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,

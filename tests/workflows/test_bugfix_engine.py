@@ -1020,6 +1020,115 @@ class TestBugfixEngine(unittest.TestCase):
                 self.assertEqual(out3.status, "awaiting_approval")
                 self.assertEqual(out3.attempts, 0)
                 self.assertIn("SUITE-202", out3.summary)
+
+                # 5) Watched-chat resolution hint reaches Phase 1, pauses as resolved_in_chat, and operator approval overrides
+                store.record_chat_message(
+                    platform="telegram",
+                    chat_id="-100777",
+                    message_id="501",
+                    text="Починил фильтр и выкатил фикс, token=topsecret99",
+                    author="dev_alex",
+                    project_ids=["suite-dedup"],
+                    is_resolution_hint=True,
+                )
+                seen_chat_updates: list[dict] = []
+
+                class _ChatRouter(ModelRouter):
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                        from autofixer.llm.providers import ProviderResult
+
+                        data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                        ctx = data["context"]
+                        if "subtasks" in schema["properties"]:
+                            seen_chat_updates.append(data.get("chat_updates") or {})
+                            if len(seen_chat_updates) == 1:
+                                return ProviderResult(
+                                    reply={
+                                        "context": ctx,
+                                        "cause": "Already fixed per chat message 501",
+                                        "plan": "Verify fix",
+                                        "target_files": [],
+                                        "subtasks": [],
+                                        "can_edit_now": False,
+                                        "needs_info": False,
+                                        "missing_mcp_capabilities": [],
+                                        "covered_by_open_pr": None,
+                                        "resolved_in_chat": {
+                                            "chat_id": "-100777",
+                                            "message_id": "501",
+                                            "reason": "Developer announced fix deployed in chat",
+                                        },
+                                        "duplicate_of_tasks": [],
+                                    },
+                                    metadata={},
+                                    input_tokens=10,
+                                    output_tokens=10,
+                                ), 0.0
+                            return ProviderResult(
+                                reply={
+                                    "context": ctx,
+                                    "cause": "Proceed on override",
+                                    "plan": "Set VAL_A = 3",
+                                    "target_files": ["api/src/a.py"],
+                                    "subtasks": ["Set VAL_A = 3"],
+                                    "can_edit_now": True,
+                                    "needs_info": False,
+                                    "missing_mcp_capabilities": [],
+                                    "covered_by_open_pr": None,
+                                    "resolved_in_chat": None,
+                                    "duplicate_of_tasks": [],
+                                },
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=10,
+                            ), 0.0
+                        if "verdict" in schema["properties"]:
+                            return ProviderResult(
+                                reply={"context": ctx, "verdict": "approved", "summary": "OK", "findings": [], "policy_flags": []},
+                                metadata={},
+                                input_tokens=5,
+                                output_tokens=5,
+                            ), 0.0
+                        if "approved" in schema["properties"]:
+                            return ProviderResult(
+                                reply={"context": ctx, "approved": True, "summary": "OK", "findings": []},
+                                metadata={},
+                                input_tokens=5,
+                                output_tokens=5,
+                            ), 0.0
+                        assert agentic is not None
+                        (agentic.workspace_dir / "api/src/a.py").write_text("VAL_A = 3\n", encoding="utf-8")
+                        return ProviderResult(
+                            reply={"context": ctx, "cause": "Updated", "summary": "Done", "edited_files": ["api/src/a.py"], "missing_mcp_capabilities": []},
+                            metadata={},
+                            input_tokens=10,
+                            output_tokens=10,
+                        ), 0.0
+
+                chat_engine = WorkflowEngine(
+                    router=_ChatRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                t_chat = Task(board_id="b1", key="SUITE-210", version=1, title="Filter issue", description="Check chat", status="IN PROGRESS")
+                out_c1 = chat_engine.execute(profile, t_chat, work_type="bug", complexity="low")
+                self.assertEqual(out_c1.status, "awaiting_approval")
+                self.assertEqual(out_c1.attempts, 0)
+                self.assertIn("dev_alex", out_c1.summary)
+                self.assertNotIn("topsecret99", out_c1.summary)
+                self.assertEqual(len(seen_chat_updates[0]["recent_resolution_messages"]), 1)
+
+                store.decide_approval(out_c1.approval_id, "approved", "op")
+                out_c2 = chat_engine.execute(
+                    profile,
+                    Task(board_id="b1", key="SUITE-210", version=2, title="Filter issue", description="Check chat", status="IN PROGRESS"),
+                    work_type="bug",
+                    complexity="low",
+                    receipt_store=ReceiptStore(root / "chat_ov.json"),
+                )
+                self.assertTrue(out_c2.success)
             finally:
                 store.close()
 

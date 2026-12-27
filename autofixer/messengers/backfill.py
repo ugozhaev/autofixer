@@ -7,17 +7,8 @@ from typing import Any
 
 from ..control.service import AuthContext, ControlService
 from ..core.security import redact_text
-from .channels import ChannelMatcher, ChatChannelRule
+from .channels import ChannelMatcher, ChatChannelRule, RESOLVED_THREAD_RE, is_resolution_hint
 from .telegram import TelegramBotAdapter
-
-RESOLVED_THREAD_RE = re.compile(
-    r"(?iu)\b("
-    r"исправил[аи]?|поправил[аи]?|починил[аи]?|выкатил[аи]?|задеплоил[аи]?|деплойнул[аи]?|"
-    r"решено|решил[аи]?|заработало|заработала|заработали|уже\s+работает|уже\s+исправлен[оаы]?|"
-    r"уже\s+починил[аи]?|проблема\s+решена|принято\s+в\s+работу|тикет\s+создан|задача\s+создана|"
-    r"fixed|resolved|deployed|already\s+fixed|closing\s+this"
-    r")\b|\b[A-Z]{2,10}-\d+\b"
-)
 
 
 def extract_telegram_text(raw: Any) -> str:
@@ -107,6 +98,7 @@ def import_telegram_export(
     msg_ids: set[str] = set()
     parent_by_id: dict[str, str] = {}
     text_by_id: dict[str, str] = {}
+    export_project_ids = sorted({r.project_id for r in selected_rules if r.project_id})
     for entry in data["messages"]:
         if not isinstance(entry, dict) or entry.get("type") != "message":
             continue
@@ -120,6 +112,23 @@ def import_telegram_export(
         rep_id = str(entry.get("reply_to_message_id", "")).strip()
         if rep_id:
             parent_by_id[mid] = rep_id
+        if apply and txt:
+            msg_date_raw = str(entry.get("date", "")).strip()
+            msg_dt = _parse_iso_ts(msg_date_raw) if msg_date_raw else None
+            if since_dt is None or msg_dt is None or msg_dt >= since_dt:
+                created_iso = msg_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if msg_dt else ""
+                service.store.record_chat_message(
+                    platform="telegram",
+                    chat_id=chat_id,
+                    message_id=mid,
+                    text=txt,
+                    author=str(entry.get("from") or entry.get("from_id") or ""),
+                    reply_to_message_id=rep_id,
+                    project_ids=export_project_ids,
+                    is_resolution_hint=is_resolution_hint(txt),
+                    created_at=created_iso,
+                    prune=False,
+                )
 
     replies_by_root: dict[str, list[str]] = {}
     for mid, rep_id in parent_by_id.items():
@@ -219,7 +228,16 @@ def import_telegram_export(
                 idempotency_key=idem,
             )
             ref = res["idea"].get("ticket_key") or res["idea"]["idea_id"][:8]
-            created_entry = dict(item_info, ref=ref, ticket_key=res["idea"].get("ticket_key", ""))
+            ticket_key = str(res["idea"].get("ticket_key") or "").strip()
+            if ticket_key:
+                service.store.link_chat_message_to_task(
+                    platform="telegram",
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    project_id=matched_rule.project_id,
+                    task_key=ticket_key,
+                )
+            created_entry = dict(item_info, ref=ref, ticket_key=ticket_key)
             created_items.append(created_entry)
 
             if reply and bot_adapter is not None:

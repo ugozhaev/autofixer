@@ -205,11 +205,16 @@ class IndependentReviewer:
         investigation: dict[str, Any],
         open_prs: list[dict[str, Any]] | None = None,
         related_tasks: list[dict[str, Any]] | None = None,
+        chat_updates: dict[str, list[dict[str, Any]]] | None = None,
     ) -> PlanReviewVerdict:
         """Fast text-only independent review of a Phase 1 plan before any code edits begin."""
         tiers = self.router.select_reviewer_tiers(profile.models)
         last_error: Exception | None = None
         tier_errors: list[str] = []
+        has_chat = bool(
+            chat_updates
+            and (chat_updates.get("thread_replies") or chat_updates.get("recent_resolution_messages"))
+        )
 
         body: dict[str, Any] = {
             "task": {
@@ -239,6 +244,7 @@ class IndependentReviewer:
             },
             **({"open_prs": open_prs[:25]} if open_prs else {}),
             **({"related_project_tasks": related_tasks[:25]} if related_tasks else {}),
+            **({"chat_updates": chat_updates} if has_chat else {}),
         }
         ctx = digest(body)
         body["context"] = ctx
