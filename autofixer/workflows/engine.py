@@ -311,7 +311,7 @@ class WorkflowEngine:
                                 )
                                 total_tokens += tok_p
                                 total_cost += cost_p
-                            except ValueError as exc:
+                            except (ValueError, OSError) as exc:
                                 history.append({"attempt": attempt, "stage": "plan", "failure": str(exc)})
                                 self.journal.emit(
                                     run_id, "plan", "rejected", {"error": str(exc)},
@@ -339,7 +339,7 @@ class WorkflowEngine:
                             )
                             total_tokens += tok_c
                             total_cost += cost_c
-                        except ValueError as exc:
+                        except (ValueError, OSError) as exc:
                             history.append({"attempt": attempt, "stage": "edit", "failure": str(exc)})
                             self.journal.emit(
                                 run_id, "edit", "rejected", {"error": str(exc)},
