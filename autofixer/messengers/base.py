@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from ..control.service import AuthContext, ControlService, ForbiddenError, NotFoundError
 from ..core.security import redact_text
+from ..workflows.sprints import format_sprint_summary_text
 from .channels import ChannelMatcher, ChatChannelRule
 
 
@@ -180,6 +181,7 @@ class MessengerGateway:
                     text=(
                         "Autofixer Bot ready.\n"
                         "/status — статус проектов и бюджетов\n"
+                        "/sprint [project] — статус активного спринта\n"
                         "/pause [project] | /resume [project] — пауза/запуск\n"
                         "/approve <id> | /reject <id> — подтверждение шага\n"
                         "/idea <текст> — записать идею в инбокс\n"
@@ -199,6 +201,10 @@ class MessengerGateway:
                         f"global paused: {b['global_paused']}, daily cost: ${b['global_daily_cost_usd']:.4f}"
                     )
                 )
+            if cmd == "/sprint":
+                sprint_proj = parts[1].strip() if len(parts) > 1 else ""
+                sp = self.service.get_sprint_status(auth, project_id=sprint_proj)
+                return OutgoingReply(text=format_sprint_summary_text(sp.get("items") or []))
             if cmd == "/pause":
                 proj = parts[1] if len(parts) > 1 else None
                 res = self.service.pause(auth, project_id=proj, reason="messenger", idempotency_key=idem)

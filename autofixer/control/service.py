@@ -42,6 +42,7 @@ class ControlService:
         receipt_stores: dict[str, ReceiptStore] | None = None,
         intake_handler: Callable[..., dict[str, Any]] | None = None,
         poll_handler: Callable[[], dict[str, Any]] | None = None,
+        sprint_handler: Callable[[str, str, bool], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -50,6 +51,7 @@ class ControlService:
         self.receipt_stores = dict(receipt_stores or {})
         self.intake_handler = intake_handler
         self.poll_handler = poll_handler
+        self.sprint_handler = sprint_handler
 
     @staticmethod
     def _require_scope(auth: AuthContext, required: TokenScope) -> None:
@@ -168,6 +170,29 @@ class ControlService:
             return {"polled": True, "result": self.poll_handler()}
 
         return self._run_idempotent("poll", idempotency_key, _do)
+
+    def get_sprint_status(self, auth: AuthContext, *, project_id: str = "") -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        if self.sprint_handler is None:
+            return {"ok": True, "items": []}
+        return self.sprint_handler("status", project_id, True)
+
+    def refill_sprint(
+        self,
+        auth: AuthContext,
+        *,
+        project_id: str = "",
+        dry_run: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+
+        def _do() -> dict[str, Any]:
+            if self.sprint_handler is None:
+                return {"ok": False, "reason": "no sprint handler configured", "items": []}
+            return self.sprint_handler("refill", project_id, dry_run)
+
+        return self._run_idempotent("sprint_refill", idempotency_key, _do)
 
     # -- Intake operations (scope >= intake) --
 

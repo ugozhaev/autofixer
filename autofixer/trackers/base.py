@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 import threading
 from typing import Any, Protocol
 
-from ..core.models import Task, TrackerConfig
+from ..core.models import SprintInfo, Task, TrackerConfig
 
 
 class TrackerError(RuntimeError):
@@ -19,6 +19,7 @@ class TrackerCapabilities:
     optimistic_locking: bool = False
     idempotency_keys: bool = False
     supports_create: bool = True
+    supports_sprints: bool = False
 
 
 class TrackerAdapter(Protocol):
@@ -43,18 +44,74 @@ class TrackerAdapter(Protocol):
 class InMemoryTracker:
     """Thread-safe in-memory tracker supporting optimistic or lockless modes for tests."""
 
-    def __init__(self, config: TrackerConfig, *, optimistic_locking: bool = False):
+    def __init__(
+        self,
+        config: TrackerConfig,
+        *,
+        optimistic_locking: bool = False,
+        supports_sprints: bool = False,
+        use_active_sprint: bool = False,
+    ):
         self.config = config
+        self.use_active_sprint = use_active_sprint
         self.capabilities = TrackerCapabilities(
             optimistic_locking=optimistic_locking,
             idempotency_keys=optimistic_locking,
             supports_create=True,
+            supports_sprints=supports_sprints,
         )
         self._lock = threading.Lock()
         self._tasks: dict[str, Task] = {}
         self._comments: dict[str, list[str]] = {}
         self._seen_idem: set[str] = set()
+        self._active_sprint: SprintInfo | None = None
         self._seq = 0
+
+    def set_active_sprint(self, sprint: SprintInfo | None) -> None:
+        with self._lock:
+            self._active_sprint = sprint
+
+    def get_active_sprint(self) -> SprintInfo | None:
+        with self._lock:
+            if self._active_sprint is None:
+                return None
+            sp = self._active_sprint
+            tasks = [t for t in self._tasks.values() if t.sprint_id == sp.id]
+            todo_c = sum(1 for t in tasks if t.status == self.config.todo)
+            done_c = sum(1 for t in tasks if t.status.upper() == "DONE")
+            prog_c = len(tasks) - todo_c - done_c
+            return SprintInfo(
+                id=sp.id,
+                name=sp.name,
+                status=sp.status,
+                start_day=sp.start_day,
+                end_day=sp.end_day,
+                todo_count=todo_c,
+                in_progress_count=prog_c,
+                done_count=done_c,
+                total_count=len(tasks),
+            )
+
+    def list_active_sprint_tasks(self) -> list[Task]:
+        with self._lock:
+            if self._active_sprint is None:
+                return []
+            sid = self._active_sprint.id
+            return [t for t in self._tasks.values() if t.sprint_id == sid]
+
+    def move_to_active_sprint(self, task: Task, *, idempotency_key: str) -> Task:
+        with self._lock:
+            if idempotency_key in self._seen_idem:
+                return self._tasks[task.key]
+            if self._active_sprint is None:
+                raise TrackerError("no active sprint")
+            current = self._tasks.get(task.key)
+            if current is None:
+                raise TrackerError(f"task not found: {task.key}")
+            updated = replace(current, sprint_id=self._active_sprint.id, version=current.version + 1)
+            self._tasks[task.key] = updated
+            self._seen_idem.add(idempotency_key)
+            return updated
 
     def seed(self, task: Task) -> None:
         with self._lock:
@@ -73,6 +130,11 @@ class InMemoryTracker:
                 if self.config.labels and not any(lbl in task.labels for lbl in self.config.labels):
                     continue
                 result.append(task)
+            if self.use_active_sprint and self._active_sprint is not None:
+                sid = self._active_sprint.id
+                in_sprint = [t for t in result if t.sprint_id == sid]
+                backlog = [t for t in result if t.sprint_id != sid]
+                return in_sprint + backlog
             return result
 
     def get_task(self, key: str) -> Task:
@@ -116,11 +178,17 @@ class InMemoryTracker:
         description: str,
         labels: tuple[str, ...] = (),
         task_type: str = "Bug",
+        sprint_id: str = "",
     ) -> Task:
         with self._lock:
             self._seq += 1
             prefix = (self.config.project or self.config.board_id).upper().replace("-", "_")
             key = f"{prefix}-{self._seq}"
+            eff_sprint = ""
+            if sprint_id == "active" or (not sprint_id and self.use_active_sprint):
+                eff_sprint = self._active_sprint.id if self._active_sprint is not None else ""
+            elif sprint_id:
+                eff_sprint = sprint_id
             task = Task(
                 board_id=self.config.board_id,
                 key=key,
@@ -130,6 +198,7 @@ class InMemoryTracker:
                 status=self.config.todo,
                 labels=labels or self.config.labels,
                 task_type=task_type,
+                sprint_id=eff_sprint,
             )
             self._tasks[key] = task
             return task

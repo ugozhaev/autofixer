@@ -192,6 +192,66 @@ class TestTrackersAndPoller(unittest.TestCase):
         self.assertEqual(fj_task.created_at, "2026-11-03T00:00:00Z")
         self.assertEqual(fj_task.comments, ("Superseded",))
 
+    def test_vibe_active_sprint_routing_and_backlog_fallback(self):
+        calls = []
+        fail_active_create = [False]
+
+        def transport(tool, args):
+            calls.append((tool, args))
+            if tool == "list_sprints":
+                return {
+                    "items": [
+                        {
+                            "id": "sp-1",
+                            "name": "Sprint 1",
+                            "status": "active",
+                            "startDay": "2026-12-28",
+                            "endDay": "2027-01-03",
+                            "taskCounts": {"total": 3, "todo": 2, "inProgress": 1, "done": 0},
+                        }
+                    ]
+                }
+            if tool == "list_tasks":
+                if args.get("sprintId") == "active":
+                    return {"items": [{"key": "DEMO-2", "version": 1, "title": "In sprint", "columnName": "TO DO", "sprintId": "sp-1"}]}
+                return {
+                    "items": [
+                        {"key": "DEMO-1", "version": 1, "title": "Backlog", "columnName": "TO DO"},
+                        {"key": "DEMO-2", "version": 1, "title": "In sprint", "columnName": "TO DO", "sprintId": "sp-1"},
+                    ]
+                }
+            if tool == "create_task":
+                if fail_active_create[0] and args.get("sprintId") == "active":
+                    raise TrackerError("no active sprint")
+                return {"task": {"key": "DEMO-99", "version": 1, "title": args["title"], "columnName": "TO DO", "sprintId": args.get("sprintId", "")}}
+            if tool == "update_task":
+                return {"task": {"key": args["taskKey"], "version": args["expectedVersion"] + 1, "title": "Moved", "columnName": "TO DO", "sprintId": "sp-1"}}
+            return {}
+
+        vibe = VibeTracker(
+            TrackerConfig(board_id="v1", type="vibe", project="DEMO", team="Auto"),
+            transport=transport,
+            use_active_sprint=True,
+        )
+        sp = vibe.get_active_sprint()
+        self.assertIsNotNone(sp)
+        assert sp is not None
+        self.assertEqual(sp.name, "Sprint 1")
+
+        pending = vibe.list_pending()
+        self.assertEqual([t.key for t in pending], ["DEMO-2", "DEMO-1"])
+
+        created = vibe.create_task(title="Urgent bug", description="Details")
+        self.assertEqual(created.sprint_id, "active")
+
+        # When no active sprint exists, create_task falls back cleanly to backlog
+        fail_active_create[0] = True
+        fallback = vibe.create_task(title="Fallback bug", description="Details")
+        self.assertEqual(fallback.sprint_id, "")
+
+        moved = vibe.move_to_active_sprint(pending[1], idempotency_key="idem-move-1")
+        self.assertEqual(moved.sprint_id, "sp-1")
+
 
 if __name__ == "__main__":
     unittest.main()

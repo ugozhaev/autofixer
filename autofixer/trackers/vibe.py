@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from ..core.models import Task, TrackerConfig
+from ..core.models import SprintInfo, Task, TrackerConfig
 from .base import ConflictError, TrackerCapabilities, TrackerError
 
 
@@ -58,12 +58,15 @@ class VibeTracker:
         *,
         transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         home: Path | None = None,
+        use_active_sprint: bool = False,
     ):
         self.config = config
+        self.use_active_sprint = use_active_sprint
         self.capabilities = TrackerCapabilities(
             optimistic_locking=True,
             idempotency_keys=True,
             supports_create=True,
+            supports_sprints=True,
         )
         self._transport = transport
         self._home = home
@@ -177,6 +180,12 @@ class VibeTracker:
             lbl["name"] if isinstance(lbl, dict) else str(lbl)
             for lbl in (item.get("labels") or [])
         )
+        sprint_raw = item.get("sprint")
+        sprint_id = ""
+        if isinstance(sprint_raw, dict):
+            sprint_id = str(sprint_raw.get("id") or sprint_raw.get("name") or "")
+        elif item.get("sprintId"):
+            sprint_id = str(item["sprintId"])
         return Task(
             board_id=self.config.board_id,
             key=str(item["key"]),
@@ -189,7 +198,25 @@ class VibeTracker:
             assignee=str((item.get("assignee") or {}).get("name", "")) if isinstance(item.get("assignee"), dict) else "",
             url=str(item.get("url", "")),
             created_at=str(item.get("createdAt") or item.get("created_at") or ""),
+            updated_at=str(item.get("updatedAt") or item.get("updated_at") or ""),
+            sprint_id=sprint_id,
         )
+
+    def _list_tasks_page(self, base_params: dict[str, Any]) -> list[Task]:
+        params = dict(base_params)
+        tasks: list[Task] = []
+        seen_cursors: set[str] = set()
+        while True:
+            page = self._call("list_tasks", params)
+            for item in page.get("items") or []:
+                tasks.append(self._to_task(item))
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return tasks
+            if cursor in seen_cursors:
+                raise TrackerError("repeated pagination cursor")
+            seen_cursors.add(cursor)
+            params["cursor"] = cursor
 
     def list_pending(self) -> list[Task]:
         params: dict[str, Any] = {
@@ -204,19 +231,68 @@ class VibeTracker:
             params["labels"] = list(self.config.labels)
         if self.config.task_types:
             params["type"] = list(self.config.task_types)
-        tasks: list[Task] = []
-        seen_cursors: set[str] = set()
-        while True:
-            page = self._call("list_tasks", params)
-            for item in page.get("items") or []:
-                tasks.append(self._to_task(item))
-            cursor = page.get("nextCursor")
-            if not cursor:
-                return tasks
-            if cursor in seen_cursors:
-                raise TrackerError("repeated pagination cursor")
-            seen_cursors.add(cursor)
-            params["cursor"] = cursor
+        if not self.use_active_sprint:
+            return self._list_tasks_page(params)
+
+        active_tasks: list[Task] = []
+        try:
+            active_tasks = self._list_tasks_page(dict(params, sprintId="active"))
+        except TrackerError:
+            active_tasks = []
+        all_tasks = self._list_tasks_page(params)
+        seen = {t.key for t in active_tasks}
+        return active_tasks + [t for t in all_tasks if t.key not in seen]
+
+    def get_active_sprint(self) -> SprintInfo | None:
+        params: dict[str, Any] = {"projectKey": self.config.project, "status": ["active"], "limit": 10}
+        if self.config.team:
+            params["teamId"] = self.config.team
+        data = self._call("list_sprints", params)
+        items = data.get("items") or []
+        if not items:
+            return None
+        sp = items[0]
+        counts = sp.get("taskCounts") or {}
+        return SprintInfo(
+            id=str(sp.get("id", "")),
+            name=str(sp.get("name", "")),
+            status=str(sp.get("status", "active")),
+            start_day=str(sp.get("startDay") or sp.get("startDate") or ""),
+            end_day=str(sp.get("endDay") or sp.get("endDate") or ""),
+            todo_count=int(counts.get("todo", 0)),
+            in_progress_count=int(counts.get("inProgress", 0)),
+            done_count=int(counts.get("done", 0)),
+            total_count=int(counts.get("total", 0)),
+        )
+
+    def list_active_sprint_tasks(self) -> list[Task]:
+        params: dict[str, Any] = {
+            "projectKey": self.config.project,
+            "sprintId": "active",
+            "sort": "createdAsc",
+            "limit": 100,
+        }
+        if self.config.team:
+            params["teamId"] = self.config.team
+        try:
+            return self._list_tasks_page(params)
+        except TrackerError:
+            return []
+
+    def move_to_active_sprint(self, task: Task, *, idempotency_key: str) -> Task:
+        ack = self._call(
+            "update_task",
+            {
+                "taskKey": task.key,
+                "expectedVersion": task.version,
+                "sprintId": "active",
+                "idempotencyKey": idempotency_key,
+            },
+        )
+        updated = ack.get("task") or {}
+        if updated.get("key") != task.key:
+            raise TrackerError("unconfirmed sprint move")
+        return self._to_task(updated)
 
     def get_task(self, key: str) -> Task:
         data = self._call("get_task", {"keys": [key], "includeDescription": True})
@@ -252,6 +328,8 @@ class VibeTracker:
             assignee=task.assignee,
             url=task.url,
             created_at=task.created_at,
+            updated_at=task.updated_at,
+            sprint_id=task.sprint_id,
             comments=tuple(comments),
             metadata=task.metadata,
         )
@@ -285,7 +363,9 @@ class VibeTracker:
         labels: tuple[str, ...] = (),
         task_type: str = "Bug",
         idempotency_key: str = "",
+        sprint_id: str = "",
     ) -> Task:
+        idem = idempotency_key or f"autofixer-create-{uuid.uuid4()}"
         params: dict[str, Any] = {
             "projectKey": self.config.project,
             "title": title,
@@ -293,12 +373,24 @@ class VibeTracker:
             "contentFormat": "markdown",
             "type": task_type,
             "column": self.config.todo,
-            "idempotencyKey": idempotency_key or f"autofixer-create-{uuid.uuid4()}",
+            "idempotencyKey": idem,
         }
         if self.config.team:
             params["teamId"] = self.config.team
         effective_labels = list(labels or self.config.labels)
         if effective_labels:
             params["labelIds"] = effective_labels
-        ack = self._call("create_task", params)
+        target_sprint = sprint_id or ("active" if self.use_active_sprint else "")
+        if target_sprint:
+            params["sprintId"] = target_sprint
+        try:
+            ack = self._call("create_task", params)
+        except TrackerError:
+            if target_sprint != "active":
+                raise
+            # Safe fallback to backlog when no sprint is currently active
+            fallback_params = dict(params)
+            fallback_params.pop("sprintId", None)
+            fallback_params["idempotencyKey"] = f"{idem}-backlog"
+            ack = self._call("create_task", fallback_params)
         return self._to_task(ack.get("task") or ack)

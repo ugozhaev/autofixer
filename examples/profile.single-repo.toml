@@ -63,3 +63,10 @@ daily_backlog_limit = 3
 daily_backlog_cost_usd = 5.0
 skip_task_types = ["Epic"]
 risk_paths = ["**/migrations/**", "**/auth/**", "**/billing/**", "**/infra/**"]
+
+[sprint]
+use_active_sprint = false
+refill_enabled = false
+min_active_tasks = 5
+max_active_tasks = 10
+stalled_hours = 24

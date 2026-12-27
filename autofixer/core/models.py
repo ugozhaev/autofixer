@@ -102,6 +102,29 @@ class BacklogPolicy:
 
 
 @dataclass(frozen=True)
+class SprintPolicy:
+    use_active_sprint: bool = False
+    refill_enabled: bool = False
+    min_active_tasks: int = 5
+    max_active_tasks: int = 10
+    stalled_hours: int = 24
+    digest_chat_id: str = ""
+
+
+@dataclass(frozen=True)
+class SprintInfo:
+    id: str
+    name: str
+    status: str
+    start_day: str = ""
+    end_day: str = ""
+    todo_count: int = 0
+    in_progress_count: int = 0
+    done_count: int = 0
+    total_count: int = 0
+
+
+@dataclass(frozen=True)
 class TrackerConfig:
     board_id: str
     type: str
@@ -149,6 +172,7 @@ class ProjectProfile:
     models: ModelPolicy = field(default_factory=ModelPolicy)
     budgets: BudgetPolicy = field(default_factory=BudgetPolicy)
     backlog: BacklogPolicy = field(default_factory=BacklogPolicy)
+    sprint: SprintPolicy = field(default_factory=SprintPolicy)
     monitors: tuple[MonitorConfig, ...] = ()
     source_path: Path | None = None
 
@@ -166,6 +190,8 @@ class Task:
     assignee: str = ""
     url: str = ""
     created_at: str = ""
+    updated_at: str = ""
+    sprint_id: str = ""
     comments: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 

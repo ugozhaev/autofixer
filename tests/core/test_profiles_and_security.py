@@ -166,6 +166,16 @@ edit_paths = ["src/**"]
             with self.assertRaises(ValueError):
                 load_profile(dup)
 
+            bad_sprint = Path(tmp) / "bad_sprint.toml"
+            bad_sprint.write_text(
+                'schema_version = 1\n[project]\nid = "p3"\n[tracker]\nboard_id = "b1"\ntype = "memory"\n'
+                '[repos.app]\npath = "/tmp"\nedit_paths = ["src/**"]\n'
+                '[sprint]\nmin_active_tasks = 12\nmax_active_tasks = 5\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_profile(bad_sprint)
+
 
 if __name__ == "__main__":
     unittest.main()

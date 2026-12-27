@@ -15,6 +15,7 @@ from .models import (
     ProjectProfile,
     RepoConfig,
     RunnerConfig,
+    SprintPolicy,
     TrackerConfig,
 )
 from .security import is_safe_relative_path
@@ -270,6 +271,22 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         risk_paths=risk_paths,
     )
 
+    sp_raw = raw.get("sprint", {})
+    if not isinstance(sp_raw, dict):
+        raise ValueError("sprint must be a table")
+    min_active = _check_positive_int(sp_raw.get("min_active_tasks", 5), "sprint.min_active_tasks")
+    max_active = _check_positive_int(sp_raw.get("max_active_tasks", 10), "sprint.max_active_tasks")
+    if min_active > max_active:
+        raise ValueError("sprint.min_active_tasks must be <= sprint.max_active_tasks")
+    sprint = SprintPolicy(
+        use_active_sprint=bool(sp_raw.get("use_active_sprint", False)),
+        refill_enabled=bool(sp_raw.get("refill_enabled", False)),
+        min_active_tasks=min_active,
+        max_active_tasks=max_active,
+        stalled_hours=_check_positive_int(sp_raw.get("stalled_hours", 24), "sprint.stalled_hours"),
+        digest_chat_id=str(sp_raw.get("digest_chat_id", "")).strip(),
+    )
+
     mon_raw = raw.get("monitors", {})
     if not isinstance(mon_raw, dict):
         raise ValueError("monitors must be a table")
@@ -308,6 +325,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         models=models,
         budgets=budgets,
         backlog=backlog,
+        sprint=sprint,
         monitors=tuple(monitors),
         source_path=source_path,
     )

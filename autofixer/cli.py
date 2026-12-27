@@ -44,6 +44,7 @@ from .workflows.auditor import TicketAuditor
 from .workflows.engine import WorkflowEngine, WorkflowOutcome
 from .workflows.explorer import RepoExplorer
 from .workflows.self_repair import SelfRepairGuard
+from .workflows.sprints import build_sprint_summary, refill_active_sprint
 
 
 def _parse_repo_overrides(items: list[str] | None) -> dict[str, Path]:
@@ -135,7 +136,7 @@ def _build_monitor_source(cfg: MonitorConfig) -> LogMonitorSource:
 def _build_tracker(profile: ProjectProfile) -> TrackerAdapter:
     t = profile.tracker.type
     if t == "vibe":
-        return VibeTracker(profile.tracker)
+        return VibeTracker(profile.tracker, use_active_sprint=profile.sprint.use_active_sprint)
     if t == "github":
         return GitHubIssuesTracker(profile.tracker)
     if t == "forgejo":
@@ -345,6 +346,20 @@ def _run_poll_cycle(
     if not apply:
         return summary
 
+    # Auto-refill active sprints once per board before claiming tasks
+    refilled_boards: set[str] = set()
+    summary["sprints"] = {}
+    for profile in profiles:
+        bid = profile.tracker.board_id
+        if bid in refilled_boards or not profile.sprint.refill_enabled:
+            continue
+        refilled_boards.add(bid)
+        adapter = poller.adapters[bid]
+        try:
+            summary["sprints"][bid] = refill_active_sprint(profile, adapter, budgets, dry_run=False)
+        except Exception as exc:
+            summary["sprints"][bid] = {"error": f"{type(exc).__name__}: {exc}"}
+
     if catalog is None:
         raise ValueError("--models is required when --apply is set")
     executor = AuthorExecutor(catalog.network)
@@ -534,6 +549,15 @@ def main(argv: list[str] | None = None) -> int:
     p_aud.add_argument("--state-dir", type=Path)
     p_aud.add_argument("--execution", type=Path)
 
+    p_spr = sub.add_parser("sprint", help="Inspect or refill active sprints on sprint-enabled boards")
+    p_spr.add_argument("action", choices=("status", "refill"))
+    p_spr.add_argument("--profile", type=Path)
+    p_spr.add_argument("--profiles-dir", type=Path)
+    p_spr.add_argument("--project", default="", help="Optional project_id filter")
+    p_spr.add_argument("--apply", action="store_true", help="For refill: apply sprint moves (default is dry-run)")
+    p_spr.add_argument("--state-dir", type=Path)
+    p_spr.add_argument("--execution", type=Path)
+
     args = parser.parse_args(argv)
     configure_logging(os.environ.get("AUTOFIXER_LOG_LEVEL", "INFO"))
 
@@ -597,6 +621,23 @@ def main(argv: list[str] | None = None) -> int:
         if profiles and unique_trackers
         else None
     )
+    def sprint_handler(action: str, project_id: str, dry_run: bool) -> dict[str, Any]:
+        selected = [p for p in profiles if not project_id or p.id == project_id]
+        if project_id and not selected:
+            raise ValueError(f"unknown project_id: {project_id!r}")
+        items: list[dict[str, Any]] = []
+        seen_boards: set[str] = set()
+        for p in selected:
+            adapter = unique_trackers[p.tracker.board_id]
+            if action == "status":
+                items.append(build_sprint_summary(p, adapter, store))
+            elif action == "refill":
+                if p.tracker.board_id in seen_boards:
+                    continue
+                seen_boards.add(p.tracker.board_id)
+                items.append(refill_active_sprint(p, adapter, budgets, dry_run=dry_run))
+        return {"ok": True, "action": action, "items": items}
+
     receipt_stores = {p.id: ReceiptStore(sdir / "receipts" / f"{p.id}.json") for p in profiles}
     service = ControlService(
         store=store,
@@ -606,6 +647,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt_stores=receipt_stores,
         intake_handler=intake_handler,
         poll_handler=poll_readonly,
+        sprint_handler=sprint_handler,
     )
 
     try:
@@ -770,6 +812,17 @@ def main(argv: list[str] | None = None) -> int:
                         }
                     )
             print(json.dumps({"ok": True, "dry_run": True, "audited": len(results), "results": results}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "sprint":
+            if not profiles:
+                parser.error("provide --profile or --profiles-dir")
+            auth = AuthContext(actor="cli", scope="control" if args.action == "refill" else "read")
+            if args.action == "status":
+                res = service.get_sprint_status(auth, project_id=args.project)
+            else:
+                res = service.refill_sprint(auth, project_id=args.project, dry_run=(not args.apply))
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
     except Exception as exc:
         if sentry_hook is not None:
