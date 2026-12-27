@@ -1,13 +1,15 @@
 """Entry point executed inside the isolated `autofixer-author` container."""
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
 try:
-    from .providers import ClaudeProvider, CodexProvider, OpenAICompatProvider, RejectedReply
+    from .providers import AgyProvider, ClaudeProvider, CodexProvider, OpenAICompatProvider, RejectedReply
 except ImportError:
-    from providers import ClaudeProvider, CodexProvider, OpenAICompatProvider, RejectedReply  # type: ignore[no-redef]
+    from providers import AgyProvider, ClaudeProvider, CodexProvider, OpenAICompatProvider, RejectedReply  # type: ignore[no-redef]
 
 
 def main() -> None:
@@ -28,6 +30,53 @@ def main() -> None:
                 model=request["model"],
                 effort=request.get("effort", "low"),
                 token_path=Path("/run/provider-auth"),
+            ).structured(request["text"], request["schema"])
+        except RejectedReply as exc:
+            print(json.dumps({"rejected": exc.metadata}))
+            return
+        print(
+            json.dumps(
+                {
+                    "reply": res.reply,
+                    "metadata": res.metadata,
+                    "input_tokens": res.input_tokens,
+                    "output_tokens": res.output_tokens,
+                },
+                allow_nan=False,
+            )
+        )
+        return
+
+    if provider == "agy":
+        agy_auth_dir = Path("/run/agy-auth")
+        if agy_auth_dir.is_dir():
+            (Path("/tmp") / ".gemini/antigravity-cli").mkdir(mode=0o700, parents=True, exist_ok=True)
+            for root_sub in (".config", ".gemini", ".local"):
+                src_sub = agy_auth_dir / root_sub
+                if not src_sub.is_dir() or src_sub.is_symlink():
+                    continue
+                dst_sub = Path("/tmp") / root_sub
+                dst_sub.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for item in src_sub.iterdir():
+                    if item.is_symlink():
+                        continue
+                    dest_item = dst_sub / item.name
+                    if item.is_file() and not dest_item.exists():
+                        shutil.copy2(item, dest_item)
+                    elif item.is_dir():
+                        shutil.copytree(item, dest_item, symlinks=False, dirs_exist_ok=True)
+        else:
+            auth_file = Path("/run/provider-auth")
+            if auth_file.is_file() and auth_file.stat().st_size:
+                os.environ["GEMINI_API_KEY"] = auth_file.read_text(encoding="utf-8").strip()
+        if request.get("probe"):
+            version = subprocess.check_output(["agy", "--version"], timeout=10, text=True).strip()
+            print(json.dumps({"version": version}))
+            return
+        try:
+            res = AgyProvider(
+                model=request["model"],
+                effort=request.get("effort", "high"),
             ).structured(request["text"], request["schema"])
         except RejectedReply as exc:
             print(json.dumps({"rejected": exc.metadata}))

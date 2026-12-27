@@ -5,7 +5,7 @@ import unittest
 from autofixer.core.budgets import BudgetExceeded, BudgetManager
 from autofixer.core.models import BudgetPolicy, ModelPolicy
 from autofixer.llm.executor import AuthorExecutor, NetworkConfig, VpnPreflightError
-from autofixer.llm.providers import FakeProvider, RejectedReply, _matches_no_proxy
+from autofixer.llm.providers import AgyProvider, FakeProvider, RejectedReply, _matches_no_proxy
 from autofixer.llm.router import ModelCatalog, ModelRouter
 from autofixer.llm.store import ProposalStore
 from autofixer.observability.store import StateStore
@@ -128,6 +128,56 @@ class TestLlmRouterAndVpn(unittest.TestCase):
                 os.environ.pop("NO_PROXY", None)
             else:
                 os.environ["NO_PROXY"] = old_np
+
+    def test_agy_provider_parses_stream_json_and_rejects_disallowed_tool_steps(self):
+        import json
+        import subprocess
+
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["ok"],
+            "properties": {"ok": {"type": "boolean"}},
+        }
+        good_stream = "\n".join(
+            [
+                json.dumps({"event": "init", "init": {"permission_mode": "strict"}}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE"}}),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "structured_output": {"ok": True},
+                            "usage": {"input_tokens": 120, "output_tokens": 15},
+                        },
+                    }
+                ),
+            ]
+        )
+        p_ok = AgyProvider(
+            model="gemini-4-neon-high",
+            effort="high",
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=good_stream, stderr=""),
+        )
+        res = p_ok.structured("Return ok=true", schema)
+        self.assertEqual(res.reply, {"ok": True})
+        self.assertEqual(res.input_tokens, 120)
+        self.assertEqual(res.output_tokens, 15)
+
+        tool_stream = "\n".join(
+            [
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command"}}),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": {"ok": True}}}),
+            ]
+        )
+        p_bad = AgyProvider(
+            model="gemini-4-neon-high",
+            effort="high",
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=tool_stream, stderr=""),
+        )
+        with self.assertRaises(RejectedReply):
+            p_bad.structured("Return ok=true", schema)
 
 
 if __name__ == "__main__":

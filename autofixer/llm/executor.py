@@ -54,6 +54,15 @@ def default_auth_file(provider: str) -> Path | None:
     if provider in ("deepseek", "openai-compat"):
         env_path = os.environ.get("AUTOFIXER_PROVIDER_AUTH_FILE", "").strip()
         return Path(env_path) if env_path else None
+    if provider == "agy":
+        env_dir = os.environ.get("AUTOFIXER_AGY_AUTH_DIR", "").strip()
+        if env_dir:
+            return Path(env_dir)
+        env_key = os.environ.get("AUTOFIXER_AGY_API_KEY_FILE", "").strip()
+        if env_key:
+            return Path(env_key)
+        default_dir = home / ".config/autofixer/agy-auth"
+        return default_dir if default_dir.is_dir() else None
     return None
 
 
@@ -112,6 +121,18 @@ class AuthorExecutor:
     def _provider_mounts(self, provider: str, auth_file: Path | None = None) -> list[str]:
         mounts: list[str] = []
         cred = auth_file or default_auth_file(provider)
+        if provider == "agy":
+            binary = native_cli("agy")
+            mounts.extend(["-v", f"{binary}:/usr/local/bin/agy:ro"])
+            if cred is None or cred.is_symlink():
+                raise OSError("provider auth dir or key file missing for agy (set AUTOFIXER_AGY_AUTH_DIR or AUTOFIXER_AGY_API_KEY_FILE)")
+            if cred.is_dir():
+                mounts.extend(["-v", f"{cred.resolve()}:/run/agy-auth:ro"])
+            elif cred.is_file() and cred.stat().st_size:
+                mounts.extend(["-v", f"{cred.resolve()}:/run/provider-auth:ro"])
+            else:
+                raise OSError("provider auth invalid for agy")
+            return mounts
         if cred is None or cred.is_symlink() or not cred.is_file() or not cred.stat().st_size:
             raise OSError(f"provider auth file missing or invalid for {provider}")
         mounts.extend(["-v", f"{cred.resolve()}:/run/provider-auth:ro"])

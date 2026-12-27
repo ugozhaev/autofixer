@@ -10,7 +10,8 @@
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `52/52 OK`, `mypy` (`71` файлов): `0` ошибок, 5/5 `docker/*.compose.yaml` валидны, `test_repo_hygiene.py` подтверждает 0 утечек в публичном репо.
+- **Docker suite (`bash check.sh all`):** `54/54 OK`, `mypy` (`71` файлов): `0` ошибок, 5/5 `docker/*.compose.yaml` валидны, `test_repo_hygiene.py` подтверждает 0 утечек в публичном репо.
+- **Провайдеры LLM (`autofixer-author`):** поддержаны изолированные `agy` (Antigravity CLI, строгий `toolPermission: strict`, `stream-json`, OAuth dir или `GEMINI_API_KEY`), `deepseek` / `openai-compat` (с поддержкой `NO_PROXY`), `claude` и `codex`.
 - **Прослушка каналов и бэкфилл (`messenger-channel-intake`):** `[[telegram.channels]]` с правами строго `intake` для не-админов, фильтры `keywords`/`llm`/`hybrid`, `reply_to_message_id`, `/intake` по реплаю, `autofixer import-chat`, сквозное создание тикетов через `ControlService.intake_handler` и исправленный `VibeTracker.create_task`.
 - **Аудит актуальности, квоты и approval-колонка (`ticket-audit-and-sizing`):** 0-токенный `git_audit` + `TicketAuditor`, пакетный `git cat-file --batch` с точечным исключением файлов с секретами, пост-эксплорейшн оценка сложности, `risk_paths`, `not_reproducible`, fresh-first очередь, `[backlog]` квоты, опциональный столбец `tracker.approval`.
 - **Ведение спринтов (`sprint-management`):** `[sprint]` в профилях, автопривязка новых тикетов к `sprintId="active"` (с фоллбэком в бэклог), приоритет активного спринта при опросе, автодобор `refill_active_sprint`, детектор зависших карточек, `autofixer sprint status|refill` и `/sprint` в Telegram.

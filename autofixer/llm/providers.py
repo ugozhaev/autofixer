@@ -343,6 +343,121 @@ class ClaudeProvider:
             return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
 
 
+class AgyProvider:
+    """Isolated Google Antigravity CLI (`agy`) provider with strict tool-denial and JSON Schema enforcement."""
+
+    name = "agy"
+
+    def __init__(
+        self,
+        model: str = "gemini-4-neon-high",
+        effort: str = "high",
+        *,
+        run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ):
+        self.model = model
+        self.effort = effort
+        self._run_cmd = run_cmd or subprocess.run
+
+    def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
+        env = {
+            k: os.environ[k]
+            for k in (
+                "PATH",
+                "HOME",
+                "LANG",
+                "GEMINI_API_KEY",
+                "AGY_ADC_AUTH",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+            )
+            if k in os.environ
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            schema_file = Path(folder) / "schema.json"
+            schema_file.write_text(json.dumps(schema), encoding="utf-8")
+            settings_payload: dict[str, Any] = {
+                "toolPermission": "strict",
+                "allowNonWorkspaceAccess": False,
+                "enableTerminalSandbox": True,
+            }
+            if env.get("GEMINI_API_KEY"):
+                settings_payload["modelProvider"] = "gemini"
+            cmd = [
+                "agy",
+                "--no-server",
+                "--disable-slash-commands",
+                "--output-format",
+                "stream-json",
+                "--model",
+                self.model,
+                "--effort",
+                self.effort,
+                "--json-schema",
+                str(schema_file),
+                "--settings",
+                json.dumps(settings_payload, separators=(",", ":")),
+                f"-p={prompt}",
+            ]
+            start = time.monotonic()
+            proc = self._run_cmd(cmd, cwd=folder, env=env, timeout=180, capture_output=True, text=True)
+            if proc.returncode:
+                raise OSError(f"agy exited with status {proc.returncode}")
+
+            result_payload: dict[str, Any] | None = None
+            usage: dict[str, Any] = {}
+            for raw_line in proc.stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("event") == "step_update":
+                    step = ev.get("step_update") or {}
+                    if isinstance(step, dict) and step.get("step_type") in ("tool", "subagent"):
+                        raise RejectedReply(
+                            {"provider": self.name, "model_requested": self.model},
+                            f"disallowed {step.get('step_type')} event from agy",
+                        )
+                elif ev.get("event") == "result":
+                    res_obj = ev.get("result")
+                    if isinstance(res_obj, dict):
+                        result_payload = res_obj
+                        raw_usage = res_obj.get("usage")
+                        usage = raw_usage if isinstance(raw_usage, dict) else {}
+
+            if result_payload is None or result_payload.get("status") != "SUCCESS":
+                raise OSError("unconfirmed agy result")
+
+            in_tok = int(usage.get("input_tokens", 0))
+            out_tok = int(usage.get("output_tokens", 0))
+            stats = {
+                "provider": self.name,
+                "model_requested": self.model,
+                "effort_requested": self.effort,
+                "duration_ms": round((time.monotonic() - start) * 1000),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+            }
+            try:
+                raw_reply = result_payload.get("structured_output")
+                if isinstance(raw_reply, dict):
+                    reply = raw_reply
+                else:
+                    reply = loads_strict(str(result_payload.get("response", "")))
+                validate_json_schema(reply, schema)
+            except (TypeError, ValueError) as exc:
+                raise RejectedReply(stats, str(exc)) from exc
+            return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
+
+
 class FakeProvider:
     """Deterministic test provider supporting scripted replies and tool/schema fault injection."""
 
