@@ -58,6 +58,18 @@ class TelegramBotAdapter:
         return dict(res.get("result") or {})
 
     def process_update(self, update: dict[str, Any]) -> str | None:
+        if "my_chat_member" in update:
+            mc = update["my_chat_member"]
+            chat = mc.get("chat") or {}
+            status = (mc.get("new_chat_member") or {}).get("status", "")
+            logger.info(
+                "Bot membership changed: chat_id=%s type=%s status=%s",
+                chat.get("id"),
+                chat.get("type"),
+                status,
+            )
+            return None
+
         if "callback_query" in update:
             cb = update["callback_query"]
             msg = IncomingMessage(
@@ -70,6 +82,7 @@ class TelegramBotAdapter:
             )
             reply = self.gateway.handle(msg)
             if reply is not None:
+                logger.info("Handled callback chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
                 self._call_api("answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": reply[:180]})
             return reply
 
@@ -85,14 +98,17 @@ class TelegramBotAdapter:
         )
         reply = self.gateway.handle(msg)
         if reply is not None:
+            logger.info("Handled message chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
             self._call_api("sendMessage", {"chat_id": msg.chat_id, "text": reply})
+        elif msg.text.strip():
+            logger.info("Ignored message chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
         return reply
 
     def poll_once(self, *, offset: int = 0, poll_timeout: int = 25) -> tuple[int, int]:
         """Fetch updates once and return (next_offset, processed_count)."""
         res = self._call_api(
             "getUpdates",
-            {"offset": offset, "timeout": poll_timeout, "allowed_updates": ["message", "callback_query"]},
+            {"offset": offset, "timeout": poll_timeout, "allowed_updates": ["message", "callback_query", "my_chat_member"]},
             timeout=poll_timeout + 15,
         )
         updates = res.get("result") or []

@@ -49,7 +49,7 @@ class MessengerGateway:
 
         text = msg.text.strip()
         if not text:
-            return "Empty message."
+            return None
 
         parts = text.split(maxsplit=2)
         cmd = parts[0].split("@", 1)[0].lower()

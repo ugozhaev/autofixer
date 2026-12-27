@@ -82,6 +82,9 @@ class TestTelegramGateway(unittest.TestCase):
                 next_off, processed = poller_bot.poll_once(offset=0, poll_timeout=1)
                 self.assertEqual(next_off, 43)
                 self.assertEqual(processed, 1)
+                # Empty service messages and my_chat_member updates produce no noisy replies
+                self.assertIsNone(bot.process_update({"message": {"message_id": 12, "from": {"id": 1001}, "chat": {"id": 5001}}}))
+                self.assertIsNone(bot.process_update({"my_chat_member": {"chat": {"id": -100123, "type": "supergroup"}, "new_chat_member": {"status": "member"}}}))
             finally:
                 store.close()
 
