@@ -41,7 +41,7 @@ from .vcs.hosting.bitbucket import BitbucketHostingProvider
 from .vcs.hosting.forgejo import ForgejoHostingProvider
 from .vcs.hosting.github import GitHubHostingProvider
 from .workflows.auditor import TicketAuditor
-from .workflows.engine import WorkflowEngine
+from .workflows.engine import WorkflowEngine, WorkflowOutcome
 from .workflows.explorer import RepoExplorer
 from .workflows.self_repair import SelfRepairGuard
 
@@ -244,6 +244,45 @@ def _build_optional_router(models_path: Path | None, budgets: BudgetManager) -> 
     return ModelRouter(catalog, provider_factory, budgets=budgets)
 
 
+def _apply_outcome_to_board(
+    adapter: TrackerAdapter,
+    profile: ProjectProfile,
+    claimed: Any,
+    outcome: WorkflowOutcome,
+) -> None:
+    """Post outcome summary and transition card to review, rework, or optional approval column."""
+    if outcome.status == "awaiting_approval":
+        comment = (
+            f"Awaiting approval ({outcome.approval_id}): {outcome.summary}"
+            if outcome.approval_id
+            else f"Awaiting approval: {outcome.summary}"
+        )
+        adapter.post_comment(
+            claimed.key,
+            comment,
+            idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-approval-comment",
+        )
+        if profile.tracker.approval:
+            adapter.transition(
+                claimed,
+                profile.tracker.approval,
+                idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-approval",
+            )
+        return
+
+    adapter.post_comment(
+        claimed.key,
+        outcome.summary,
+        idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-comment",
+    )
+    target_col = profile.tracker.review if outcome.success else profile.tracker.rework
+    adapter.transition(
+        claimed,
+        target_col,
+        idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-finish",
+    )
+
+
 def _run_poll_cycle(
     *,
     profiles: list[ProjectProfile],
@@ -328,7 +367,7 @@ def _run_poll_cycle(
 
     for bid, tasks in pending.items():
         board_profiles = by_board[bid]
-        if not tasks:
+        if not tasks or all(budgets.is_paused(p.id) for p in board_profiles):
             continue
         adapter = poller.adapters[bid]
         stale_days = min(p.backlog.stale_after_days for p in board_profiles)
@@ -340,13 +379,26 @@ def _run_poll_cycle(
             if len(board_profiles) > 1 or profile.tracker.shared_board:
                 decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
                 if decision.needs_confirmation:
+                    approval_id = f"triage-{bid}-{candidate.key}"
                     store.create_approval(
-                        f"triage-{bid}-{candidate.key}",
-                        run_id=f"triage-{bid}-{candidate.key}",
+                        approval_id,
+                        run_id=approval_id,
                         project_id=decision.project_id or profile.id,
                         kind="triage_confirm",
                         payload={"task_key": candidate.key, "decision": decision.project_id, "work_type": decision.work_type, "confidence": decision.confidence},
                     )
+                    approval_col = next((p.tracker.approval for p in board_profiles if p.tracker.approval), "")
+                    if approval_col:
+                        adapter.post_comment(
+                            candidate.key,
+                            f"Awaiting triage approval ({approval_id}): suggested project={decision.project_id or 'unknown'}, work_type={decision.work_type}, confidence={decision.confidence:.2f}.",
+                            idempotency_key=f"autofixer-{candidate.key}-{candidate.version}-triage-comment",
+                        )
+                        adapter.transition(
+                            candidate,
+                            approval_col,
+                            idempotency_key=f"autofixer-{candidate.key}-{candidate.version}-triage-approval",
+                        )
                     continue
                 profile = next(p for p in board_profiles if p.id == decision.project_id)
                 work_type = decision.work_type
@@ -392,18 +444,7 @@ def _run_poll_cycle(
                     can_publish=_check_owned,
                     is_backlog=is_stale,
                 )
-                if outcome.status != "awaiting_approval":
-                    adapter.post_comment(
-                        claimed.key,
-                        outcome.summary,
-                        idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-comment",
-                    )
-                    target_col = profile.tracker.review if outcome.success else profile.tracker.rework
-                    adapter.transition(
-                        claimed,
-                        target_col,
-                        idempotency_key=f"autofixer-{claimed.key}-{claimed.version}-finish",
-                    )
+                _apply_outcome_to_board(adapter, profile, claimed, outcome)
                 summary["processed"].append(
                     {"project_id": profile.id, "task_key": claimed.key, "status": outcome.status, "branch": outcome.branch}
                 )

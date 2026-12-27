@@ -105,8 +105,11 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     progress = str(tr.get("progress", "IN PROGRESS")).strip()
     review = str(tr.get("review", "CODE REVIEW")).strip()
     rework = str(tr.get("rework", "REWORK")).strip()
+    approval = str(tr.get("approval", "")).strip()
     if len({todo, progress, review, rework}) != 4 or not all((todo, progress, review, rework)):
         raise ValueError("tracker columns todo, progress, review, rework must be 4 distinct non-empty strings")
+    if approval and approval in {todo, progress, review, rework}:
+        raise ValueError("tracker.approval column must be distinct from todo, progress, review, rework")
     tracker = TrackerConfig(
         board_id=board_id,
         type=tracker_type,
@@ -120,6 +123,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         progress=progress,
         review=review,
         rework=rework,
+        approval=approval,
         poll_interval_s=_check_positive_int(tr.get("poll_interval_s", 60), "tracker.poll_interval_s"),
         token_env=str(tr.get("token_env", "")).strip(),
         shared_board=bool(tr.get("shared_board", False)),

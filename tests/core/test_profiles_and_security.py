@@ -143,6 +143,7 @@ edit_paths = ["src/**"]
         self.assertEqual(single.backlog.daily_backlog_limit, 3)
         self.assertIn("Epic", single.backlog.skip_task_types)
         self.assertIn("**/migrations/**", single.backlog.risk_paths)
+        self.assertEqual(single.tracker.approval, "needs-approval")
 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "bad.toml"
@@ -154,6 +155,16 @@ edit_paths = ["src/**"]
             )
             with self.assertRaises(ValueError):
                 load_profile(p)
+
+            dup = Path(tmp) / "dup_col.toml"
+            dup.write_text(
+                'schema_version = 1\n[project]\nid = "p2"\n[tracker]\nboard_id = "b1"\ntype = "memory"\n'
+                'todo = "TO DO"\nprogress = "IN PROGRESS"\nreview = "CODE REVIEW"\nrework = "REWORK"\napproval = "TO DO"\n'
+                '[repos.app]\npath = "/tmp"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_profile(dup)
 
 
 if __name__ == "__main__":

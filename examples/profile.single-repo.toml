@@ -21,6 +21,7 @@ todo = "open"
 progress = "in-progress"
 review = "in-review"
 rework = "needs-rework"
+approval = "needs-approval"
 poll_interval_s = 60
 
 [repos.app]

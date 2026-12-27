@@ -54,7 +54,10 @@ class GitHubIssuesTracker:
     def _to_task(self, issue: dict[str, Any]) -> Task:
         labels = tuple(lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (issue.get("labels") or []))
         status = self.config.todo
-        for candidate in (self.config.progress, self.config.review, self.config.rework):
+        candidates = (self.config.progress, self.config.review, self.config.rework) + (
+            (self.config.approval,) if self.config.approval else ()
+        )
+        for candidate in candidates:
             if candidate in labels:
                 status = candidate
                 break
@@ -127,6 +130,8 @@ class GitHubIssuesTracker:
     def transition(self, task: Task, column: str, *, idempotency_key: str) -> Task:
         num = int(task.key.removeprefix("GH-"))
         state_labels = {self.config.progress, self.config.review, self.config.rework}
+        if self.config.approval:
+            state_labels.add(self.config.approval)
         new_labels = [lbl for lbl in task.labels if lbl not in state_labels]
         if column != self.config.todo:
             new_labels.append(column)

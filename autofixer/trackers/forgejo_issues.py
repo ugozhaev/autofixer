@@ -55,7 +55,10 @@ class ForgejoIssuesTracker:
     def _to_task(self, issue: dict[str, Any]) -> Task:
         labels = tuple(lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (issue.get("labels") or []))
         status = self.config.todo
-        for candidate in (self.config.progress, self.config.review, self.config.rework):
+        candidates = (self.config.progress, self.config.review, self.config.rework) + (
+            (self.config.approval,) if self.config.approval else ()
+        )
+        for candidate in candidates:
             if candidate in labels:
                 status = candidate
                 break

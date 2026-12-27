@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from autofixer.cli import _apply_outcome_to_board
 from autofixer.core.budgets import BudgetManager
 from autofixer.core.models import (
     BacklogPolicy,
@@ -18,10 +19,11 @@ from autofixer.llm.providers import FakeProvider
 from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
 from autofixer.observability.journal import EventJournal
 from autofixer.observability.store import StateStore
+from autofixer.trackers.base import InMemoryTracker
 from autofixer.vcs.git_audit import collect_git_evidence
 from autofixer.vcs.workspace import git_run, open_multi_repo_workspace
 from autofixer.workflows.auditor import TicketAuditor, compute_effective_complexity
-from autofixer.workflows.engine import WorkflowEngine
+from autofixer.workflows.engine import WorkflowEngine, WorkflowOutcome
 
 
 def _init_repo(path: Path, files: dict[str, str]) -> None:
@@ -279,6 +281,38 @@ class TestAuditAndSizing(unittest.TestCase):
                 self.assertEqual(out_bug.attempts, 1)
             finally:
                 store.close()
+
+    def test_apply_outcome_to_board_moves_awaiting_approval_into_approval_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "app"
+            repo.mkdir()
+            cfg = TrackerConfig(
+                board_id="b1",
+                type="memory",
+                todo="TO DO",
+                progress="IN PROGRESS",
+                review="CODE REVIEW",
+                rework="REWORK",
+                approval="APPROVAL",
+            )
+            profile = ProjectProfile(
+                id="demo",
+                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("src/**",))},
+                tracker=cfg,
+            )
+            board = InMemoryTracker(cfg)
+            t = Task(board_id="b1", key="DEMO-10", version=1, title="Migration", description="D", status="IN PROGRESS")
+            board.seed(t)
+            outcome = WorkflowOutcome(
+                run_id="r1",
+                status="awaiting_approval",
+                summary="Sensitive paths require approval",
+                approval_id="ap-123",
+            )
+            _apply_outcome_to_board(board, profile, t, outcome)
+            updated = board.get_task("DEMO-10")
+            self.assertEqual(updated.status, "APPROVAL")
+            self.assertIn("ap-123", board.comments_for("DEMO-10")[0])
 
 
 if __name__ == "__main__":
