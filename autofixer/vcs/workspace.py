@@ -297,6 +297,15 @@ class MultiRepoWorkspace:
 def open_multi_repo_workspace(profile: ProjectProfile, task_key: str, task_version: int) -> Iterator[MultiRepoWorkspace]:
     bases: dict[str, str] = {}
     for alias, repo_cfg in profile.repos.items():
+        if profile.mode == "self_repair":
+            # Best-effort fast-forward of an isolated self-repair clone when clean so it always sees latest commits.
+            try:
+                repo_root = repo_cfg.path.resolve()
+                if not git_run(repo_root, "status", "--porcelain").strip():
+                    git_run(repo_root, "fetch", "origin", repo_cfg.base)
+                    git_run(repo_root, "merge", "--ff-only", f"origin/{repo_cfg.base}")
+            except subprocess.SubprocessError:
+                pass
         bases[alias] = check_repo_clean(repo_cfg)
 
     with TemporaryDirectory(prefix=f"autofixer-{profile.id}-v{task_version}-") as tmp:
