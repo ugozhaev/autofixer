@@ -23,6 +23,7 @@ AuditStatus = Literal[
 @dataclass(frozen=True)
 class AutonomyPolicy:
     auto_bugfix: bool = True
+    auto_mcp_readonly: bool = False
     approve_features: bool = True
     approve_ambiguous_triage: bool = True
     approve_monitors: bool = False

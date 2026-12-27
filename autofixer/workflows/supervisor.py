@@ -1,0 +1,429 @@
+"""Autonomous supervisor over local runtime state: stale-run recovery, MCP follow-ups, dependency unblocking, self-repair intake, and Level-2 alerts."""
+from datetime import datetime, timedelta, timezone
+import hashlib
+import inspect
+import re
+import time
+from typing import Any, Callable
+from uuid import uuid4
+
+from ..core.budgets import BudgetManager
+from ..core.models import ProjectProfile
+from ..core.security import redact_text
+from ..observability.journal import EventJournal
+from ..observability.store import StateStore
+from ..trackers.base import TrackerAdapter
+
+DONE_STATUSES = frozenset({"done", "closed", "resolved", "completed", "merged", "готово", "выполнено", "закрыто"})
+_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+_HEX24_RE = re.compile(r"\b[0-9a-f]{24}\b", re.I)
+_TASK_KEY_RE = re.compile(r"\b[A-Z]{2,12}-\d+\b")
+_NUM_RE = re.compile(r"\b\d+\b")
+_WS_RE = re.compile(r"\s+")
+
+
+def _parse_iso(raw: str) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def normalize_failure_signature(stage: str, error: str) -> str:
+    """Collapse variable IDs/numbers so identical engine failure classes group together."""
+    clean = redact_text(error.strip())
+    if "timed out after" in clean:
+        clean = "author container timed out"
+    elif "disallowed shell command" in clean:
+        clean = "disallowed shell command from agent"
+    elif "stale" in clean and "context hash" in clean:
+        clean = "stale context hash"
+    else:
+        clean = _UUID_RE.sub("<uuid>", clean)
+        clean = _HEX24_RE.sub("<oid>", clean)
+        clean = _TASK_KEY_RE.sub("<task>", clean)
+        clean = _NUM_RE.sub("<n>", clean)
+        clean = _WS_RE.sub(" ", clean)[:140]
+    return f"{stage}:{clean}"
+
+
+class SupervisorEngine:
+    """Deterministic autonomy coordinator separating Level-1 auto actions from Level-2 human escalations."""
+
+    def __init__(
+        self,
+        *,
+        store: StateStore,
+        journal: EventJournal,
+        budgets: BudgetManager,
+        profiles: list[ProjectProfile],
+        trackers_by_board: dict[str, TrackerAdapter],
+        intake_handler: Callable[..., dict[str, Any]] | None = None,
+        notify_fn: Callable[[str], None] | None = None,
+    ):
+        self.store = store
+        self.journal = journal
+        self.budgets = budgets
+        self.profiles = {p.id: p for p in profiles}
+        self.trackers_by_board = trackers_by_board
+        self.intake_handler = intake_handler
+        self.notify_fn = notify_fn
+
+    def _invoke_intake(
+        self,
+        *,
+        project_id: str,
+        text: str,
+        task_type: str,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        assert self.intake_handler is not None
+        sig = inspect.signature(self.intake_handler)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if accepts_var_kw or "task_type" in params:
+            kwargs["task_type"] = task_type
+        if accepts_var_kw or "idempotency_key" in params:
+            kwargs["idempotency_key"] = idempotency_key
+        return self.intake_handler("supervisor", "supervisor", project_id, text, **kwargs)
+
+    def _notify_once(self, flag_key: str, message: str, *, apply: bool) -> bool:
+        if self.store.get_flag(flag_key) is not None:
+            return False
+        if apply:
+            if self.notify_fn is not None:
+                self.notify_fn(redact_text(message))
+            self.store.set_flag(flag_key, "1")
+        return True
+
+    def sweep(
+        self,
+        *,
+        apply: bool = False,
+        stale_run_minutes: int = 20,
+        failure_threshold: int = 2,
+        lookback_hours: int = 24,
+        max_self_repair_per_day: int = 3,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        report: dict[str, Any] = {
+            "apply": apply,
+            "global_paused": self.budgets.is_paused(None),
+            "stale_runs": [],
+            "mcp_followups": [],
+            "unblocked_tasks": [],
+            "self_repair_tickets": [],
+            "notifications": [],
+            "errors": [],
+        }
+
+        # 1. Recover stale running runs so panels and queues never stay wedged.
+        cutoff_stale = now - timedelta(minutes=stale_run_minutes)
+        for run in self.store.list_runs(limit=100):
+            if run.get("status") != "running":
+                continue
+            updated = _parse_iso(str(run.get("updated_at", "")))
+            if updated is None or updated > cutoff_stale:
+                continue
+            age_min = max(1, int((now - updated).total_seconds() // 60))
+            item = {"run_id": run["run_id"], "project_id": run["project_id"], "task_key": run["task_key"], "age_min": age_min}
+            report["stale_runs"].append(item)
+            if apply:
+                self.store.upsert_run(
+                    run_id=run["run_id"],
+                    project_id=run["project_id"],
+                    board_id=run["board_id"],
+                    task_key=run["task_key"],
+                    task_version=run["task_version"],
+                    work_type=run["work_type"],
+                    complexity=run["complexity"],
+                    status="failed",
+                    summary=f"Marked stale by supervisor after {age_min} min without progress",
+                    tokens_used=int(run.get("tokens_used", 0)),
+                    cost_usd=float(run.get("cost_usd", 0.0)),
+                    is_backlog=bool(run.get("is_backlog", False)),
+                )
+                self.journal.emit(
+                    str(uuid4()),
+                    "supervisor_stale",
+                    "confirmed",
+                    item,
+                    project_id=run["project_id"],
+                    run_id=run["run_id"],
+                    task_key=run["task_key"],
+                    task_version=run["task_version"],
+                )
+
+        # 2. Level-1 auto follow-up for read-only MCP capability gaps (consolidated per project).
+        if not self.budgets.is_paused(None) and self.intake_handler is not None:
+            pending_mcp_by_project: dict[str, list[dict[str, Any]]] = {}
+            for ap in self.store.list_approvals(status="pending"):
+                if ap.get("kind") != "mcp_capability_needed":
+                    continue
+                pid = str(ap.get("project_id", ""))
+                prof = self.profiles.get(pid)
+                if prof is not None and prof.autonomy.auto_mcp_readonly:
+                    pending_mcp_by_project.setdefault(pid, []).append(ap)
+
+            for pid, approvals in pending_mcp_by_project.items():
+                prof = self.profiles[pid]
+                existing_deps = [
+                    d for d in self.store.list_dependencies(status="waiting", project_id=pid)
+                    if d.get("reason") == "mcp_capability_needed"
+                ]
+                existing_blocker = existing_deps[0]["blocker_key"] if existing_deps else ""
+                parent_keys: list[str] = []
+                caps: list[str] = []
+                for ap in approvals:
+                    payload = ap.get("payload") or {}
+                    tk = str(payload.get("task_key") or "").strip()
+                    if tk and tk not in parent_keys:
+                        parent_keys.append(tk)
+                    for cap in payload.get("missing_mcp_capabilities") or []:
+                        c_str = redact_text(str(cap).strip())
+                        if c_str and c_str not in caps:
+                            caps.append(c_str)
+                if not caps:
+                    continue
+
+                entry: dict[str, Any] = {
+                    "project_id": pid,
+                    "approval_ids": [a["approval_id"] for a in approvals],
+                    "parent_keys": parent_keys,
+                    "capabilities_count": len(caps),
+                    "reused_blocker": existing_blocker,
+                }
+                if apply:
+                    try:
+                        blocker_key = existing_blocker
+                        if not blocker_key:
+                            parents_str = ", ".join(parent_keys) if parent_keys else pid
+                            lines = [
+                                f"Extend read-only MCP capabilities required by {parents_str}.",
+                                "",
+                                "Missing read-only MCP capabilities:",
+                                *(f"- {c}" for c in caps[:15]),
+                                "",
+                                "Security constraint: read-only diagnostic metadata only, restricted to authorized support/developer roles; never expose raw client data or write methods.",
+                            ]
+                            idem_hash = hashlib.sha256(f"{pid}:{','.join(sorted(a['approval_id'] for a in approvals))}".encode()).hexdigest()[:16]
+                            created = self._invoke_intake(
+                                project_id=pid,
+                                text="\n".join(lines),
+                                task_type="Task",
+                                idempotency_key=f"supervisor-mcp-{idem_hash}",
+                            )
+                            blocker_key = str(created.get("ticket_key") or "")
+                            entry["ticket_key"] = blocker_key
+                        else:
+                            entry["ticket_key"] = blocker_key
+                            tracker = self.trackers_by_board.get(prof.tracker.board_id)
+                            if tracker is not None:
+                                extra_body = (
+                                    f"Additional read-only MCP capabilities requested by {', '.join(parent_keys) or pid}:\n"
+                                    + "\n".join(f"- {c}" for c in caps[:10])
+                                )
+                                tracker.post_comment(
+                                    blocker_key,
+                                    redact_text(extra_body),
+                                    idempotency_key=f"supervisor-mcp-append-{approvals[-1]['approval_id']}",
+                                )
+
+                        if blocker_key:
+                            for ap in approvals:
+                                self.store.decide_approval(ap["approval_id"], "approved", "supervisor:auto_mcp_readonly")
+                                ap_run = self.store.get_run(ap["run_id"])
+                                if ap_run is not None:
+                                    self.store.upsert_run(
+                                        run_id=ap_run["run_id"],
+                                        project_id=ap_run["project_id"],
+                                        board_id=ap_run["board_id"],
+                                        task_key=ap_run["task_key"],
+                                        task_version=ap_run["task_version"],
+                                        work_type=ap_run["work_type"],
+                                        complexity=ap_run["complexity"],
+                                        status="approved",
+                                        summary=f"Auto-routed MCP gap to {blocker_key} by supervisor",
+                                        tokens_used=int(ap_run.get("tokens_used", 0)),
+                                        cost_usd=float(ap_run.get("cost_usd", 0.0)),
+                                        is_backlog=bool(ap_run.get("is_backlog", False)),
+                                    )
+                            for tk in parent_keys:
+                                self.store.add_dependency(
+                                    project_id=pid,
+                                    board_id=prof.tracker.board_id,
+                                    blocked_key=tk,
+                                    blocker_key=blocker_key,
+                                    reason="mcp_capability_needed",
+                                )
+                            self.journal.emit(
+                                str(uuid4()),
+                                "supervisor_mcp",
+                                "confirmed",
+                                entry,
+                                project_id=pid,
+                                task_key=blocker_key,
+                            )
+                    except Exception as exc:
+                        report["errors"].append(f"mcp_followup:{pid}: {redact_text(str(exc))}")
+                report["mcp_followups"].append(entry)
+
+        # 3. Unblock waiting tasks once their blocker ticket reaches a Done status on the board.
+        for dep in self.store.list_dependencies(status="waiting"):
+            pid = str(dep["project_id"])
+            prof = self.profiles.get(pid)
+            tracker = self.trackers_by_board.get(str(dep["board_id"]))
+            if prof is None or tracker is None:
+                continue
+            try:
+                blocker = tracker.get_task(str(dep["blocker_key"]))
+            except Exception as exc:
+                report["errors"].append(f"dep_check:{dep['blocker_key']}: {redact_text(str(exc))}")
+                continue
+            if blocker.status.strip().lower() not in DONE_STATUSES:
+                continue
+            entry = {
+                "dep_id": dep["dep_id"],
+                "project_id": pid,
+                "blocked_key": dep["blocked_key"],
+                "blocker_key": dep["blocker_key"],
+                "blocker_status": blocker.status,
+            }
+            if apply:
+                try:
+                    blocked = tracker.get_task(str(dep["blocked_key"]))
+                    tracker.post_comment(
+                        blocked.key,
+                        f"Blocker {blocker.key} is now {blocker.status}; returning {blocked.key} to {prof.tracker.todo} for retry.",
+                        idempotency_key=f"supervisor-unblock-comment-{dep['dep_id']}",
+                    )
+                    if blocked.status.strip().lower() != prof.tracker.todo.strip().lower():
+                        tracker.transition(
+                            blocked,
+                            prof.tracker.todo,
+                            idempotency_key=f"supervisor-unblock-move-{dep['dep_id']}",
+                        )
+                    self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                    self.journal.emit(
+                        str(uuid4()),
+                        "supervisor_unblock",
+                        "confirmed",
+                        entry,
+                        project_id=pid,
+                        task_key=blocked.key,
+                    )
+                except Exception as exc:
+                    report["errors"].append(f"dep_unblock:{dep['blocked_key']}: {redact_text(str(exc))}")
+                    continue
+            report["unblocked_tasks"].append(entry)
+
+        # 4. Self-repair intake for recurring internal engine failures.
+        self_prof = next((p for p in self.profiles.values() if p.mode == "self_repair"), None)
+        if self_prof is not None and not self.budgets.is_paused(None) and not self.budgets.is_paused(self_prof.id):
+            since_iso = (now - timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            recent_events = self.store.list_events_since(since_iso, limit=500)
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for ev in recent_events:
+                if ev.get("state") != "rejected" or ev.get("stage") not in ("edit", "plan", "audit", "review"):
+                    continue
+                if ev.get("project_id") == self_prof.id:
+                    continue  # Avoid self-repair feedback loops
+                details = ev.get("details") or {}
+                err = str(details.get("error") or "").strip()
+                if not err:
+                    continue
+                sig = normalize_failure_signature(str(ev["stage"]), err)
+                grouped.setdefault(sig, []).append(ev)
+
+            recent_sr_count = self.store.count_recent_fingerprints(self_prof.id, since_iso)
+            for sig, evs in sorted(grouped.items(), key=lambda kv: -len(kv[1])):
+                if len(evs) < failure_threshold:
+                    continue
+                fp = "supervisor:sr:" + hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
+                existing_fp = self.store.get_fingerprint(fp)
+                if existing_fp is not None and float(existing_fp.get("cooldown_until", 0.0)) > time.time():
+                    continue
+                if recent_sr_count >= max_self_repair_per_day:
+                    break
+                sample_err = redact_text(str((evs[0].get("details") or {}).get("error", "")))[:300]
+                sample_tasks = sorted({str(e.get("task_key") or "") for e in evs if e.get("task_key")})[:5]
+                sr_entry: dict[str, Any] = {
+                    "signature": sig,
+                    "occurrences": len(evs),
+                    "sample_tasks": sample_tasks,
+                    "fingerprint": fp,
+                }
+                if apply and self.intake_handler is not None:
+                    try:
+                        text = (
+                            f"Recurring autofixer engine failure ({len(evs)} occurrences in {lookback_hours}h): {sig}\n\n"
+                            f"Affected tasks: {', '.join(sample_tasks) or 'n/a'}\n"
+                            f"Sample error: {sample_err}\n\n"
+                            "Fix the root cause in autofixer with a regression unit test and verify with Docker checks."
+                        )
+                        created = self._invoke_intake(
+                            project_id=self_prof.id,
+                            text=text,
+                            task_type="Bug",
+                            idempotency_key=f"supervisor-sr-{fp}",
+                        )
+                        ticket_key = str(created.get("ticket_key") or "")
+                        sr_entry["ticket_key"] = ticket_key
+                        self.store.upsert_fingerprint(
+                            fingerprint=fp,
+                            project_id=self_prof.id,
+                            monitor_name="supervisor",
+                            count_delta=len(evs),
+                            cooldown_until=time.time() + 24 * 3600,
+                            status="ticketed",
+                            ticket_key=ticket_key,
+                        )
+                        recent_sr_count += 1
+                        self.journal.emit(
+                            str(uuid4()),
+                            "supervisor_self_repair",
+                            "confirmed",
+                            sr_entry,
+                            project_id=self_prof.id,
+                            task_key=ticket_key,
+                        )
+                    except Exception as exc:
+                        report["errors"].append(f"self_repair:{fp}: {redact_text(str(exc))}")
+                report["self_repair_tickets"].append(sr_entry)
+
+        # 5. Deduplicated Level-2 escalations & ready-branch alerts (never spam).
+        for ap in self.store.list_approvals(status="pending"):
+            ap_id = str(ap["approval_id"])
+            flag = f"supervisor:notified:approval:{ap_id}"
+            payload = ap.get("payload") or {}
+            tk = str(payload.get("task_key") or ap.get("run_id", "")[:8])
+            msg = (
+                f"[Autofixer · Одобрение] {ap['project_id']} · {tk} ({ap['kind']})\n"
+                f"ID: {ap_id}\n"
+                f"Подтвердить: /approve {ap_id}\n"
+                f"Отклонить: /reject {ap_id}"
+            )
+            if self._notify_once(flag, msg, apply=apply):
+                report["notifications"].append({"type": "approval", "id": ap_id, "project_id": ap["project_id"], "task_key": tk})
+
+        for run in self.store.list_runs(limit=30):
+            if run.get("status") != "published" or not run.get("branch"):
+                continue
+            rid = str(run["run_id"])
+            flag = f"supervisor:notified:published:{rid}"
+            msg = (
+                f"[Autofixer · Готова ветка] {run['project_id']} · {run['task_key']}\n"
+                f"Ветка: {run['branch']}\n"
+                f"{str(run.get('summary') or '')[:240]}"
+            )
+            if self._notify_once(flag, msg, apply=apply):
+                report["notifications"].append({"type": "published", "run_id": rid, "project_id": run["project_id"], "task_key": run["task_key"], "branch": run["branch"]})
+
+        return report

@@ -113,6 +113,19 @@ CREATE TABLE IF NOT EXISTS runtime_flags (
     flag_value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    dep_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    board_id TEXT NOT NULL,
+    blocked_key TEXT NOT NULL,
+    blocker_key TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'waiting',
+    created_at TEXT NOT NULL,
+    unblocked_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_deps_status ON task_dependencies(status, project_id);
 """
 
 
@@ -520,3 +533,72 @@ class StateStore:
                 (project_id, since_iso),
             ).fetchone()
             return int(row[0])
+
+    # -- Supervisor helpers (events since timestamp & task dependencies) --
+
+    def list_events_since(self, since_iso: str, *, limit: int = 500) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE occurred_at >= ? ORDER BY occurred_at DESC LIMIT ?",
+                (since_iso, limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["details"] = json.loads(item.pop("details_json"))
+            out.append(item)
+        return out
+
+    def add_dependency(
+        self,
+        *,
+        project_id: str,
+        board_id: str,
+        blocked_key: str,
+        blocker_key: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        dep_id = f"{board_id}:{blocked_key}:{blocker_key}"
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO task_dependencies("
+                "dep_id, project_id, board_id, blocked_key, blocker_key, reason, status, created_at, unblocked_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, 'waiting', ?, '')",
+                (dep_id, project_id, board_id, blocked_key, blocker_key, redact_value(reason), now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM task_dependencies WHERE dep_id = ?", (dep_id,)
+            ).fetchone()
+        return dict(row)
+
+    def list_dependencies(
+        self,
+        *,
+        status: str | None = "waiting",
+        project_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM task_dependencies {where} ORDER BY created_at ASC",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_dependency_unblocked(self, dep_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE task_dependencies SET status = 'unblocked', unblocked_at = ? WHERE dep_id = ?",
+                (_now_iso(), dep_id),
+            )
+            self._conn.commit()

@@ -89,6 +89,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         raise ValueError("project.autonomy must be a table")
     autonomy = AutonomyPolicy(
         auto_bugfix=bool(aut_raw.get("auto_bugfix", True)),
+        auto_mcp_readonly=bool(aut_raw.get("auto_mcp_readonly", False)),
         approve_features=bool(aut_raw.get("approve_features", True)),
         approve_ambiguous_triage=bool(aut_raw.get("approve_ambiguous_triage", True)),
         approve_monitors=bool(aut_raw.get("approve_monitors", False)),

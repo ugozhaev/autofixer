@@ -43,6 +43,7 @@ from .vcs.hosting.github import GitHubHostingProvider
 from .workflows.auditor import TicketAuditor
 from .workflows.engine import WorkflowEngine, WorkflowOutcome
 from .workflows.explorer import RepoExplorer
+from .workflows.supervisor import SupervisorEngine
 from .workflows.self_repair import SelfRepairGuard
 from .workflows.sprints import build_sprint_summary, refill_active_sprint
 
@@ -558,6 +559,16 @@ def main(argv: list[str] | None = None) -> int:
     p_spr.add_argument("--state-dir", type=Path)
     p_spr.add_argument("--execution", type=Path)
 
+    p_sup = sub.add_parser("supervisor", help="Run autonomous supervisor sweep (stale runs, MCP follow-ups, unblocks, self-repair, alerts)")
+    p_sup.add_argument("--profile", type=Path)
+    p_sup.add_argument("--profiles-dir", type=Path)
+    p_sup.add_argument("--models", type=Path)
+    p_sup.add_argument("--apply", action="store_true", help="Apply Level-1 actions and send Level-2 alerts (default is dry-run)")
+    p_sup.add_argument("--stale-minutes", type=int, default=20)
+    p_sup.add_argument("--failure-threshold", type=int, default=2)
+    p_sup.add_argument("--state-dir", type=Path)
+    p_sup.add_argument("--execution", type=Path)
+
     args = parser.parse_args(argv)
     configure_logging(os.environ.get("AUTOFIXER_LOG_LEVEL", "INFO"))
 
@@ -846,6 +857,39 @@ def main(argv: list[str] | None = None) -> int:
                 res = service.get_sprint_status(auth, project_id=args.project)
             else:
                 res = service.refill_sprint(auth, project_id=args.project, dry_run=(not args.apply))
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "supervisor":
+            if not profiles:
+                parser.error("provide --profile or --profiles-dir")
+            notify_fn = None
+            bot_token = os.environ.get("AUTOFIXER_TELEGRAM_BOT_TOKEN", "").strip()
+            allowed_raw = os.environ.get("AUTOFIXER_TELEGRAM_ALLOWED_USERS", "").strip()
+            chat_ids = [x.strip() for x in allowed_raw.split(",") if x.strip()]
+            if bot_token and chat_ids:
+                from .messengers.telegram import TelegramBotAdapter
+                tg_client = TelegramBotAdapter(MessengerGateway(service, allowed_user_ids=set(chat_ids)))
+                admin_chat = chat_ids[0]
+
+                def _notify(msg: str) -> None:
+                    tg_client.send_message(admin_chat, msg)
+
+                notify_fn = _notify
+            sup = SupervisorEngine(
+                store=store,
+                journal=journal,
+                budgets=budgets,
+                profiles=profiles,
+                trackers_by_board=unique_trackers,
+                intake_handler=intake_handler,
+                notify_fn=notify_fn,
+            )
+            res = sup.sweep(
+                apply=bool(args.apply),
+                stale_run_minutes=max(1, int(args.stale_minutes)),
+                failure_threshold=max(1, int(args.failure_threshold)),
+            )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
     except Exception as exc:
