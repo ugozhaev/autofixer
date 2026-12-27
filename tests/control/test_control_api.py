@@ -86,6 +86,26 @@ class TestControlApi(unittest.TestCase):
                 self.assertEqual(ap1["approval"]["status"], "approved")
                 self.assertEqual(ap2["approval"]["status"], "approved")
 
+                # Approving mcp_capability_needed creates a follow-up MCP extension ticket via intake_handler
+                created_followups: list[tuple[str, str, str]] = []
+                service.intake_handler = lambda source, actor, project_id, text, **kw: (
+                    created_followups.append((source, project_id, text))
+                    or {"ticket_key": "P-99", "ticket_url": "https://board/P-99"}
+                )
+                store.upsert_run(run_id="r2", project_id="p1", board_id="b1", task_key="P-2", task_version=1, status="awaiting_approval")
+                store.create_approval(
+                    "ap-mcp",
+                    "r2",
+                    "p1",
+                    "mcp_capability_needed",
+                    {"task_key": "P-2", "missing_mcp_capabilities": ["view=task: expose data_count"], "summary": "Need data_count"},
+                )
+                st_mcp, ap_mcp = self._req(f"{base}/api/v1/approvals/ap-mcp/approve", method="POST", token="t-ctrl", body={}, idem="ap-mcp-1")
+                self.assertEqual(st_mcp, 200)
+                self.assertEqual(ap_mcp["followup_ticket"], "P-99")
+                self.assertEqual(len(created_followups), 1)
+                self.assertIn("data_count", created_followups[0][2])
+
                 # SSE stream receives live emitted event
                 def emit_soon():
                     time.sleep(0.1)

@@ -311,8 +311,47 @@ class ControlService:
                 raise NotFoundError(f"approval not found: {approval_id}")
             updated = self.store.decide_approval(approval_id, decision, auth.actor)
             assert updated is not None
+            followup: dict[str, Any] = {}
+            if (
+                decision == "approved"
+                and existing.get("kind") == "mcp_capability_needed"
+                and self.intake_handler is not None
+            ):
+                payload = existing.get("payload") or {}
+                caps = [str(c).strip() for c in payload.get("missing_mcp_capabilities", []) if str(c).strip()]
+                parent_key = str(payload.get("task_key") or "")
+                ctx_summary = redact_text(str(payload.get("summary") or ""))[:1500]
+                lines = [
+                    (
+                        f"Extend read-only MCP capabilities required by {parent_key}."
+                        if parent_key
+                        else "Extend read-only MCP capabilities."
+                    ),
+                    "",
+                    "Missing read-only MCP capabilities:",
+                    *(f"- {cap}" for cap in caps),
+                ]
+                if ctx_summary:
+                    lines.extend(["", "Context:", ctx_summary])
+                sig = inspect.signature(self.intake_handler)
+                params = sig.parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                kwargs: dict[str, Any] = {}
+                if accepts_var_kw or "task_type" in params:
+                    kwargs["task_type"] = "Task"
+                if accepts_var_kw or "idempotency_key" in params:
+                    kwargs["idempotency_key"] = f"mcp-followup-{approval_id}"
+                followup = self.intake_handler(
+                    "approval",
+                    auth.actor,
+                    updated["project_id"],
+                    "\n".join(lines),
+                    **kwargs,
+                )
+
             run = self.store.get_run(updated["run_id"])
             if run is not None:
+                ticket_note = f" (follow-up {followup['ticket_key']})" if followup.get("ticket_key") else ""
                 self.store.upsert_run(
                     run_id=run["run_id"],
                     project_id=run["project_id"],
@@ -322,17 +361,27 @@ class ControlService:
                     work_type=run["work_type"],
                     complexity=run["complexity"],
                     status="approved" if decision == "approved" else "rejected",
-                    summary=f"Approval {decision} by {auth.actor}",
+                    summary=f"Approval {decision} by {auth.actor}{ticket_note}",
                 )
             self.journal.emit(
                 str(uuid4()),
                 "approval_" + decision,
                 "confirmed",
-                {"approval_id": approval_id, "run_id": updated["run_id"], "actor": auth.actor},
+                {
+                    "approval_id": approval_id,
+                    "run_id": updated["run_id"],
+                    "actor": auth.actor,
+                    **({"followup_ticket": followup["ticket_key"]} if followup.get("ticket_key") else {}),
+                },
                 project_id=updated["project_id"],
                 run_id=updated["run_id"],
             )
-            return {"approval": updated}
+            result: dict[str, Any] = {"approval": updated}
+            if followup.get("ticket_key"):
+                result["followup_ticket"] = followup["ticket_key"]
+                if followup.get("ticket_url"):
+                    result["followup_ticket_url"] = followup["ticket_url"]
+            return result
 
         return self._run_idempotent(f"approval:{approval_id}:{decision}", idempotency_key, _do)
 

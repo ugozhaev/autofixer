@@ -44,6 +44,24 @@ _MACHINE_ID_RE = re.compile(
 )
 
 
+def _is_non_phone_number(raw: str, full_text: str, start: int) -> bool:
+    stripped = raw.strip()
+    if start > 0 and full_text[start - 1] == "-" and stripped.startswith("100") and stripped.isdigit() and len(stripped) >= 12:
+        return True
+    if stripped.isdigit() and len(stripped) == 10 and 1_000_000_000 <= int(stripped) <= 2_200_000_000:
+        return True
+    if _MACHINE_ID_RE.fullmatch(stripped):
+        return True
+    return False
+
+
+def _has_phone(text: str) -> bool:
+    for match in PHONE_RE.finditer(text):
+        if not _is_non_phone_number(match.group(0), text, match.start()):
+            return True
+    return False
+
+
 def contains_sensitive(value: Any) -> bool:
     if isinstance(value, dict):
         return any(
@@ -61,10 +79,10 @@ def contains_sensitive(value: Any) -> bool:
             or TOKEN_RE.search(cleaned)
             or ASSIGNED_SECRET_RE.search(cleaned)
             or URL_WITH_SECRET_RE.search(cleaned)
-            or PHONE_RE.search(cleaned)
+            or _has_phone(cleaned)
             or EMAIL_RE.search(cleaned)
         )
-    return type(value) is int and abs(value) >= 10**9
+    return type(value) is int and abs(value) >= 10**10
 
 
 def redact_text(text: str) -> str:
@@ -77,10 +95,7 @@ def redact_text(text: str) -> str:
 
     def _redact_phone(match: re.Match[str]) -> str:
         raw = match.group(0)
-        start = match.start()
-        if start > 0 and result[start - 1] == "-" and raw.startswith("100") and raw.isdigit() and len(raw) >= 12:
-            return raw
-        if _MACHINE_ID_RE.fullmatch(raw.strip()):
+        if _is_non_phone_number(raw, result, match.start()):
             return raw
         return "[REDACTED_PHONE]"
 
