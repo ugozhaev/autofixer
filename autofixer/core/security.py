@@ -37,9 +37,9 @@ FORBIDDEN_PATH_RE = re.compile(
     re.I,
 )
 
-# Machine identifiers (SHA-256 digests, UUIDs) that should not trigger phone false positives.
+# Machine identifiers (SHA-256 digests, UUIDs, Telegram supergroup IDs -100...) that should not trigger phone false positives.
 _MACHINE_ID_RE = re.compile(
-    r"\b[a-f0-9]{40,64}\b|\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b",
+    r"\b[a-f0-9]{40,64}\b|\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b|-100\d{9,13}\b",
     re.I,
 )
 
@@ -77,6 +77,9 @@ def redact_text(text: str) -> str:
 
     def _redact_phone(match: re.Match[str]) -> str:
         raw = match.group(0)
+        start = match.start()
+        if start > 0 and result[start - 1] == "-" and raw.startswith("100") and raw.isdigit() and len(raw) >= 12:
+            return raw
         if _MACHINE_ID_RE.fullmatch(raw.strip()):
             return raw
         return "[REDACTED_PHONE]"

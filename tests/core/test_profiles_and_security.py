@@ -96,6 +96,7 @@ edit_paths = ["src/**"]
         self.assertNotIn("mysecret123", redacted)
         self.assertNotIn("user@example.com", redacted)
         self.assertNotIn("123-45-67", redacted)
+        self.assertEqual(redact_text("chat_id=-1001234567890 user_id=286852125"), "chat_id=-1001234567890 user_id=286852125")
 
         nested = redact_value({"password": "xyz", "note": "Bearer ghp_1234567890abcdef1234"})
         self.assertEqual(nested["password"], "[REDACTED]")
