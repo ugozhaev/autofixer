@@ -52,8 +52,21 @@ class MessengerGateway:
             return "Empty message."
 
         parts = text.split(maxsplit=2)
-        cmd = parts[0].lower()
+        cmd = parts[0].split("@", 1)[0].lower()
+        is_group = str(msg.chat_id) != str(msg.user_id)
         try:
+            if cmd in ("/start", "/help"):
+                return (
+                    "Autofixer Bot ready.\n"
+                    "/status — статус проектов и бюджетов\n"
+                    "/pause [project] | /resume [project] — пауза/запуск\n"
+                    "/approve <id> | /reject <id> — подтверждение шага\n"
+                    "/idea <текст> — записать идею в инбокс\n"
+                    "/task <project> <текст> — создать задачу\n"
+                    "/chatid — показать ID этого чата"
+                )
+            if cmd == "/chatid":
+                return f"chat_id: {msg.chat_id} | user_id: {msg.user_id}"
             if cmd == "/status":
                 st = self.service.get_status(auth)
                 b = st["budgets"]
@@ -93,6 +106,10 @@ class MessengerGateway:
                 )
                 ticket = res["idea"].get("ticket_key") or res["idea"]["idea_id"][:8]
                 return f"Task submitted for {project_id} ({ticket})."
+            if is_group and not text.startswith("/"):
+                # In group chats, capture plain messages only when explicitly configured as tracked chats.
+                if self.allowed_chat_ids is None or str(msg.chat_id) not in self.allowed_chat_ids:
+                    return None
             # Plain free-form message from an authorized operator goes to idea inbox safely
             res = self.service.submit_intake(
                 auth, source=msg.platform, text=text, create_ticket=False, idempotency_key=idem

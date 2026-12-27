@@ -16,8 +16,8 @@
   - VPN/proxy `preflight` и контейнер `autofixer-author` (`codex-cli 0.180.0`, `claude 2.1.312` — `OK`).
   - Офлайн `DockerCandidateRunner` (`autofixer-candidate`, `network_mode: none`) на целевом проекте (`59/59` тестов офлайн — `OK`).
   - ClickHouse sink (`autofixer.operation_events` под отдельным пользователем `autofixer`) — спул сброшен, живые события пишутся (`9` строк).
-  - Веб-пульт (`:8420`, локально и по Tailscale) + `herdr-app check ~/.config/herdr-app/mods/autofixer-panel` (`check passed`, 0 ошибок) + `autofixer mcp` (stdio JSON-RPC `OK`).
-- **Не подключено (нет внешних креденшалов на хосте):** Telegram-бот (нужен `BOT_TOKEN` и `user_id`), OTLP Langfuse (локальный контейнер не публикует порт наружу) и Sentry DSN.
+  - Веб-пульт (`:8420`, локально и по Tailscale) + `herdr-app check ~/.config/herdr-app/mods/autofixer-panel` (`check passed`, 0 ошибок) + `autofixer mcp` (stdio JSON-RPC `OK`) + Telegram-бот (`autofixer-telegram.service`, `active (running)`, whitelist, команды `/status`, `/pause`, `/resume`, `/idea`, `/task`, `/chatid`).
+- **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse (локальный контейнер не публикует порт наружу) и Sentry DSN.
 
 ### Следующий шаг
 

@@ -35,11 +35,19 @@ class TestTelegramGateway(unittest.TestCase):
                 self.assertIsNone(res_unauth)
                 self.assertEqual(sent, [])
 
-                # Authorized /status
+                # Authorized /status and /chatid with @bot suffix
                 reply = bot.process_update(
-                    {"message": {"message_id": 2, "from": {"id": 1001}, "chat": {"id": 5001}, "text": "/status"}}
+                    {"message": {"message_id": 2, "from": {"id": 1001}, "chat": {"id": 5001}, "text": "/status@my_bot"}}
                 )
                 self.assertIn("Projects:", reply)
+                cid_reply = bot.process_update(
+                    {"message": {"message_id": 20, "from": {"id": 1001}, "chat": {"id": -100777}, "text": "/chatid"}}
+                )
+                self.assertIsNone(cid_reply)  # chat -100777 not in allowed_chat_ids={"5001"}
+                cid_ok = bot.process_update(
+                    {"message": {"message_id": 21, "from": {"id": 1001}, "chat": {"id": 5001}, "text": "/chatid"}}
+                )
+                self.assertIn("5001", cid_ok)
 
                 # Authorized /task formalizes & creates ticket with PII redacted
                 reply_task = bot.process_update(
