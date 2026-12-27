@@ -25,9 +25,9 @@ class TestDockerRunner(unittest.TestCase):
     def test_docker_candidate_command_enforces_network_none_and_strips_proxies(self):
         runner = DockerCandidateRunner()
         cmd, env = runner.build_command(Path("/tmp/work"), "python:3.13-bookworm")
-        self.assertIn("--network", cmd)
-        self.assertEqual(cmd[cmd.index("--network") + 1], "none")
         self.assertIn("docker/candidate.compose.yaml", cmd)
+        compose_text = (Path(__file__).resolve().parents[2] / "docker/candidate.compose.yaml").read_text(encoding="utf-8")
+        self.assertIn("network_mode: none", compose_text)
         for key in env:
             self.assertFalse(key.upper().endswith("_PROXY"))
             self.assertNotIn("VPN", key.upper())

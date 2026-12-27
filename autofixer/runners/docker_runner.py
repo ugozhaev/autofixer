@@ -55,8 +55,6 @@ class DockerCandidateRunner:
             "--rm",
             "--no-deps",
             "-T",
-            "--network",
-            "none",
             "-v",
             f"{workspace_dir.resolve()}:/work:ro",
             "autofixer-candidate",
@@ -103,6 +101,7 @@ class DockerCandidateRunner:
 
         with tempfile.TemporaryDirectory(prefix="autofixer-cand-") as tmp:
             root = Path(tmp)
+            os.chmod(root, 0o755)
             for alias, repo_cfg in profile.repos.items():
                 _export_repo_tree(repo_cfg.path.resolve(), bases[alias], root / alias)
 
