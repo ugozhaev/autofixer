@@ -91,6 +91,7 @@ class ModelPolicy:
     low: str = "fast-default"
     medium: str = "balanced-default"
     high: str = "strong-default"
+    planner: str = ""
     reviewer: str = "strong-reviewer"
     reviewer_fallback: tuple[str, ...] = ()
     triage: str = "fast-default"

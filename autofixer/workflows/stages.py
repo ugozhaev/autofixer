@@ -332,8 +332,11 @@ class StageController:
         run_id: str,
         task: Task,
     ) -> tuple[dict[str, Any], int, float, str]:
-        """Phase 1 (read-only) investigation on low tier to locate exact files/cause before heavier edits."""
-        tier = self.router.select_executor_tier(profile.models, "low", 1)
+        """Phase 1 (read-only) investigation on strong planner tier (or low fallback) to establish solid assumptions before edits."""
+        if profile.models.planner and profile.models.planner in self.router.catalog.tiers:
+            tier = self.router.catalog.tiers[profile.models.planner]
+        else:
+            tier = self.router.select_executor_tier(profile.models, "low", 1)
         with tempfile.TemporaryDirectory(prefix=f"autofixer-inv-{profile.id}-") as tmp:
             work_dir = Path(tmp) / "workspace"
             workspace.export_sanitized_dir(work_dir)
@@ -366,7 +369,8 @@ class StageController:
                 "You are an autonomous software engineer performing Phase 1 read-only investigation inside /workspace "
                 "(no .git directory — do not run git, tests, linters, builds, npm, php, or python commands, and do not edit files). "
                 "Keep investigation fast and focused (finish well within 180s). "
-                "Locate the exact root cause, target_files (<repo_alias>/<rel_path> within edit_paths), a concise repair plan, "
+                "Locate the exact root cause, target_files (<repo_alias>/<rel_path> within edit_paths), a concise repair plan "
+                "(explicitly calling out memory/performance limits, data types/enums, security/redaction boundaries, and repo runtime_hint constraints so edits succeed on the first pass), "
                 "and ordered subtasks (1 short subtask if changes fit in 1-3 files of one repo; 2-4 concrete ordered subtasks if multi-repo or multi-layer, e.g. backend -> client -> tests). "
                 "DATA ACCESS RULE: read live/production data ONLY via read_only_mcp_tools. "
                 "If missing read-only MCP methods block safe diagnosis, set can_edit_now=false, needs_info=false, and list them in missing_mcp_capabilities. "

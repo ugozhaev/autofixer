@@ -341,6 +341,7 @@ class TestBugfixEngine(unittest.TestCase):
                     low="fast",
                     medium="mid",
                     high="strong",
+                    planner="strong",
                     reviewer="rev",
                     escalation=True,
                     max_attempts=2,
@@ -359,6 +360,7 @@ class TestBugfixEngine(unittest.TestCase):
             )
             seen_subtasks: list[str] = []
             seen_review_spec: list[dict] = []
+            seen_planner_models: list[str] = []
 
             class _StagedRouter(ModelRouter):
                 def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
@@ -367,6 +369,7 @@ class TestBugfixEngine(unittest.TestCase):
                     data = json.loads(prompt.split("\nDATA\n", 1)[1])
                     ctx = data["context"]
                     if "subtasks" in schema["properties"]:
+                        seen_planner_models.append(tier.model)
                         return ProviderResult(
                             reply={
                                 "context": ctx,
@@ -422,6 +425,7 @@ class TestBugfixEngine(unittest.TestCase):
                 outcome = engine.execute(profile, task, work_type="bug", complexity="medium", receipt_store=ReceiptStore(root / "staged.json"))
 
                 self.assertTrue(outcome.success)
+                self.assertEqual(seen_planner_models, ["model-strong"])
                 self.assertEqual(len(seen_subtasks), 2)
                 self.assertEqual(len(seen_review_spec), 1)
                 self.assertEqual(len(seen_review_spec[0].get("subtasks", [])), 2)
@@ -451,6 +455,7 @@ class TestBugfixEngine(unittest.TestCase):
                     low="fast",
                     medium="mid",
                     high="strong",
+                    planner="strong",
                     reviewer="rev",
                     escalation=True,
                     max_attempts=2,

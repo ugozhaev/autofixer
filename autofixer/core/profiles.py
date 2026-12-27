@@ -251,6 +251,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         low=str(mod_raw.get("low", "fast-default")).strip(),
         medium=str(mod_raw.get("medium", "balanced-default")).strip(),
         high=str(mod_raw.get("high", "strong-default")).strip(),
+        planner=str(mod_raw.get("planner", "")).strip(),
         reviewer=str(mod_raw.get("reviewer", "strong-reviewer")).strip(),
         reviewer_fallback=reviewer_fallback,
         triage=str(mod_raw.get("triage", "fast-default")).strip(),
