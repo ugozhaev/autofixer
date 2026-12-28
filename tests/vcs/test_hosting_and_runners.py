@@ -261,6 +261,85 @@ class TestHostingAndRunners(unittest.TestCase):
         self.assertEqual(gh_prs[0].number, 7)
         self.assertEqual(gh_ok.list_pr_files(repo_cfg=gh_repo, pr_number=7), ["src/app.js"])
 
+    def test_open_pr_discovery_and_overlap_ignore_parent_and_other_target_branches(self):
+        from autofixer.vcs.hosting.base import OpenPR, collect_open_prs, find_open_pr_file_overlaps
+
+        repo = RepoConfig(
+            alias="app",
+            path=Path("/tmp/app"),
+            base="upstream/feature/subtrack",
+            edit_paths=("pkg/**",),
+            delivery=DeliveryPolicy(
+                mode="draft_pr",
+                provider="forgejo",
+                endpoint="https://git.example.com",
+                repo="org/monorepo",
+                target_branch="feature/subtrack",
+            ),
+        )
+        profile = ProjectProfile(
+            id="demo-branch-filter",
+            tracker=TrackerConfig(board_id="b1", type="memory"),
+            repos={"app": repo},
+        )
+        raw_prs = [
+            # Parent PR merging our target branch into staging: must NOT block tasks targeting feature/subtrack
+            OpenPR(
+                repo_alias="app",
+                number=941,
+                title="Feature track to staging",
+                source_branch="feature/subtrack",
+                target_branch="staging",
+                author="dev",
+                updated_at="2026-12-28T07:00:00Z",
+                url="https://git.example.com/org/monorepo/pulls/941",
+                changed_files=("pkg/core.py",),
+            ),
+            # Unrelated PR into another target branch
+            OpenPR(
+                repo_alias="app",
+                number=999,
+                title="Unrelated staging fix",
+                source_branch="fix/other",
+                target_branch="staging",
+                author="dev2",
+                updated_at="2026-12-28T07:05:00Z",
+                url="https://git.example.com/org/monorepo/pulls/999",
+                changed_files=("pkg/core.py",),
+            ),
+            # Genuine competing PR into our exact target branch
+            OpenPR(
+                repo_alias="app",
+                number=1140,
+                title="Competing fix into feature/subtrack",
+                source_branch="fix/rounding",
+                target_branch="feature/subtrack",
+                author="dev3",
+                updated_at="2026-12-28T07:10:00Z",
+                url="https://git.example.com/org/monorepo/pulls/1140",
+                changed_files=("pkg/core.py",),
+            ),
+        ]
+
+        class _FakeProvider:
+            def list_open_prs(self, *, repo_cfg, limit=30):
+                return list(raw_prs)
+
+            def list_pr_files(self, *, repo_cfg, pr_number):
+                return ["pkg/core.py"]
+
+        collected = collect_open_prs(profile, lambda _p: _FakeProvider(), exclude_task_key="PROJ-10")
+        self.assertEqual([p.number for p in collected], [1140])
+
+        # Even when unfiltered OpenPRs are passed directly to find_open_pr_file_overlaps, non-competing PRs are skipped
+        overlaps = find_open_pr_file_overlaps(
+            profile,
+            raw_prs,
+            {"app": ["pkg/core.py"]},
+            lambda _p: _FakeProvider(),
+        )
+        self.assertEqual([pr.number for pr, _files in overlaps], [1140])
+
     def test_external_plugin_runner_and_remote_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

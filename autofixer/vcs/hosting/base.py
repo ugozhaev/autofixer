@@ -7,7 +7,7 @@ from typing import Any, Callable, Protocol
 
 from ...core.models import ProjectProfile, RepoConfig
 from ...core.security import redact_text
-from ..workspace import git_run
+from ..workspace import git_run, resolve_target_branch_name
 
 _PR_NUM_RE = re.compile(r"/(?:pull-requests|pulls|pull)/(\d+)(?:[/?#]|$)")
 
@@ -154,6 +154,29 @@ class HostingProvider(Protocol):
     def list_pr_files(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]: ...
 
 
+def _norm_branch_name(branch: str) -> str:
+    clean = (branch or "").strip()
+    if clean.startswith("refs/heads/"):
+        clean = clean[len("refs/heads/"):]
+    return clean
+
+
+def _is_competing_pr_for_repo(pr: OpenPR, repo_cfg: RepoConfig | None) -> bool:
+    """Return True if an open PR targets the same base branch as repo_cfg (not an upstream/unrelated PR)."""
+    if repo_cfg is None:
+        return True
+    expected_target = _norm_branch_name(resolve_target_branch_name(repo_cfg))
+    if not expected_target:
+        return True
+    src = _norm_branch_name(pr.source_branch)
+    dst = _norm_branch_name(pr.target_branch)
+    if src and src == expected_target:
+        return False
+    if dst and dst != expected_target:
+        return False
+    return True
+
+
 def collect_open_prs(
     profile: ProjectProfile,
     hosting_factory: Callable[[str], HostingProvider] | None,
@@ -184,6 +207,8 @@ def collect_open_prs(
             branch_low = (pr.source_branch or "").strip().lower()
             if excl_prefix and branch_low.startswith(excl_prefix):
                 continue
+            if not _is_competing_pr_for_repo(pr, repo_cfg):
+                continue
             found.append(pr)
     found.sort(key=lambda p: (p.updated_at or "", p.repo_alias, p.number), reverse=True)
     return found[:max_total]
@@ -202,12 +227,14 @@ def find_open_pr_file_overlaps(
     for pr in open_prs:
         if (pr.source_branch or "").strip().lower().startswith("repair/"):
             continue
+        repo_cfg = profile.repos.get(pr.repo_alias)
+        if not _is_competing_pr_for_repo(pr, repo_cfg):
+            continue
         wanted = {p.strip().lstrip("/") for p in target_files_by_repo.get(pr.repo_alias, []) if p.strip()}
         if not wanted:
             continue
         pr_files: list[str] = list(pr.changed_files)
         if not pr_files and hosting_factory is not None:
-            repo_cfg = profile.repos.get(pr.repo_alias)
             if repo_cfg is not None and repo_cfg.delivery.provider:
                 try:
                     provider = hosting_factory(repo_cfg.delivery.provider)
