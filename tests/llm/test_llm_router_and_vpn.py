@@ -589,6 +589,266 @@ ds-custom = "{proj_key}"
             finally:
                 store.close()
 
+    def test_agy_readonly_command_policy_allows_safe_inspection_and_blocks_unsafe(self):
+        import json
+        import subprocess
+
+        safe_commands = [
+            "ls -la /workspace/core/autofixer/runners",
+            "find /workspace/app/runtime -name '*.py' -type f",
+            "find /workspace/app/etc/config -type f",
+            "grep -rn '/run/provider-auth' /workspace/core",
+            "grep -rn '/tmp/.gemini/config' /workspace/core",
+            "grep -rn '>' /workspace/core",
+            "grep -rn '`' /workspace/core",
+            "grep -rn '$(document)' /workspace/web",
+            'echo "=== /workspace/core/autofixer/runners ==="',
+            'echo ">"',
+            "ls /workspace/core >/dev/null 2>&1",
+            "grep -q foo /workspace/a >/dev/null",
+            'echo "note" >&2',
+            "# inspect repo\nls -la /workspace/core",
+            "(cd /workspace/core && ls -la)",
+            'for f in /workspace/core/*.py; do echo "=== $f ==="; head -n 5 "$f"; done',
+            "find /workspace/core -name '*.py' -print0 | xargs -0 grep -n 'class'",
+        ]
+        for cmd in safe_commands:
+            self.assertIsNone(AgyProvider._check_readonly_command(cmd), f"expected safe command allowed: {cmd!r}")
+            self.assertTrue(AgyProvider._is_safe_readonly_command(cmd), f"expected True for: {cmd!r}")
+
+        unsafe_commands = [
+            'echo "$(id)"',
+            "echo `id`",
+            "cat <(id)",
+            "ls /workspace\n# comment\nrm -rf /workspace",
+            "cat /workspace/../run/agy-auth/token",
+            "cat //run/agy-auth/token",
+            "cat ../../etc/passwd",
+            "grep -f /run/agy-auth/token /workspace/core",
+            "grep secret /etc/passwd",
+            "echo /run/*",
+            "ls /workspace &>/tmp/out",
+            "ls /workspace >|/tmp/out",
+            "sed -i 's/a/b/' /workspace/a.py",
+            'awk \'BEGIN{system("id")}\' /workspace/a.py',
+            "find /workspace | xargs rm -f",
+            "(cd /etc && cat passwd)",
+            'for f in /workspace/*; do rm "$f"; done',
+            "cd /workspace2",
+            "python3 -c 'import os'",
+            "bash -c 'ls'",
+        ]
+        for cmd in unsafe_commands:
+            reason = AgyProvider._check_readonly_command(cmd)
+            self.assertIsInstance(reason, str, f"expected unsafe command blocked: {cmd!r}")
+            self.assertTrue(bool(reason), f"expected non-empty policy reason for: {cmd!r}")
+            self.assertFalse(AgyProvider._is_safe_readonly_command(cmd), f"expected False for: {cmd!r}")
+
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["ok"],
+            "properties": {"ok": {"type": "boolean"}},
+        }
+        review_ok_stream = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "tool_name": "run_command",
+                            "tool_info": {"parameters": {"CommandLine": "ls -la /workspace/core/autofixer/runners"}},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "tool_name": "run_command",
+                            "tool_info": {"parameters": {"CommandLine": "grep -rn '>' /workspace/core >/dev/null 2>&1"}},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "tool_name": "run_command",
+                            "tool_info": {"parameters": {"CommandLine": "find /workspace/core -name '*.py' -type f"}},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "tool_name": "run_command",
+                            "tool_info": {"parameters": {"CommandLine": 'echo "done"'}},
+                        },
+                    }
+                ),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": '{"ok": true}'}}),
+            ]
+        )
+        p_review = AgyProvider(
+            model="gemini-4-neon-high",
+            effort="high",
+            agentic_mode="review",
+            workspace_dir="/workspace",
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=review_ok_stream, stderr=""),
+        )
+        res = p_review.structured("Inspect repo", schema)
+        self.assertEqual(res.reply, {"ok": True})
+
+        review_bad_stream = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "tool_name": "run_command",
+                            "tool_info": {"parameters": {"CommandLine": "rm -rf /workspace/core"}},
+                        },
+                    }
+                ),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": '{"ok": true}'}}),
+            ]
+        )
+        p_review_bad = AgyProvider(
+            model="gemini-4-neon-high",
+            effort="high",
+            agentic_mode="review",
+            workspace_dir="/workspace",
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=review_bad_stream, stderr=""),
+        )
+        with self.assertRaises(RejectedReply) as ctx:
+            p_review_bad.structured("Inspect repo", schema)
+        self.assertEqual(ctx.exception.metadata.get("cmd"), "rm -rf /workspace/core")
+        self.assertTrue(str(ctx.exception.metadata.get("policy_reason") or "").strip())
+
+    def test_agentic_investigate_replans_with_feedback_on_disallowed_shell_command(self):
+        import json
+        from autofixer.core.models import ProjectProfile, RepoConfig, Task, TrackerConfig
+        from autofixer.llm.router import TierSpec
+        from autofixer.workflows.stages import StageController
+
+        class _StubWorkspace:
+            def export_sanitized_dir(self, dest: Path) -> dict[str, dict[str, str]]:
+                target = dest / "app/src/main.py"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("print('hi')\n", encoding="utf-8")
+                return {"app": {"src/main.py": "print('hi')\n"}}
+
+        cat = ModelCatalog(
+            network=NetworkConfig(),
+            tiers={"plan": TierSpec("plan", "fake", "m-plan")},
+        )
+        seen_prompts: list[str] = []
+
+        def _handle(prompt: str, _schema: dict):
+            seen_prompts.append(prompt)
+            if len(seen_prompts) == 1:
+                raise RejectedReply(
+                    {
+                        "provider": "agy",
+                        "tool": "run_command",
+                        "cmd": "rm -rf /workspace/app",
+                        "policy_reason": "blocked command: rm",
+                    },
+                    "disallowed shell command from agy: rm -rf /workspace/app (blocked command: rm)",
+                )
+            body = json.loads(prompt.split("\nDATA\n", 1)[1])
+            feedback = body.get("shell_policy_feedback") or []
+            self.assertEqual(len(feedback), 1)
+            self.assertIn("rm -rf /workspace/app", feedback[0])
+            self.assertIn("blocked command: rm", feedback[0])
+            for safe_cmd in ("ls", "find", "grep", "echo"):
+                self.assertIn(safe_cmd, feedback[0])
+            return {
+                "context": body["context"],
+                "cause": "overly strict command check",
+                "plan": "allow read-only inspection commands",
+                "target_files": ["app/src/main.py"],
+                "subtasks": ["update command policy"],
+                "can_edit_now": True,
+                "needs_info": False,
+                "missing_mcp_capabilities": [],
+            }
+
+        router = ModelRouter(cat, lambda tier: FakeProvider(_handle, model=tier.model))
+        profile = ProjectProfile(
+            id="demo",
+            tracker=TrackerConfig(board_id="b", type="memory"),
+            repos={"app": RepoConfig(alias="app", path=Path("/tmp/nonexistent"), edit_paths=("src/**/*.py",))},
+            models=ModelPolicy(low="plan", medium="plan", high="plan", reviewer="plan", triage="plan"),
+        )
+        task = Task(board_id="b", key="T-1", version=1, title="Bug", description="Desc", status="TO DO")
+        controller = StageController(router)
+
+        reply, _tok, _cost, model = controller.run_agentic_investigate(
+            profile=profile,
+            workspace=_StubWorkspace(),  # type: ignore[arg-type]
+            run_id="r-inv-1",
+            task=task,
+        )
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertEqual(model, "m-plan")
+        self.assertTrue(reply["can_edit_now"])
+        self.assertEqual(reply["target_files"], ["app/src/main.py"])
+
+        # With max_policy_retries=0, the rejection is surfaced immediately.
+        fail_calls: list[int] = []
+
+        def _always_reject(_prompt: str, _schema: dict):
+            fail_calls.append(1)
+            raise RejectedReply(
+                {"provider": "agy", "tool": "run_command", "cmd": "rm -rf /workspace/app", "policy_reason": "blocked command: rm"},
+                "disallowed shell command from agy: rm -rf /workspace/app (blocked command: rm)",
+            )
+
+        no_retry_router = ModelRouter(cat, lambda tier: FakeProvider(_always_reject, model=tier.model))
+        with self.assertRaises(RejectedReply):
+            StageController(no_retry_router).run_agentic_investigate(
+                profile=profile,
+                workspace=_StubWorkspace(),  # type: ignore[arg-type]
+                run_id="r-inv-2",
+                task=task,
+                max_policy_retries=0,
+            )
+        self.assertEqual(len(fail_calls), 1)
+
+        # Repeated violations stop after bounded retries instead of looping forever.
+        bounded_calls: list[int] = []
+
+        def _always_reject_bounded(_prompt: str, _schema: dict):
+            bounded_calls.append(1)
+            raise RejectedReply(
+                {"provider": "agy", "tool": "run_command", "cmd": "rm -rf /workspace/app", "policy_reason": "blocked command: rm"},
+                "disallowed shell command from agy: rm -rf /workspace/app (blocked command: rm)",
+            )
+
+        bounded_router = ModelRouter(cat, lambda tier: FakeProvider(_always_reject_bounded, model=tier.model))
+        with self.assertRaises(RejectedReply):
+            StageController(bounded_router).run_agentic_investigate(
+                profile=profile,
+                workspace=_StubWorkspace(),  # type: ignore[arg-type]
+                run_id="r-inv-3",
+                task=task,
+                max_policy_retries=1,
+            )
+        self.assertEqual(len(bounded_calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

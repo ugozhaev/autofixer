@@ -42,6 +42,8 @@ from .stages import (
     NeedsInfoInvestigationError,
     PartialAgenticEditError,
     StageController,
+    format_shell_policy_feedback,
+    is_shell_or_tool_policy_rejection,
 )
 
 
@@ -591,7 +593,12 @@ class WorkflowEngine:
                                         break
                                     except (ValueError, OSError) as exc:
                                         err_s = redact_text(str(exc))
-                                        conflict_history.append({"attempt": attempt, "stage": "conflict_resolve", "failure": err_s})
+                                        failure_msg = (
+                                            format_shell_policy_feedback(exc)
+                                            if is_shell_or_tool_policy_rejection(exc)
+                                            else err_s
+                                        )
+                                        conflict_history.append({"attempt": attempt, "stage": "conflict_resolve", "failure": failure_msg})
                                         self.journal.emit(
                                             run_id, "edit", "rejected",
                                             {"error": err_s, "mode": "conflict_resolution", "inline_retry": inline_try == 0},
@@ -1375,11 +1382,18 @@ class WorkflowEngine:
                                 cost_usd=total_cost,
                             )
                         except (ValueError, OSError, RejectedReply) as exc:
+                            err_s = redact_text(str(exc))
+                            if is_shell_or_tool_policy_rejection(exc):
+                                history.append({
+                                    "attempt": 0,
+                                    "stage": "plan",
+                                    "failure": format_shell_policy_feedback(exc),
+                                })
                             self.journal.emit(
                                 run_id,
                                 "plan",
                                 "rejected",
-                                {"error": redact_text(str(exc))},
+                                {"error": err_s},
                                 project_id=profile.id,
                                 run_id=run_id,
                                 task_key=task.key,
@@ -1434,11 +1448,16 @@ class WorkflowEngine:
                                                 if sub_try == 0:
                                                     self.budgets.check_allowed(profile.id, profile.budgets, run_id=run_id)
                                                     err_msg = redact_text(str(sub_val_exc))
+                                                    failure_msg = (
+                                                        format_shell_policy_feedback(sub_val_exc)
+                                                        if is_shell_or_tool_policy_rejection(sub_val_exc)
+                                                        else err_msg
+                                                    )
                                                     history.append({
                                                         "attempt": attempt,
                                                         "stage": "edit",
                                                         "subtask": sub_label,
-                                                        "failure": err_msg,
+                                                        "failure": failure_msg,
                                                     })
                                                     self.journal.emit(
                                                         run_id, "edit", "rejected",
@@ -1536,9 +1555,15 @@ class WorkflowEngine:
                                     cost_usd=total_cost,
                                 )
                             except (ValueError, OSError) as exc:
-                                history.append({"attempt": attempt, "stage": "edit", "failure": str(exc)})
+                                err_s = redact_text(str(exc))
+                                failure_msg = (
+                                    format_shell_policy_feedback(exc)
+                                    if is_shell_or_tool_policy_rejection(exc)
+                                    else err_s
+                                )
+                                history.append({"attempt": attempt, "stage": "edit", "failure": failure_msg})
                                 self.journal.emit(
-                                    run_id, "edit", "rejected", {"error": str(exc)},
+                                    run_id, "edit", "rejected", {"error": err_s},
                                     project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                                 )
                                 continue
