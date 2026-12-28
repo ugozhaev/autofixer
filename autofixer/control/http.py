@@ -724,6 +724,10 @@ class ControlHttpServer:
                         self.close_connection = True
                         self._send_json(401, {"error": "unauthorized"}, extra_headers=[("Connection", "close")])
                         return
+                    try:
+                        self._read_json_body()
+                    except Exception:
+                        self.close_connection = True
                     revoked = 0
                     if session_meta is not None:
                         revoked = outer.service.store.revoke_web_session(
@@ -735,10 +739,13 @@ class ControlHttpServer:
                         max_age=0,
                         secure=_is_secure_request(self.headers),
                     )
+                    hdrs = [("Set-Cookie", clear_cookie)]
+                    if self.close_connection:
+                        hdrs.append(("Connection", "close"))
                     self._send_json(
                         200,
                         {"ok": True, "revoked": revoked > 0},
-                        extra_headers=[("Set-Cookie", clear_cookie)],
+                        extra_headers=hdrs,
                     )
                     return
                 auth, session_meta, csrf_failed = outer._authenticate_request(self.headers, is_mutation=True)
@@ -772,7 +779,12 @@ class ControlHttpServer:
                             },
                         )
                     except ForbiddenError as exc:
-                        self._send_json(403, {"error": "forbidden", "detail": str(exc)})
+                        self.close_connection = True
+                        self._send_json(
+                            403,
+                            {"error": "forbidden", "detail": str(exc)},
+                            extra_headers=[("Connection", "close")],
+                        )
                     except ValueError as exc:
                         self._send_json(400, {"error": "bad_request", "detail": str(exc)})
                     except Exception as exc:

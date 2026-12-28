@@ -1674,22 +1674,32 @@ class TestControlApi(unittest.TestCase):
                 self.assertEqual(st_re, 200)
                 cookie_hdr = f"autofixer_tg_session={re_body['token']}"
 
-                # Logout revokes current session and clears cookie
-                st_out, out_body, _, out_cookies = _raw_http(
-                    h2,
-                    p2,
+                # Logout revokes current session, drains JSON body on keep-alive, and clears cookie
+                ka_conn = http.client.HTTPConnection(h2, p2, timeout=5)
+                ka_conn.request(
                     "POST",
                     "/api/v1/auth/logout",
-                    headers={"Cookie": cookie_hdr, "Host": f"{h2}:{p2}", "Origin": f"http://{h2}:{p2}"},
-                    body=b"",
+                    body=b"{}",
+                    headers={
+                        "Cookie": cookie_hdr,
+                        "Host": f"{h2}:{p2}",
+                        "Origin": f"http://{h2}:{p2}",
+                        "Content-Type": "application/json",
+                    },
                 )
-                self.assertEqual(st_out, 200)
+                ka_resp1 = ka_conn.getresponse()
+                out_body = json.loads(ka_resp1.read().decode("utf-8"))
+                out_cookies = ka_resp1.headers.get_all("Set-Cookie") or []
+                self.assertEqual(ka_resp1.status, 200)
                 self.assertTrue(out_body["revoked"])
                 self.assertIn("Max-Age=0", out_cookies[0])
 
-                # Revoked cookie/token immediately returns 401
-                st_after_out, _, _, _ = _raw_http(h2, p2, "GET", "/api/v1/auth/session", headers={"Cookie": cookie_hdr})
-                self.assertEqual(st_after_out, 401)
+                # Next request on SAME keep-alive connection MUST return 401 (no unread body desync / 501)
+                ka_conn.request("GET", "/api/v1/auth/session", headers={"Cookie": cookie_hdr})
+                ka_resp2 = ka_conn.getresponse()
+                ka_resp2.read()
+                self.assertEqual(ka_resp2.status, 401)
+                ka_conn.close()
                 # User 5555 session is still active
                 st_u2, _ = self._req(f"http://{h2}:{p2}/api/v1/auth/session", token=raw_tok2)
                 self.assertEqual(st_u2, 200)
