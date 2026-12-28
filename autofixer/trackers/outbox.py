@@ -125,8 +125,9 @@ def flush_tracker_outbox(
             store.mark_tracker_op_retry(op_id, err)
             failed += 1
             errors.append(f"{bid}/{tk}/{op_kind}: {err}")
-            # Fail-fast for this board on transient error to avoid hammering rate-limited or 401 trackers.
-            skipped_boards.add(bid)
+            # Fail-fast for this board on transient/auth errors, but never head-of-line block on per-op validation errors.
+            if "validation" not in err.lower():
+                skipped_boards.add(bid)
 
     return {
         "checked": len(pending),

@@ -1,7 +1,9 @@
 """Configurable MCP-over-HTTP Vibe tracker adapter (endpoint & credentials supplied externally)."""
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 import tomllib
 from typing import Any, Callable
@@ -16,6 +18,20 @@ from .base import ConflictError, TrackerCapabilities, TrackerError
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
         return None
+
+
+_VIBE_IDEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+_VIBE_IDEM_INVALID_RE = re.compile(r"[^A-Za-z0-9._:-]+")
+
+
+def normalize_vibe_idempotency_key(raw: str) -> str:
+    """Normalize any idempotency key to Vibe's strict schema (8..128 chars, ^[A-Za-z0-9][A-Za-z0-9._:-]+$)."""
+    text = (raw or "").strip()
+    if _VIBE_IDEM_RE.fullmatch(text):
+        return text
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24] if text else uuid.uuid4().hex[:24]
+    prefix = _VIBE_IDEM_INVALID_RE.sub("-", text).lstrip("._:-")[:64].rstrip("-")
+    return f"{prefix}-{digest}" if prefix else f"af-{digest}"
 
 
 def resolve_vibe_authorization(config: TrackerConfig, *, home: Path | None = None) -> str:
@@ -334,7 +350,7 @@ class VibeTracker:
                 "taskKey": task.key,
                 "expectedVersion": task.version,
                 "sprintId": "active",
-                "idempotencyKey": idempotency_key,
+                "idempotencyKey": normalize_vibe_idempotency_key(idempotency_key),
             },
         )
         updated = ack.get("task") or {}
@@ -401,7 +417,10 @@ class VibeTracker:
         return self.transition(task, self.config.progress, idempotency_key=idempotency_key)
 
     def post_comment(self, key: str, content: str, *, idempotency_key: str) -> None:
-        self._call("save_task_comment", {"taskKey": key, "content": content, "idempotencyKey": idempotency_key})
+        self._call(
+            "save_task_comment",
+            {"taskKey": key, "content": content, "idempotencyKey": normalize_vibe_idempotency_key(idempotency_key)},
+        )
 
     def transition(self, task: Task, column: str, *, idempotency_key: str) -> Task:
         return self.update_task(task, column=column, idempotency_key=idempotency_key)
@@ -417,7 +436,7 @@ class VibeTracker:
         params: dict[str, Any] = {
             "taskKey": task.key,
             "expectedVersion": task.version,
-            "idempotencyKey": idempotency_key,
+            "idempotencyKey": normalize_vibe_idempotency_key(idempotency_key),
         }
         if description is not None:
             params["description"] = description
@@ -461,7 +480,7 @@ class VibeTracker:
         idempotency_key: str = "",
         sprint_id: str = "",
     ) -> Task:
-        idem = idempotency_key or f"autofixer-create-{uuid.uuid4()}"
+        idem = normalize_vibe_idempotency_key(idempotency_key or f"autofixer-create-{uuid.uuid4()}")
         clean_title = title.strip()[:200] or "Untitled task"
         params: dict[str, Any] = {
             "projectKey": self.config.project,

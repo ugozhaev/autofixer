@@ -546,6 +546,81 @@ class TestTrackersAndPoller(unittest.TestCase):
         sprints = vibe.list_sprints(statuses=("active", "closed"))
         self.assertEqual([(s.id, s.status) for s in sprints], [("sp-2", "active"), ("sp-1", "closed")])
 
+    def test_vibe_normalizes_invalid_idempotency_keys_and_outbox_does_not_hol_block_on_validation(self):
+        import re
+        from autofixer.observability.store import StateStore
+        from autofixer.trackers.base import TrackerError
+        from autofixer.trackers.outbox import flush_tracker_outbox
+        from autofixer.trackers.vibe import normalize_vibe_idempotency_key
+
+        pat = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+        # Valid key preserved verbatim
+        self.assertEqual(normalize_vibe_idempotency_key("autofixer-DEMO-1-comment"), "autofixer-DEMO-1-comment")
+        # Oversized key with '|' and '/' (e.g. PR URL dep_id) is normalized deterministically to Vibe's contract
+        bad_key = (
+            "supervisor-extpr-comment-b1:DEMO-533:pr:app:941|"
+            "https://git.example.com/org/monorepo/pulls/941-non_competing-" + "x" * 60
+        )
+        norm1 = normalize_vibe_idempotency_key(bad_key)
+        norm2 = normalize_vibe_idempotency_key(bad_key)
+        self.assertEqual(norm1, norm2)
+        self.assertRegex(norm1, pat)
+        self.assertRegex(normalize_vibe_idempotency_key("k1"), pat)
+
+        seen_keys: list[str] = []
+
+        def vibe_tx(tool, args):
+            seen_keys.append(args["idempotencyKey"])
+            if tool == "update_task":
+                return {"task": {"key": "DEMO-1", "version": 2, "title": "T", "columnName": "TO DO"}}
+            return {"ok": True}
+
+        vibe = VibeTracker(TrackerConfig(board_id="v1", type="vibe", project="DEMO"), transport=vibe_tx)
+        vibe.post_comment("DEMO-1", "hi", idempotency_key=bad_key)
+        vibe.transition(
+            Task(board_id="v1", key="DEMO-1", version=1, title="T", description="", status="IN PROGRESS"),
+            "TO DO",
+            idempotency_key=bad_key,
+        )
+        self.assertEqual(len(seen_keys), 2)
+        for k in seen_keys:
+            self.assertRegex(k, pat)
+
+        # Outbox must not head-of-line block other ops on the same board when one op fails with VALIDATION
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                store.enqueue_tracker_op(
+                    project_id="p1",
+                    board_id="b1",
+                    task_key="DEMO-1",
+                    op_kind="post_comment",
+                    payload={"body": "bad"},
+                    idempotency_key="op-bad",
+                )
+                store.enqueue_tracker_op(
+                    project_id="p1",
+                    board_id="b1",
+                    task_key="DEMO-2",
+                    op_kind="post_comment",
+                    payload={"body": "good"},
+                    idempotency_key="op-good",
+                )
+                delivered_keys: list[str] = []
+
+                class _ValidationBoard:
+                    def post_comment(self, key, body, *, idempotency_key=""):
+                        if key == "DEMO-1":
+                            raise TrackerError("vibe tool error: VALIDATION")
+                        delivered_keys.append(key)
+
+                res = flush_tracker_outbox(store, {"b1": _ValidationBoard()})  # type: ignore[dict-item]
+                self.assertEqual(res["failed"], 1)
+                self.assertEqual(res["delivered"], 1)
+                self.assertEqual(delivered_keys, ["DEMO-2"])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
