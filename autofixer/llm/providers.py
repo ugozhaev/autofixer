@@ -3,9 +3,9 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import selectors
-import shlex
 import subprocess
 import tempfile
 import time
@@ -478,6 +478,8 @@ class AgyProvider:
         {
             "grep", "egrep", "fgrep", "rg", "find", "ls", "head", "tail", "wc", "sort", "cut", "cat",
             "echo", "printf", "pwd", "uniq", "stat", "basename", "dirname", "nl", "tr", "sed", "awk", "file",
+            "cd", "true", "false", "tree", "realpath", "readlink", "diff", "comm", "tac", "rev", "paste",
+            "fold", "strings", "du", "which",
         }
     )
     DENIED_COMMANDS = (
@@ -505,88 +507,532 @@ class AgyProvider:
         }
     )
 
-    @classmethod
-    def _is_safe_readonly_command(cls, cmd_line: str) -> bool:
-        raw = re.sub(r"\\\r?\n", " ", cmd_line).strip()
+    _ALLOWED_GEMINI_PREFIX = "/tmp/.gemini/antigravity-cli/mcp"
+    _FORBIDDEN_ABS_ROOTS = ("/run", "/etc", "/proc", "/sys", "/root")
+    _FORBIDDEN_REL_SEGMENTS = frozenset({"run", "etc", "proc", "sys", "root", ".gemini"})
+    _BLOCKED_BINARIES = frozenset(
+        {
+            "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat",
+            "rm", "rmdir", "mv", "cp", "chmod", "chown", "chgrp", "sudo", "su", "env", "printenv",
+            "kill", "pkill", "killall", "dd", "mkfs", "git", "tee", "touch", "mkdir", "ln", "truncate",
+            "sh", "bash", "dash", "zsh", "ksh", "csh", "fish",
+            "python", "python3", "node", "npm", "npx", "php", "perl", "ruby", "lua",
+            "eval", "exec", "source", ".", "set", "export", "declare", "typeset",
+        }
+    )
+    _FORBIDDEN_FIND_FLAGS = frozenset(
+        {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"}
+    )
+    _SHELL_PREFIX_KEYWORDS = frozenset(
+        {"!", "do", "then", "else", "elif", "if", "time", "command", "builtin", "noglob", "{", "while", "until"}
+    )
+    _SHELL_CLOSING_KEYWORDS = frozenset({"done", "fi", "esac", "}"})
+    _GREP_LONG_VALUE_OPTS = (
+        "--max-count", "--after-context", "--before-context", "--context",
+        "--include", "--exclude", "--exclude-dir", "--glob", "--iglob",
+        "--type", "--type-not", "--max-depth", "--color", "--label",
+        "--directories", "--devices", "--binary-files", "--max-columns",
+    )
+    _GREP_VALUE_OPTS = frozenset(
+        {"-m", "-A", "-B", "-C", "-g", "-t", "-T", "-d", "-D", "-M", *_GREP_LONG_VALUE_OPTS}
+    )
+    _GREP_SHORT_VALUE_CHARS = frozenset({"m", "A", "B", "C", "g", "t", "T", "d", "D", "M"})
+    _XARGS_VALUE_OPTS = frozenset(
+        {
+            "-d", "--delimiter", "-E", "-e", "-I", "-i", "-L", "-l",
+            "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars", "-R", "-S",
+        }
+    )
+
+    @staticmethod
+    def _tokenize_readonly_command(cmd_line: str) -> tuple[list[tuple[str, bool]] | None, str | None]:
+        raw = cmd_line.replace("\r\n", "\n").replace("\r", "\n").strip()
         if not raw:
-            return False
-        for forbidden in ("`", "$(", "/run", "/etc/", "/proc/", "/sys/"):
-            if forbidden in raw:
-                return False
-        # Treat newlines as command separators rather than hard failures.
-        normalized = raw.replace("\r\n", "; ").replace("\n", "; ")
-        try:
-            lexer = shlex.shlex(normalized, posix=True, punctuation_chars=True)
-            lexer.whitespace_split = False
-            tokens = list(lexer)
-        except ValueError:
-            return False
+            return None, "empty command"
+        tokens: list[tuple[str, bool]] = []
+        buf: list[str] = []
+        in_token = False
+        in_single = False
+        in_double = False
+        i = 0
+        n = len(raw)
+
+        def _flush() -> None:
+            nonlocal in_token
+            if in_token:
+                tokens.append(("".join(buf), False))
+                buf.clear()
+                in_token = False
+
+        while i < n:
+            ch = raw[i]
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                else:
+                    buf.append(ch)
+                i += 1
+                continue
+            if in_double:
+                if ch == "\\" and i + 1 < n:
+                    nxt = raw[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    if nxt in ('"', "\\", "$", "`"):
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                    buf.append("\\")
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                    i += 1
+                    continue
+                if ch == "`":
+                    return None, "command substitution with backticks is disallowed"
+                if ch == "$" and i + 1 < n and raw[i + 1] == "(":
+                    return None, "command substitution $() is disallowed"
+                buf.append(ch)
+                i += 1
+                continue
+
+            if ch == "\\" and i + 1 < n:
+                nxt = raw[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                in_token = True
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_token = True
+                in_single = True
+                i += 1
+                continue
+            if ch == '"':
+                in_token = True
+                in_double = True
+                i += 1
+                continue
+            if ch == "`":
+                return None, "command substitution with backticks is disallowed"
+            if ch == "$" and i + 1 < n and raw[i + 1] == "(":
+                return None, "command substitution $() is disallowed"
+            if ch in ("<", ">") and i + 1 < n and raw[i + 1] == "(":
+                return None, "process substitution is disallowed"
+            if ch == "#" and not in_token:
+                while i < n and raw[i] != "\n":
+                    i += 1
+                continue
+            if ch == "\n":
+                _flush()
+                tokens.append((";", True))
+                i += 1
+                continue
+            if ch in (" ", "\t"):
+                _flush()
+                i += 1
+                continue
+            tri = raw[i : i + 3]
+            if tri in ("<<<", "&>>"):
+                _flush()
+                tokens.append((tri, True))
+                i += 3
+                continue
+            duo = raw[i : i + 2]
+            if duo in ("&&", "||", "|&", ">>", "<<", ">&", "<&", "&>", ">|", "<>"):
+                _flush()
+                tokens.append((duo, True))
+                i += 2
+                continue
+            if ch in ("|", ";", "&", ">", "<", "(", ")"):
+                _flush()
+                tokens.append((ch, True))
+                i += 1
+                continue
+            in_token = True
+            buf.append(ch)
+            i += 1
+
+        if in_single or in_double:
+            return None, "unterminated quote in command"
+        _flush()
         if not tokens:
-            return False
-        # Allow read-only inspection of generated MCP tool schemas under /tmp/.gemini/antigravity-cli/mcp/,
-        # while keeping all other /tmp/.gemini paths and path-traversal attempts blocked.
-        allowed_gemini_prefix = "/tmp/.gemini/antigravity-cli/mcp"
-        for tok in tokens:
-            if "/tmp/.gemini" in tok:
-                if ".." in tok:
-                    return False
-                if not (tok == allowed_gemini_prefix or tok.startswith(allowed_gemini_prefix + "/")):
-                    return False
+            return None, "empty command"
+        return tokens, None
+
+    @classmethod
+    def _check_path_token(cls, raw_tok: str) -> str | None:
+        candidates = [raw_tok]
+        if "=" in raw_tok:
+            candidates.append(raw_tok.split("=", 1)[1])
+        allowed_prefix = cls._ALLOWED_GEMINI_PREFIX
+        for cand in candidates:
+            if not cand:
+                continue
+            if "/tmp/.gemini" in cand:
+                if ".." in cand:
+                    return f"forbidden /tmp/.gemini traversal path: {cand[:80]}"
+                if not (cand == allowed_prefix or cand.startswith(allowed_prefix + "/")):
+                    return f"forbidden /tmp/.gemini path: {cand[:80]}"
+            if cand.startswith("/"):
+                collapsed = re.sub(r"^/+", "/", cand)
+                norm = posixpath.normpath(collapsed)
+                if "/tmp/.gemini" in norm:
+                    if not (norm == allowed_prefix or norm.startswith(allowed_prefix + "/")):
+                        return f"forbidden /tmp/.gemini path: {cand[:80]}"
+                for root in cls._FORBIDDEN_ABS_ROOTS:
+                    if norm == root or norm.startswith(root + "/"):
+                        return f"forbidden system path ({root}): {cand[:80]}"
+            else:
+                parts = cand.split("/")
+                if ".." in parts and any(p in cls._FORBIDDEN_REL_SEGMENTS for p in parts):
+                    return f"forbidden relative traversal path: {cand[:80]}"
+        return None
+
+    @classmethod
+    def _check_segment(cls, seg: list[str]) -> str | None:
+        if not seg:
+            return None
+        while seg and seg[0] in cls._SHELL_PREFIX_KEYWORDS:
+            seg = seg[1:]
+        if not seg:
+            return None
+        if len(seg) == 1 and seg[0] in cls._SHELL_CLOSING_KEYWORDS:
+            return None
+        if seg[0] == "for":
+            if len(seg) >= 3 and seg[2] == "in":
+                for item in seg[3:]:
+                    err = cls._check_path_token(item)
+                    if err:
+                        return err
+            return None
+        while seg and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[0]):
+            err = cls._check_path_token(seg[0])
+            if err:
+                return err
+            seg = seg[1:]
+        if not seg:
+            return None
+
+        first = seg[0].rsplit("/", 1)[-1]
+        args = seg[1:]
+        if first in cls._BLOCKED_BINARIES:
+            return f"blocked command: {first}"
+
+        if first == "cd":
+            cd_args = [a for a in args if a != "--"]
+            if len(cd_args) != 1:
+                return "cd requires exactly one target directory"
+            target = cd_args[0]
+            if ".." in target.split("/"):
+                return f"cd traversal with '..' is disallowed: {target[:80]}"
+            if target.startswith("/"):
+                norm = posixpath.normpath(re.sub(r"^/+", "/", target))
+                if not (norm == "/workspace" or norm.startswith("/workspace/")):
+                    return f"cd outside /workspace is disallowed: {target[:80]}"
+            return None
+
+        if first == "find":
+            for arg in args:
+                if arg in cls._FORBIDDEN_FIND_FLAGS:
+                    return f"forbidden find flag: {arg}"
+                err = cls._check_path_token(arg)
+                if err:
+                    return err
+            return None
+
+        if first == "xargs":
+            idx = 0
+            while idx < len(args):
+                arg = args[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-a", "--arg-file"):
+                    if idx + 1 < len(args):
+                        err = cls._check_path_token(args[idx + 1])
+                        if err:
+                            return err
+                    idx += 2
+                    continue
+                if arg.startswith("--arg-file="):
+                    err = cls._check_path_token(arg.split("=", 1)[1])
+                    if err:
+                        return err
+                    idx += 1
+                    continue
+                if arg in cls._XARGS_VALUE_OPTS:
+                    idx += 2
+                    continue
+                if arg.startswith("--") and "=" in arg:
+                    err = cls._check_path_token(arg)
+                    if err:
+                        return err
+                    idx += 1
+                    continue
+                if arg.startswith("-") and arg != "-":
+                    if arg.startswith("-a") and len(arg) > 2:
+                        err = cls._check_path_token(arg[2:])
+                        if err:
+                            return err
+                    idx += 1
+                    continue
+                break
+            if idx < len(args):
+                return cls._check_segment(args[idx:])
+            return None
+
+        if first in ("sed", "gsed"):
+            after_ddash = False
+            idx = 0
+            while idx < len(args):
+                arg = args[idx]
+                if not after_ddash and arg == "--":
+                    after_ddash = True
+                    idx += 1
+                    continue
+                if not after_ddash and arg in ("-e", "-f", "--expression", "--file"):
+                    if arg in ("-f", "--file") and idx + 1 < len(args):
+                        err = cls._check_path_token(args[idx + 1])
+                        if err:
+                            return err
+                    idx += 2
+                    continue
+                if not after_ddash and (arg == "-i" or arg == "--in-place" or arg.startswith("--in-place=")):
+                    return "sed in-place editing (-i/--in-place) is disallowed"
+                if not after_ddash and arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+                    for pos, ch in enumerate(arg[1:], start=1):
+                        if ch == "i":
+                            return "sed in-place editing (-i/--in-place) is disallowed"
+                        if ch in ("e", "f"):
+                            if ch == "f":
+                                if pos + 1 < len(arg):
+                                    err = cls._check_path_token(arg[pos + 1 :])
+                                    if err:
+                                        return err
+                                elif idx + 1 < len(args):
+                                    err = cls._check_path_token(args[idx + 1])
+                                    if err:
+                                        return err
+                                    idx += 1
+                            elif pos + 1 == len(arg) and idx + 1 < len(args):
+                                idx += 1
+                            break
+                    idx += 1
+                    continue
+                err = cls._check_path_token(arg)
+                if err:
+                    return err
+                idx += 1
+            return None
+
+        if first in ("awk", "gawk", "mawk", "nawk"):
+            after_ddash = False
+            prog_seen = False
+            idx = 0
+            while idx < len(args):
+                arg = args[idx]
+                if re.search(r"\bsystem\s*\(", arg):
+                    return "awk system() call is disallowed"
+                if not after_ddash and arg == "--":
+                    after_ddash = True
+                    idx += 1
+                    continue
+                if not after_ddash and arg in ("-f", "--file"):
+                    prog_seen = True
+                    if idx + 1 < len(args):
+                        err = cls._check_path_token(args[idx + 1])
+                        if err:
+                            return err
+                    idx += 2
+                    continue
+                if not after_ddash and arg.startswith("--file="):
+                    prog_seen = True
+                    err = cls._check_path_token(arg.split("=", 1)[1])
+                    if err:
+                        return err
+                    idx += 1
+                    continue
+                if not after_ddash and arg in ("-v", "--assign", "-F", "--field-separator"):
+                    idx += 2
+                    continue
+                if not after_ddash and arg.startswith("-") and arg != "-":
+                    if not arg.startswith("--") and arg.startswith("-f") and len(arg) > 2:
+                        prog_seen = True
+                        err = cls._check_path_token(arg[2:])
+                        if err:
+                            return err
+                    else:
+                        err = cls._check_path_token(arg)
+                        if err:
+                            return err
+                    idx += 1
+                    continue
+                if not prog_seen:
+                    prog_seen = True
+                    idx += 1
+                    continue
+                err = cls._check_path_token(arg)
+                if err:
+                    return err
+                idx += 1
+            return None
+
+        if first in ("grep", "egrep", "fgrep", "rg"):
+            after_ddash = False
+            pattern_seen = False
+            idx = 0
+            while idx < len(args):
+                arg = args[idx]
+                if not after_ddash and arg == "--":
+                    after_ddash = True
+                    idx += 1
+                    continue
+                if not after_ddash and arg in ("-e", "--regexp"):
+                    pattern_seen = True
+                    idx += 2
+                    continue
+                if not after_ddash and arg.startswith("--regexp="):
+                    pattern_seen = True
+                    idx += 1
+                    continue
+                if not after_ddash and arg in ("-f", "--file"):
+                    pattern_seen = True
+                    if idx + 1 < len(args):
+                        err = cls._check_path_token(args[idx + 1])
+                        if err:
+                            return err
+                    idx += 2
+                    continue
+                if not after_ddash and arg.startswith("--file="):
+                    pattern_seen = True
+                    err = cls._check_path_token(arg.split("=", 1)[1])
+                    if err:
+                        return err
+                    idx += 1
+                    continue
+                if not after_ddash and arg in cls._GREP_VALUE_OPTS:
+                    idx += 2
+                    continue
+                if not after_ddash and any(arg.startswith(opt + "=") for opt in cls._GREP_LONG_VALUE_OPTS):
+                    idx += 1
+                    continue
+                if not after_ddash and arg.startswith("-") and arg != "-":
+                    if not arg.startswith("--"):
+                        for pos, ch in enumerate(arg[1:], start=1):
+                            if ch == "e":
+                                pattern_seen = True
+                                if pos + 1 == len(arg) and idx + 1 < len(args):
+                                    idx += 1
+                                break
+                            if ch == "f":
+                                pattern_seen = True
+                                if pos + 1 < len(arg):
+                                    err = cls._check_path_token(arg[pos + 1 :])
+                                    if err:
+                                        return err
+                                elif idx + 1 < len(args):
+                                    err = cls._check_path_token(args[idx + 1])
+                                    if err:
+                                        return err
+                                    idx += 1
+                                break
+                            if ch in cls._GREP_SHORT_VALUE_CHARS:
+                                if pos + 1 == len(arg) and idx + 1 < len(args):
+                                    idx += 1
+                                break
+                    else:
+                        err = cls._check_path_token(arg)
+                        if err:
+                            return err
+                    idx += 1
+                    continue
+                if not pattern_seen:
+                    pattern_seen = True
+                    idx += 1
+                    continue
+                err = cls._check_path_token(arg)
+                if err:
+                    return err
+                idx += 1
+            return None
+
+        if first in ("echo", "printf"):
+            for arg in args:
+                if any(ch in arg for ch in ("*", "?", "[")):
+                    err = cls._check_path_token(arg)
+                    if err:
+                        return err
+            return None
+
+        for arg in args:
+            err = cls._check_path_token(arg)
+            if err:
+                return err
+        return None
+
+    @classmethod
+    def _check_readonly_command(cls, cmd_line: str) -> str | None:
+        tokens, tok_err = cls._tokenize_readonly_command(cmd_line)
+        if tok_err is not None or tokens is None:
+            return tok_err or "invalid command syntax"
 
         segments: list[list[str]] = [[]]
         i = 0
         while i < len(tokens):
-            tok = tokens[i]
-            if tok in ("|", "&&", "||", ";"):
-                if segments[-1]:
-                    segments.append([])
-                i += 1
-                continue
-            # Allow harmless stderr suppression: 2>/dev/null or 2>&1
-            if tok == "2" and i + 2 < len(tokens) and tokens[i + 1] == ">" and tokens[i + 2] == "/dev/null":
-                i += 3
-                continue
-            if tok == "2" and i + 2 < len(tokens) and tokens[i + 1] == ">&" and tokens[i + 2] == "1":
-                i += 3
-                continue
-            # Block output file writes (> / >>) while allowing read-only input redirection (<).
-            if tok in (">", ">>", ">&", "<>"):
-                return False
+            tok, is_op = tokens[i]
+            if is_op:
+                if tok in ("|", "|&", "&&", "||", ";", "(", ")"):
+                    if segments[-1]:
+                        segments.append([])
+                    i += 1
+                    continue
+                if tok == "&":
+                    return "background execution (&) is disallowed"
+                if tok in ("<", "<<", "<<<", "<&"):
+                    if i + 1 < len(tokens) and not tokens[i + 1][1]:
+                        if tok == "<":
+                            err = cls._check_path_token(tokens[i + 1][0])
+                            if err:
+                                return err
+                        i += 2
+                        continue
+                    return f"disallowed redirection: {tok}"
+                if tok in (">", ">>", "&>", "&>>", ">|"):
+                    if i + 1 < len(tokens) and not tokens[i + 1][1] and tokens[i + 1][0] == "/dev/null":
+                        if tok in (">", ">>") and segments[-1] and segments[-1][-1] in ("1", "2"):
+                            segments[-1].pop()
+                        i += 2
+                        continue
+                    return f"output redirection ({tok}) to non-/dev/null target is disallowed"
+                if tok == ">&":
+                    if i + 1 < len(tokens) and not tokens[i + 1][1] and tokens[i + 1][0] in ("1", "2"):
+                        if segments[-1] and segments[-1][-1] in ("1", "2"):
+                            segments[-1].pop()
+                        i += 2
+                        continue
+                    return "output redirection (>&) is only allowed to fd 1 or 2"
+                return f"disallowed shell operator: {tok}"
             segments[-1].append(tok)
             i += 1
 
         segments = [seg for seg in segments if seg]
         if not segments:
-            return False
-
-        blocked_binaries = frozenset(
-            {
-                "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat",
-                "rm", "rmdir", "mv", "chmod", "chown", "sudo", "su", "env", "printenv",
-                "kill", "pkill", "dd", "mkfs", "git",
-            }
-        )
-        forbidden_find_flags = frozenset(
-            {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"}
-        )
+            return "empty command"
         for seg in segments:
-            first = seg[0].rsplit("/", 1)[-1]
-            if first in blocked_binaries:
-                return False
-            if first == "cd":
-                if len(seg) != 2 or ".." in seg[1] or (seg[1].startswith("/") and not seg[1].startswith("/workspace")):
-                    return False
-                continue
-            if first == "find" and any(arg in forbidden_find_flags for arg in seg[1:]):
-                return False
-            for arg in seg[1:]:
-                if arg.startswith(("/run", "/etc", "/proc", "/sys", "/root")):
-                    return False
-                if arg.startswith("/tmp/.gemini") and not (
-                    arg == allowed_gemini_prefix or arg.startswith(allowed_gemini_prefix + "/")
-                ):
-                    return False
-        return True
+            err = cls._check_segment(seg)
+            if err is not None:
+                return err
+        return None
+
+    @classmethod
+    def _is_safe_readonly_command(cls, cmd_line: str) -> bool:
+        return cls._check_readonly_command(cmd_line) is None
 
     def __init__(
         self,
@@ -839,11 +1285,19 @@ class AgyProvider:
                             tinfo = step.get("tool_info") or {}
                             tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
                             cmd_str = str(tparams.get("CommandLine") or "") if isinstance(tparams, dict) else ""
-                            if cmd_str and not self._is_safe_readonly_command(cmd_str):
-                                raise RejectedReply(
-                                    {"provider": self.name, "model_requested": self.model, "tool": tname, "cmd": cmd_str[:120]},
-                                    f"disallowed shell command from agy: {cmd_str[:120]}",
-                                )
+                            if cmd_str:
+                                block_reason = self._check_readonly_command(cmd_str)
+                                if block_reason is not None:
+                                    raise RejectedReply(
+                                        {
+                                            "provider": self.name,
+                                            "model_requested": self.model,
+                                            "tool": tname,
+                                            "cmd": cmd_str[:120],
+                                            "policy_reason": block_reason,
+                                        },
+                                        f"disallowed shell command from agy: {cmd_str[:120]} ({block_reason})",
+                                    )
                         if tname == "call_mcp_tool":
                             tinfo = step.get("tool_info") or {}
                             tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
