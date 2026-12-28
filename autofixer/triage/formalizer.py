@@ -1,10 +1,10 @@
-"""Formalizes raw messenger messages or monitor error events into structured sanitized board tickets."""
+"""Formalizes raw messenger messages into structured board tickets."""
 from dataclasses import dataclass
 import json
 from typing import Any
 
 from ..core.json_utils import digest
-from ..core.models import BudgetPolicy, ErrorEvent, ModelPolicy, ProjectProfile
+from ..core.models import BudgetPolicy, ModelPolicy, ProjectProfile
 from ..core.security import redact_text
 from ..llm.router import ModelRouter
 
@@ -34,27 +34,6 @@ class DraftTicket:
 class TicketFormalizer:
     def __init__(self, router: ModelRouter | None = None):
         self.router = router
-
-    def from_error_event(self, profile: ProjectProfile, event: ErrorEvent) -> DraftTicket:
-        clean_msg = redact_text(event.message)
-        clean_trace = redact_text(event.stacktrace)[:4000]
-        title = f"[{event.service}] {event.error_type}: {clean_msg[:80]}".strip()
-        description = (
-            f"Automated error intake from `{event.source}`.\n\n"
-            f"- Service: `{event.service}`\n"
-            f"- Error type: `{event.error_type}`\n"
-            f"- Fingerprint: `{event.fingerprint}`\n"
-            f"- Occurrences: {event.count}\n"
-            f"- First/Last seen: `{event.occurred_at}`\n\n"
-            f"### Sanitized stacktrace\n```\n{clean_trace}\n```\n"
-        )
-        return DraftTicket(
-            title=title,
-            description=description,
-            work_type="bug",
-            labels=profile.tracker.labels or ("autofix", "auto-monitor"),
-            project_id=profile.id,
-        )
 
     def from_message(
         self,
@@ -86,6 +65,7 @@ class TicketFormalizer:
             "work_type, labels). Never invent credentials or secrets. Echo context.\nDATA\n"
             + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
         )
+
         def parse(res: Any, _cost: float) -> tuple[bool, DraftTicket]:
             reply = res.reply
             if reply.get("context") != ctx:

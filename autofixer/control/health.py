@@ -240,40 +240,10 @@ def discover_services(
                 p.id,
             )
 
-        # 4) HTTP monitors
-        for mon in p.monitors:
-            if not mon.endpoint:
-                continue
-            mon_id = f"monitor:{mon.name}:{mon.endpoint.rstrip('/')}"
-            _register(
-                ServiceDescriptor(
-                    id=mon_id,
-                    name=mon.name,
-                    kind="monitor",
-                    subtype=mon.source,
-                    endpoint=mon.endpoint.strip(),
-                    token_env=mon.token_env,
-                ),
-                p.id,
-            )
-
-        # 5) Candidate runner
+        # 4) Candidate runner
         if p.runner.kind == "docker":
             _register(
                 ServiceDescriptor(id="runner:docker", name="Docker", kind="runner", subtype="docker"),
-                p.id,
-            )
-        elif p.runner.kind == "remote" and p.runner.remote_url:
-            rem = p.runner.remote_url.strip().rstrip("/")
-            _register(
-                ServiceDescriptor(
-                    id=f"runner:remote:{rem}",
-                    name="Remote Runner",
-                    kind="runner",
-                    subtype="remote",
-                    endpoint=rem,
-                    token_env=p.runner.remote_token_env,
-                ),
                 p.id,
             )
 

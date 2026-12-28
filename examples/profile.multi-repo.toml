@@ -9,7 +9,6 @@ max_concurrency = 2
 auto_merge = "all"
 require_human_merge_paths = ["**/migrations/**", "**/auth/**"]
 report_language = "en"
-auto_mcp_readonly = true
 
 [tracker]
 board_id = "shared-board"
@@ -76,12 +75,3 @@ max_tokens_per_task = 250000
 max_cost_usd_per_task = 5.0
 daily_tokens = 2000000
 daily_cost_usd = 40.0
-
-[monitors.api_errors]
-source = "file_tail"
-path = "/var/log/commerce-api/error.log"
-pattern = "ERROR|Traceback|UnhandledException"
-interval_s = 30
-dedup_cooldown_s = 3600
-storm_limit_per_hour = 10
-intake_mode = "confirm"

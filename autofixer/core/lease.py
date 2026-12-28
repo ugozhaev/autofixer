@@ -1,11 +1,8 @@
-"""Exclusive task lease backends (local SQLite/file default and optional Keeper)."""
+"""Exclusive local POSIX flock task lease with monotonic fencing epochs."""
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 import json
-import os
 from pathlib import Path
 import re
-import select
-import subprocess
 from typing import Protocol, TextIO
 from uuid import UUID
 
@@ -115,73 +112,3 @@ class LocalLease:
             return False
         finally:
             fh.close()
-
-
-class KeeperLease:
-    """Distributed lease backed by ClickHouse Keeper via docker/keeper.compose.yaml."""
-
-    def __init__(self, compose_root: Path | None = None, project_name: str | None = None):
-        self.compose_root = compose_root or Path(__file__).resolve().parents[2]
-        self.project_name = project_name or os.environ.get("AUTOFIXER_KEEPER_PROJECT", "autofixer")
-        self.proc: subprocess.Popen[str] | None = None
-        self.number: int | None = None
-        self.key: str | None = None
-
-    def close(self) -> None:
-        if self.proc is not None:
-            proc, self.proc = self.proc, None
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except BrokenPipeError:
-                pass
-            proc.wait(timeout=12)
-            if proc.stdout:
-                proc.stdout.close()
-        self.number = None
-        self.key = None
-
-    def _ask(self, question: str) -> int:
-        if self.proc is None or self.proc.poll() is not None or not self.proc.stdin or not self.proc.stdout:
-            raise LeaseError("no active keeper lease")
-        self.proc.stdin.write(question + "\n")
-        self.proc.stdin.flush()
-        if select.select([self.proc.stdout], [], [], 15)[0]:
-            value = self.proc.stdout.readline().strip()
-            if value == "superseded":
-                self.close()
-                raise Superseded("keeper ownership changed")
-            if value.isdecimal():
-                return int(value)
-        raise LeaseError("unconfirmed keeper session")
-
-    def acquire(self, key: str, token: str, previous: int | None = None) -> int:
-        self.close()
-        self.proc = subprocess.Popen(
-            [
-                "docker",
-                "compose",
-                "-p",
-                self.project_name,
-                "-f",
-                "docker/keeper.compose.yaml",
-                "run",
-                "--rm",
-                "-T",
-                "--no-deps",
-                "autofixer-lease",
-            ],
-            cwd=self.compose_root,
-            text=True,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-        )
-        self.key = key
-        self.number = self._ask(json.dumps({"key": key, "token": token, "previous": previous}))
-        if not self.number:
-            self.close()
-            raise LeaseError("lease unavailable")
-        return self.number
-
-    def owned(self, key: str) -> bool:
-        return bool(self.number and self.key == key and self._ask("check") == self.number)

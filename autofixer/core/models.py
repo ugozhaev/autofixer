@@ -7,9 +7,8 @@ WorkType = Literal["bug", "feature", "chore", "research", "needs_info", "manual"
 ComplexityTier = Literal["low", "medium", "high"]
 DeliveryMode = Literal["local_only", "draft_pr"]
 AutoMergeMode = Literal["off", "all"]
-RunnerKind = Literal["docker", "plugin", "remote"]
+RunnerKind = Literal["docker"]
 ProjectMode = Literal["standard", "self_repair"]
-IntakeMode = Literal["auto", "confirm"]
 
 
 @dataclass(frozen=True)
@@ -17,7 +16,6 @@ class AutonomyPolicy:
     auto_merge: AutoMergeMode = "off"
     require_human_merge_paths: tuple[str, ...] = ()
     report_language: str = ""
-    auto_mcp_readonly: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,10 +57,6 @@ class CrossRepoConfig:
 @dataclass(frozen=True)
 class RunnerConfig:
     kind: RunnerKind = "docker"
-    plugin_path: str = ""
-    plugin_symbol: str = "create_runner"
-    remote_url: str = ""
-    remote_token_env: str = ""
     timeout_s: int = 120
 
 
@@ -157,21 +151,6 @@ class TrackerConfig:
 
 
 @dataclass(frozen=True)
-class MonitorConfig:
-    name: str
-    source: str
-    path: str = ""
-    query: str = ""
-    pattern: str = "ERROR|Exception|Traceback|FATAL"
-    endpoint: str = ""
-    token_env: str = ""
-    interval_s: int = 60
-    dedup_cooldown_s: int = 3600
-    storm_limit_per_hour: int = 10
-    intake_mode: IntakeMode = "confirm"
-
-
-@dataclass(frozen=True)
 class ProjectProfile:
     id: str
     repos: dict[str, RepoConfig]
@@ -185,7 +164,6 @@ class ProjectProfile:
     budgets: BudgetPolicy = field(default_factory=BudgetPolicy)
     backlog: BacklogPolicy = field(default_factory=BacklogPolicy)
     sprint: SprintPolicy = field(default_factory=SprintPolicy)
-    monitors: tuple[MonitorConfig, ...] = ()
     mcp_servers: tuple[McpServerConfig, ...] = ()
     source_path: Path | None = None
 
@@ -257,15 +235,3 @@ class TriageDecision:
     confidence: float
     rationale: str = ""
     needs_confirmation: bool = False
-
-
-@dataclass(frozen=True)
-class ErrorEvent:
-    source: str
-    service: str
-    error_type: str
-    message: str
-    stacktrace: str
-    fingerprint: str
-    occurred_at: str
-    count: int = 1

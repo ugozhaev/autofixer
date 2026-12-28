@@ -261,7 +261,6 @@ edit_paths = ["src/**"]
             )
             prof = load_profile(p_default)
             self.assertEqual(prof.autonomy.auto_merge, "off")
-            self.assertFalse(prof.autonomy.auto_mcp_readonly)
             self.assertEqual(prof.models.worker, "")
             self.assertEqual(prof.models.reviewer, "")
             self.assertEqual(prof.models.fast, "")

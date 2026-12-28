@@ -8,7 +8,7 @@ import urllib.request
 from ...core.models import RepoConfig
 from ...core.security import redact_text
 from ..workspace import resolve_target_branch_name
-from .base import OpenPR, PRStatus, format_pr_body, lookup_netrc_credentials, parse_pr_number, push_branch_for_pr
+from .base import PRStatus, format_pr_body, lookup_netrc_credentials, parse_pr_number, push_branch_for_pr
 
 
 class BitbucketHostingProvider:
@@ -116,55 +116,3 @@ class BitbucketHostingProvider:
             "state": str(res.get("state") or "MERGED").lower(),
             "merge_commit": str((res.get("merge_commit") or {}).get("hash") or ""),
         }
-
-    def list_open_prs(self, *, repo_cfg: RepoConfig, limit: int = 30) -> list[OpenPR]:
-        res = self._request(
-            repo_cfg,
-            "GET",
-            f"/repositories/{repo_cfg.delivery.repo}/pullrequests?state=OPEN&pagelen={max(1, min(50, limit))}",
-        )
-        values = res.get("values") or [] if isinstance(res, dict) else []
-        out: list[OpenPR] = []
-        for item in values:
-            if not isinstance(item, dict):
-                continue
-            num = int(item.get("id") or 0)
-            if not num:
-                continue
-            src = str(((item.get("source") or {}).get("branch") or {}).get("name") or "")
-            dst = str(((item.get("destination") or {}).get("branch") or {}).get("name") or "")
-            author = str((item.get("author") or {}).get("display_name") or (item.get("author") or {}).get("nickname") or "")
-            url = str(((item.get("links") or {}).get("html") or {}).get("href") or "")
-            out.append(
-                OpenPR(
-                    repo_alias=repo_cfg.alias,
-                    number=num,
-                    title=redact_text(str(item.get("title") or "")),
-                    source_branch=src,
-                    target_branch=dst,
-                    author=redact_text(author),
-                    updated_at=str(item.get("updated_on") or ""),
-                    url=url,
-                    description=redact_text(str(item.get("description") or ""))[:400],
-                )
-            )
-        return out
-
-    def list_pr_files(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]:
-        res = self._request(
-            repo_cfg,
-            "GET",
-            f"/repositories/{repo_cfg.delivery.repo}/pullrequests/{pr_number}/diffstat?pagelen=100",
-        )
-        values = res.get("values") or [] if isinstance(res, dict) else []
-        paths: list[str] = []
-        seen: set[str] = set()
-        for item in values:
-            if not isinstance(item, dict):
-                continue
-            for side in ("new", "old"):
-                p = str((item.get(side) or {}).get("path") or "").strip().lstrip("/")
-                if p and p not in seen:
-                    seen.add(p)
-                    paths.append(p)
-        return paths

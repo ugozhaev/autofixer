@@ -1657,17 +1657,6 @@ class StateStore:
             ).fetchone()
             return int(row[0]), float(row[1])
 
-    def get_daily_backlog_usage(self, day: str, project_id: str) -> tuple[int, float]:
-        """Return (count_of_backlog_runs_today, sum_of_cost_usd) for a project."""
-        prefix = f"{day}%"
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(cost_usd), 0.0) FROM runs "
-                "WHERE project_id = ? AND is_backlog = 1 AND updated_at LIKE ? AND status != 'skipped_type'",
-                (project_id, prefix),
-            ).fetchone()
-            return int(row[0]), float(row[1])
-
     # -- Approvals --
 
     def create_approval(self, approval_id: str, run_id: str, project_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:

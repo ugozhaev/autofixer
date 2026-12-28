@@ -6,26 +6,26 @@
 
 ## Текущий этап
 
-**Выполнено радикальное упрощение ядра и профилей (-4 300+ строк легаси-кода и флагов): остался один прямой агентный конвейер `work -> verify -> fix -> review -> publish -> auto_merge`. Живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI / Telegram Mini App, Herdr-мод, MCP) активен.**
+**Завершена полная зачистка всех компонентов платформы: удалены мёртвые и переусложнённые подсистемы (мониторы логов, внешние синки ClickHouse/OTLP/Sentry, `plugin`/`remote` раннеры, `KeeperLease`, `ProposalStore`, `auditor`/`explorer`/`investigator`, `git_audit`, дедуп-паузы, MCP-цепочки блокировок и промежуточные аппрувы). Живой контур активен.**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `131/131 OK`, `herdr-app check`: `passed`, `node --check`: `OK`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
-- **Единый автономный конвейер без легаси-веток:**
-  - Полностью удалены `workflows/auditor.py`, `workflows/explorer.py`, `vcs/git_audit.py`, неагентный режим (`generate_plan`/`generate_candidate`), Фаза 1 (`investigate_first`), `plan_review`, нарезка `subtasks`, все промежуточные паузы (`triage_confirm`, `audit_confirm`, `risk_path`, `feature_plan`, `plan_review_rejected`, дедуп-паузы), санитайзинг тикетов в воркфлоу и эвристический фильтр коротких сообщений в чатах.
-  - Минимальная схема профиля: `AutonomyPolicy` (4 поля: `auto_merge = "off" | "all"`, `require_human_merge_paths`, `report_language`, `auto_mcp_readonly`), `ModelPolicy` (6 полей: `worker`, `reviewer`, `reviewer_fallback`, `fast`, `max_attempts`, `auth_paths`), `BacklogPolicy` (2 поля: `stale_after_days`, `skip_task_types`).
-  - Глобальный `[defaults]` в `models.toml` + мгновенное переключение моделей на лету без рестарта (`GET/POST /api/v1/models`, `POST /api/v1/projects/{id}/models`, MCP, Telegram `/model`, Web UI и Herdr-мод).
-  - Устойчивый цикл исполнения: diff-first спасение правок при битом/пустом JSON, SQLite-чекпоинты патчей между попытками и рестартами, устойчивый read-only shell-аудит `AgyProvider`, проверка `validate_source_text` только на null-байты.
-  - Авто-мердж по политике `autonomy.auto_merge = "all"` (`autofixer/vcs/merge.py`) после зелёных `verify` + независимого `review` + `git merge-tree` с защитой `require_human_merge_paths` и `FROZEN_SAFETY_PATTERNS`, переводом задачи в `DONE` и разблокировкой зависимых задач.
-- **Конфликты PR на месте (`pr_conflict`):** `build_conflict_resolution_seed` + `publish_merge_resolution` (2-родительский merge-коммит + fast-forward push без дублей PR), авто-возврат конфликтующих PR в `TO DO` с приоритетом и авто-мердж после разрешения.
-- **Самопочинка и автовыкладка (`runtime_deploy.py`):** изолированная копия против замороженных проверок безопасности, опциональный `[runtime.deploy]` с smoke-check, автооткатом, синхронизацией ветки и клиентских файлов (`sync_files`).
-- **Супервизор и независимый диагност (`supervisor.py`, `investigator.py`):** авто-восстановление зависших запусков (`45 мин`), авто-снятие старых промежуточных аппрувов, авто-реанимация упавших блокеров (`<= 2` попытки) и разблокировка задач после отклонённых/мёртвых блокеров, out-of-band LLM-диагностика, хранение `board_poll` в `runtime_flags`.
-- **Канонические 5 статусов и панели управления (Control API, MCP, Web UI / Telegram Mini App, Herdr-мод):**
-  - 5 статусов (`в очереди`, `в работе`, `на мердж`, `готово`, `ошибка`), вкладки `Задачи`, `Проекты`, `Статистика` (расходы и время по проектам/задачам/моделям/дням/статусам), приоритет и `hold` очереди, интейк через анализатор, встроенные диалоги с учётом расходов (`dialog_usage.py`), долгоживущие Telegram Mini App сессии и мониторинг сервисов (`ServiceHealthMonitor`).
-- **Двусторонний outbox трекера и read-only Telegram MCP:** `VibeTracker.get_tasks_batch`, `pending_tracker_ops`, `autofixer/messengers/telegram_mcp.py` (Bearer + allowlist чатов + 5 read-only инструментов).
-- **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse и Sentry DSN (ClickHouse отключён в `execution.toml`).
+- **Docker suite (`bash check.sh all`):** `116/116 OK`, `herdr-app check`: `passed`, `node --check`: `OK`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
+- **Один прямой агентный конвейер (`workflows/engine.py`, `stages.py`, `reviewer.py`):**
+  - Единый цикл `edit -> verify -> review -> publish -> auto_merge` (общий и для обычного запуска, и для разрешения конфликтов PR на месте без дублирования кода).
+  - Без неагентного режима, Фазы 1, `plan_review`, `subtasks`, промежуточных пауз, MCP-цепочек блокировок, `condense_human_text` и санитайзинга тикетов.
+  - Diff-first спасение правок при битом/пустом JSON, SQLite-чекпоинты патчей, устойчивый read-only shell-аудит `AgyProvider`, `validate_source_text` только на null-байты.
+  - Авто-мердж по политике `autonomy.auto_merge = "all"` (`vcs/merge.py`) после зелёных `verify` + независимого `review` + `git merge-tree` с защитой `require_human_merge_paths` и `FROZEN_SAFETY_PATTERNS`.
+- **Минимальная схема профиля (`core/models.py`, `core/profiles.py`, `llm/router.py`):**
+  - `AutonomyPolicy` (3 поля: `auto_merge = "off" | "all"`, `require_human_merge_paths`, `report_language`), `ModelPolicy` (6 полей: `worker`, `reviewer`, `reviewer_fallback`, `fast`, `max_attempts`, `auth_paths`), `BacklogPolicy` (2 поля: `stale_after_days`, `skip_task_types`), `RunnerConfig` (только `docker` + `timeout_s`).
+  - Глобальный `[defaults]` в `models.toml` + живое переключение моделей на лету без рестарта (`Control API`, `MCP`, Telegram `/model`, Web UI, Herdr-мод).
+- **Компактный супервизор (`workflows/supervisor.py`, ~310 строк вместо 1 369):**
+  - Ровно 5 задач: доставка отложенного outbox в трекер, сброс зависших `running` (по живому `LocalLease`), отслеживание ручных мерджей и конфликтов PR (`pr_conflict`), автосинк `origin/main` в runtime (`runtime_deploy.py`) и дедуплицированные уведомления в Telegram.
+- **Единые 5 статусов и панели управления (`control/`, Web UI / Telegram Mini App, Herdr-мод):**
+  - 5 статусов везде (`в работе`, `в очереди`, `на мердж`, `ошибка`, `готово` + `не брать`), включая фильтры, бейджи и Статистику по статусам; вкладки `Задачи`, `Проекты`, `Статистика`, приоритет/hold очереди, интейк через анализатор, встроенные диалоги с учётом расходов, долгоживущие Telegram Mini App сессии и `ServiceHealthMonitor`.
+- **Трекеры и мессенджеры:** `Vibe` (батч-синк + outbox), `GitHub`, `Forgejo`; Telegram-бот, каналы (чистый LLM-фильтр без эвристических костылей), read-only Telegram MTProto MCP (`messengers/telegram_mcp.py`).
 
 ### Идеи / бэклог
 
-- **Обратная связь во внешние каналы после прода:** после мерджа и выкладки отвечать реплаем в исходный чат Telegram или закрывать внешний тикет.
+- **Обратная связь во внешние каналы после прода:** после мерджа отвечать реплаем в исходный чат Telegram или закрывать внешний тикет.
 - **Проверка на тестовом стенде перед мерджем** для критичных изменений.

@@ -156,7 +156,7 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_agentic_missing_mcp_capabilities_pauses_for_approval(self):
+    def test_agentic_missing_mcp_capabilities_reports_clear_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "app"
@@ -165,7 +165,7 @@ class TestWorkflowEngine(unittest.TestCase):
                 id="mcp-proj",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
                 repos={"app": RepoConfig(alias="app", path=repo, base="main", edit_paths=("src/**/*.py",))},
-                models=ModelPolicy(worker="w1", reviewer="w1", fast="w1"),
+                models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=1),
             )
             catalog = ModelCatalog(tiers={"w1": TierSpec("w1", "fake", "m-worker")}, network=NetworkConfig())
 
@@ -198,13 +198,8 @@ class TestWorkflowEngine(unittest.TestCase):
                     profile,
                     Task(board_id="b1", key="MCP-1", version=1, title="Order mismatch", description="Check order #42", status="TO DO"),
                 )
-                self.assertEqual(out.status, "awaiting_approval")
-                self.assertTrue(out.approval_id)
-                ap = store.get_approval(out.approval_id)
-                self.assertIsNotNone(ap)
-                assert ap is not None
-                self.assertEqual(ap["kind"], "mcp_capability_needed")
-                self.assertEqual(ap["payload"]["missing_mcp_capabilities"], ["read_only_orders"])
+                self.assertEqual(out.status, "failed")
+                self.assertIn("Missing read-only MCP capabilities: read_only_orders", out.summary)
             finally:
                 store.close()
 

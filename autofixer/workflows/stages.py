@@ -46,25 +46,6 @@ def format_shell_policy_feedback(exc: Exception) -> str:
     )
 
 
-class MissingMcpCapabilitiesError(Exception):
-    """Raised when the agentic executor reports missing read-only MCP capabilities and makes no edits."""
-
-    def __init__(
-        self,
-        capabilities: list[str],
-        summary: str,
-        tokens: int,
-        cost_usd: float,
-        model: str,
-    ):
-        self.capabilities = tuple(capabilities)
-        self.summary = summary
-        self.tokens = tokens
-        self.cost_usd = cost_usd
-        self.model = model
-        super().__init__(f"Missing read-only MCP capabilities: {', '.join(capabilities)}")
-
-
 class PartialAgenticEditError(OSError):
     """Raised when an agentic edit session fails/times out after saving valid partial edits on disk."""
 
@@ -292,12 +273,10 @@ class StageController:
                 patch = collect_patch_from_dir(profile, baseline, work_dir)
             except ValueError as exc:
                 if missing_mcp and "no file edits" in str(exc):
-                    raise MissingMcpCapabilitiesError(
-                        capabilities=missing_mcp,
-                        summary=str(res.reply.get("summary", "")),
-                        tokens=res.total_tokens,
-                        cost_usd=cost,
-                        model=tier.model,
-                    ) from exc
+                    extra = str(res.reply.get("summary", "")).strip()
+                    msg = f"Missing read-only MCP capabilities: {', '.join(missing_mcp)}"
+                    if extra:
+                        msg = f"{msg}. {extra}"
+                    raise ValueError(msg) from exc
                 raise
             return patch, res.total_tokens, cost, tier.model, res.reply

@@ -8,7 +8,7 @@ import urllib.request
 from ...core.models import RepoConfig
 from ...core.security import redact_text
 from ..workspace import resolve_target_branch_name
-from .base import OpenPR, PRStatus, format_pr_body, parse_pr_number, push_branch_for_pr
+from .base import PRStatus, format_pr_body, parse_pr_number, push_branch_for_pr
 
 
 class GitHubHostingProvider:
@@ -102,49 +102,3 @@ class GitHubHostingProvider:
             "state": "merged" if (isinstance(res, dict) and res.get("merged", True)) else "unknown",
             "merge_commit": str((res or {}).get("sha") or "") if isinstance(res, dict) else "",
         }
-
-    def list_open_prs(self, *, repo_cfg: RepoConfig, limit: int = 30) -> list[OpenPR]:
-        items = self._request(
-            repo_cfg,
-            "GET",
-            f"/repos/{repo_cfg.delivery.repo}/pulls?state=open&per_page={max(1, min(50, limit))}",
-        )
-        out: list[OpenPR] = []
-        for item in (items if isinstance(items, list) else []):
-            if not isinstance(item, dict):
-                continue
-            num = int(item.get("number") or 0)
-            if not num:
-                continue
-            src = str((item.get("head") or {}).get("ref") or "")
-            dst = str((item.get("base") or {}).get("ref") or "")
-            author = str((item.get("user") or {}).get("login") or "")
-            url = str(item.get("html_url") or "")
-            out.append(
-                OpenPR(
-                    repo_alias=repo_cfg.alias,
-                    number=num,
-                    title=redact_text(str(item.get("title") or "")),
-                    source_branch=src,
-                    target_branch=dst,
-                    author=redact_text(author),
-                    updated_at=str(item.get("updated_at") or ""),
-                    url=url,
-                    description=redact_text(str(item.get("body") or ""))[:400],
-                )
-            )
-        return out
-
-    def list_pr_files(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]:
-        items = self._request(repo_cfg, "GET", f"/repos/{repo_cfg.delivery.repo}/pulls/{pr_number}/files?per_page=100")
-        paths: list[str] = []
-        seen: set[str] = set()
-        for item in (items if isinstance(items, list) else []):
-            if not isinstance(item, dict):
-                continue
-            for key in ("filename", "previous_filename"):
-                p = str(item.get(key) or "").strip().lstrip("/")
-                if p and p not in seen:
-                    seen.add(p)
-                    paths.append(p)
-        return paths

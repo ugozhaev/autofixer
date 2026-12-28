@@ -9,7 +9,6 @@ max_concurrency = 1
 auto_merge = "off"
 require_human_merge_paths = ["**/migrations/**", "**/auth/**", "**/billing/**"]
 report_language = "en"
-auto_mcp_readonly = true
 
 [tracker]
 board_id = "github-main"

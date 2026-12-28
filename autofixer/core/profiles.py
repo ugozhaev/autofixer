@@ -12,7 +12,6 @@ from .models import (
     DeliveryPolicy,
     McpServerConfig,
     ModelPolicy,
-    MonitorConfig,
     ProjectProfile,
     RepoConfig,
     RunnerConfig,
@@ -25,11 +24,10 @@ PROFILE_SCHEMA_VERSION = 1
 ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 BRANCH_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./-]{0,127}")
 VALID_TRACKER_TYPES = frozenset({"vibe", "github", "forgejo", "memory"})
-VALID_RUNNER_KINDS = frozenset({"docker", "plugin", "remote"})
+VALID_RUNNER_KINDS = frozenset({"docker"})
 VALID_DELIVERY_MODES = frozenset({"local_only", "draft_pr"})
 VALID_DELIVERY_PROVIDERS = frozenset({"", "github", "forgejo", "bitbucket"})
 VALID_PROJECT_MODES = frozenset({"standard", "self_repair"})
-VALID_INTAKE_MODES = frozenset({"auto", "confirm"})
 VALID_AUTO_MERGE_MODES = frozenset({"off", "all"})
 
 
@@ -100,7 +98,6 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         auto_merge=auto_merge_mode,  # type: ignore[arg-type]
         require_human_merge_paths=req_human_paths,
         report_language=str(aut_raw.get("report_language", "")).strip(),
-        auto_mcp_readonly=bool(aut_raw.get("auto_mcp_readonly", False)),
     )
 
     tr = raw.get("tracker")
@@ -230,18 +227,8 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     runner_kind = run_raw.get("kind", "docker")
     if runner_kind not in VALID_RUNNER_KINDS:
         raise ValueError(f"invalid runner.kind: {runner_kind!r}")
-    plugin_path = str(run_raw.get("plugin_path", "")).strip()
-    if runner_kind == "plugin" and not plugin_path:
-        raise ValueError("runner.plugin_path is required when runner.kind == 'plugin'")
-    remote_url = str(run_raw.get("remote_url", "")).strip()
-    if runner_kind == "remote" and not remote_url:
-        raise ValueError("runner.remote_url is required when runner.kind == 'remote'")
     runner = RunnerConfig(
         kind=runner_kind,
-        plugin_path=plugin_path,
-        plugin_symbol=str(run_raw.get("plugin_symbol", "create_runner")).strip() or "create_runner",
-        remote_url=remote_url,
-        remote_token_env=str(run_raw.get("remote_token_env", "")).strip(),
         timeout_s=_check_positive_int(run_raw.get("timeout_s", 120), "runner.timeout_s"),
     )
 
@@ -314,32 +301,6 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         digest_chat_id=str(sp_raw.get("digest_chat_id", "")).strip(),
     )
 
-    mon_raw = raw.get("monitors", {})
-    if not isinstance(mon_raw, dict):
-        raise ValueError("monitors must be a table")
-    monitors: list[MonitorConfig] = []
-    for name, mcfg in mon_raw.items():
-        if not isinstance(name, str) or not ID_RE.fullmatch(name) or not isinstance(mcfg, dict):
-            raise ValueError(f"invalid monitor entry: {name!r}")
-        intake_mode = mcfg.get("intake_mode", "confirm")
-        if intake_mode not in VALID_INTAKE_MODES:
-            raise ValueError(f"invalid monitor intake_mode: {intake_mode!r}")
-        monitors.append(
-            MonitorConfig(
-                name=name,
-                source=str(mcfg.get("source", "")).strip(),
-                path=str(mcfg.get("path", "")).strip(),
-                query=str(mcfg.get("query", "")).strip(),
-                pattern=str(mcfg.get("pattern", "ERROR|Exception|Traceback|FATAL")).strip(),
-                endpoint=str(mcfg.get("endpoint", "")).strip(),
-                token_env=str(mcfg.get("token_env", "")).strip(),
-                interval_s=_check_positive_int(mcfg.get("interval_s", 60), f"monitors.{name}.interval_s"),
-                dedup_cooldown_s=_check_positive_int(mcfg.get("dedup_cooldown_s", 3600), f"monitors.{name}.dedup_cooldown_s"),
-                storm_limit_per_hour=_check_positive_int(mcfg.get("storm_limit_per_hour", 10), f"monitors.{name}.storm_limit_per_hour"),
-                intake_mode=intake_mode,
-            )
-        )
-
     raw_mcp = raw.get("mcp_servers", [])
     if not isinstance(raw_mcp, list):
         raise ValueError("mcp_servers must be an array of tables")
@@ -389,7 +350,6 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         budgets=budgets,
         backlog=backlog,
         sprint=sprint,
-        monitors=tuple(monitors),
         mcp_servers=tuple(mcp_servers),
         source_path=source_path,
     )

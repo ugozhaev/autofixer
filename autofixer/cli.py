@@ -15,8 +15,8 @@ from .control.health import ServiceHealthMonitor
 from .control.http import ControlHttpServer
 from .control.service import AuthContext, ControlService, TokenScope
 from .core.budgets import BudgetManager, GlobalLimits, is_task_stale, order_tasks_with_queue_controls
-from .core.lease import KeeperLease, LocalLease
-from .core.models import MonitorConfig, ProjectProfile
+from .core.lease import LocalLease
+from .core.models import ProjectProfile
 from .core.profiles import load_profile, load_profiles_dir, profile_json_schema
 from .core.receipts import ReceiptStore
 from .core.runtime_deploy import (
@@ -28,19 +28,10 @@ from .core.runtime_deploy import (
 from .core.security import contains_secrets
 from .llm.executor import AuthorExecutor, ContainerLLMProvider
 from .llm.router import ModelCatalog, ModelRouter, TierSpec
-from .monitors.base import LogMonitorSource
-from .monitors.dedup import ErrorDeduplicator
-from .monitors.intake import MonitorIntakePipeline
-from .monitors.sources.builtin import ClickHouseLogsSource, DockerLogsSource, FileTailSource, SentryIssuesSource
-from .observability.journal import EventJournal, EventSink
+from .observability.journal import EventJournal
 from .observability.logging import configure_logging
-from .observability.sinks.clickhouse import ClickHouseSink
-from .observability.sinks.otlp import OtlpSink
-from .observability.sinks.sentry import SentryHook
 from .observability.store import StateStore
 from .runners.docker_runner import DockerCandidateRunner
-from .runners.plugin_runner import ExternalPluginRunner
-from .runners.remote_runner import RemoteRunner
 from .trackers.base import TrackerAdapter
 from .trackers.forgejo_issues import ForgejoIssuesTracker
 from .trackers.github_issues import GitHubIssuesTracker
@@ -86,64 +77,6 @@ def _state_dir(args: argparse.Namespace, exec_cfg: dict[str, Any] | None = None)
     return Path(raw).expanduser()
 
 
-def build_observability_sinks(exec_cfg: dict[str, Any], state_dir: Path) -> tuple[list[EventSink], SentryHook | None]:
-    obs = exec_cfg.get("observability") or {}
-    sinks: list[EventSink] = []
-
-    ch_cfg = obs.get("clickhouse") or {}
-    if ch_cfg.get("enabled") and ch_cfg.get("url"):
-        user = str(ch_cfg.get("username", ""))
-        pw_env = str(ch_cfg.get("password_env", ""))
-        pw = os.environ.get(pw_env, "") if pw_env else str(ch_cfg.get("password", ""))
-        sinks.append(
-            ClickHouseSink(
-                spool_dir=state_dir / "spool/clickhouse",
-                url=str(ch_cfg["url"]),
-                database=str(ch_cfg.get("database", "autofixer")),
-                table=str(ch_cfg.get("table", "operation_events")),
-                username=user,
-                password=pw,
-            )
-        )
-
-    otlp_cfg = obs.get("otlp") or {}
-    if otlp_cfg.get("enabled") and otlp_cfg.get("endpoint"):
-        headers: dict[str, str] = {}
-        auth_env = str(otlp_cfg.get("auth_header_env", "")).strip()
-        if auth_env and os.environ.get(auth_env):
-            headers["Authorization"] = os.environ[auth_env].strip()
-        sinks.append(
-            OtlpSink(
-                endpoint=str(otlp_cfg["endpoint"]),
-                service_name=str(otlp_cfg.get("service_name", "autofixer")),
-                headers=headers,
-                include_sanitized_prompts=bool(otlp_cfg.get("include_sanitized_prompts", False)),
-            )
-        )
-
-    sentry_hook: SentryHook | None = None
-    sentry_cfg = obs.get("sentry") or {}
-    if sentry_cfg.get("enabled"):
-        dsn_env = str(sentry_cfg.get("dsn_env", "AUTOFIXER_SENTRY_DSN")).strip()
-        dsn = os.environ.get(dsn_env, "").strip() if dsn_env else ""
-        if dsn:
-            sentry_hook = SentryHook(dsn, environment=str(sentry_cfg.get("environment", "production")))
-
-    return sinks, sentry_hook
-
-
-def _build_monitor_source(cfg: MonitorConfig) -> LogMonitorSource:
-    if cfg.source == "file_tail":
-        return FileTailSource()
-    if cfg.source == "docker_logs":
-        return DockerLogsSource()
-    if cfg.source == "clickhouse_logs":
-        return ClickHouseLogsSource()
-    if cfg.source == "sentry_issues":
-        return SentryIssuesSource()
-    raise ValueError(f"unsupported monitor source: {cfg.source!r}")
-
-
 def _build_tracker(profile: ProjectProfile) -> TrackerAdapter:
     t = profile.tracker.type
     if t == "vibe":
@@ -159,14 +92,6 @@ def _build_runner(profile: ProjectProfile):
     kind = profile.runner.kind
     if kind == "docker":
         return DockerCandidateRunner(timeout_s=profile.runner.timeout_s)
-    if kind == "plugin":
-        return ExternalPluginRunner(Path(profile.runner.plugin_path), symbol=profile.runner.plugin_symbol)
-    if kind == "remote":
-        return RemoteRunner(
-            profile.runner.remote_url,
-            token_env=profile.runner.remote_token_env,
-            timeout_s=profile.runner.timeout_s,
-        )
     raise ValueError(f"unsupported runner kind: {kind!r}")
 
 
@@ -366,31 +291,13 @@ def _run_poll_cycle(
         by_board.setdefault(p.tracker.board_id, []).append(p)
 
     pending = poller.poll_once()
-    summary: dict[str, Any] = {"boards": {}, "monitors": {}, "processed": []}
+    summary: dict[str, Any] = {"boards": {}, "processed": []}
     summary["outbox"] = flush_tracker_outbox(
         store,
         poller.adapters,
         healthy_boards=set(pending.keys()),
         journal=journal,
     )
-
-    # Run configured log monitors (deduped & sanitized)
-    monitor_pipe = MonitorIntakePipeline(store=store, journal=journal, dedup=ErrorDeduplicator(store))
-    for profile in profiles:
-        if not profile.monitors or budgets.is_paused(profile.id):
-            continue
-        adapter = poller.adapters[profile.tracker.board_id]
-        for mcfg in profile.monitors:
-            try:
-                mres = monitor_pipe.process_monitor(profile, mcfg, _build_monitor_source(mcfg), adapter)
-                summary["monitors"][f"{profile.id}:{mcfg.name}"] = {
-                    "created": list(mres.created_tickets),
-                    "proposed": list(mres.proposed_approvals),
-                    "suppressed": mres.suppressed,
-                    "storm_tripped": mres.storm_tripped,
-                }
-            except Exception as exc:
-                summary["monitors"][f"{profile.id}:{mcfg.name}"] = {"error": f"{type(exc).__name__}: {exc}"}
 
     for bid, tasks in pending.items():
         board_profiles = by_board[bid]
@@ -888,9 +795,8 @@ def main(argv: list[str] | None = None) -> int:
 
     profiles = _load_profiles(args)
     sdir = _state_dir(args, exec_cfg)
-    sinks, sentry_hook = build_observability_sinks(exec_cfg, sdir)
     store = StateStore(sdir / "state.db")
-    journal = EventJournal(store, component="worker" if args.command == "run" else "control", sinks=sinks)
+    journal = EventJournal(store, component="worker" if args.command == "run" else "control")
     rt = exec_cfg.get("runtime") or {}
     budgets = BudgetManager(
         store,
@@ -901,10 +807,8 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
 
-    lease_backend = str(rt.get("lease_backend", "local"))
-
     def make_lease():
-        return KeeperLease() if lease_backend == "keeper" else LocalLease(sdir / "leases")
+        return LocalLease(sdir / "leases")
 
     # Deduplicate trackers by board_id so shared boards are polled once
     unique_trackers: dict[str, TrackerAdapter] = {}
@@ -915,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def poll_readonly() -> dict[str, Any]:
         if poller is None:
-            return {"boards": {}, "monitors": {}, "processed": []}
+            return {"boards": {}, "processed": []}
         return _run_poll_cycle(
             profiles=profiles,
             poller=poller,
@@ -1195,9 +1099,6 @@ def main(argv: list[str] | None = None) -> int:
             return None
         return unique_trackers.get(prof.tracker.board_id)
 
-    obs_cfg = exec_cfg.get("observability") or {}
-    ch_cfg = obs_cfg.get("clickhouse") or {}
-    ch_endpoint = str(ch_cfg.get("endpoint") or "").strip() if bool(ch_cfg.get("enabled")) else ""
     proxy_url = ""
     if optional_router is not None:
         net = optional_router.catalog.network
@@ -1207,7 +1108,6 @@ def main(argv: list[str] | None = None) -> int:
         ServiceHealthMonitor(
             profiles,
             proxy_url=proxy_url,
-            clickhouse_endpoint=ch_endpoint,
         )
         if profiles
         else None
@@ -1526,35 +1426,9 @@ def main(argv: list[str] | None = None) -> int:
                 notify_fn = _notify
                 notify_approval_fn = _notify_approval
                 notify_merge_fn = _notify_merge
-            investigator = None
-            if optional_router is not None:
-                from .workflows.investigator import IncidentInvestigator, read_systemd_worker_log_tail
-
-                self_prof = next((p for p in profiles if p.mode == "self_repair"), None)
-                diag_tier = ""
-                if self_prof is not None:
-                    for cand in (
-                        self_prof.models.fast,
-                        optional_router.catalog.defaults.fast,
-                        self_prof.models.worker,
-                        optional_router.catalog.defaults.worker,
-                    ):
-                        if cand and cand in optional_router.catalog.tiers:
-                            diag_tier = cand
-                            break
-                if not diag_tier and optional_router.catalog.tiers:
-                    diag_tier = next(iter(optional_router.catalog.tiers))
-                if diag_tier:
-                    investigator = IncidentInvestigator(
-                        optional_router,
-                        tier_name=diag_tier,
-                        log_reader=read_systemd_worker_log_tail,
-                    )
-            lease_probe = LocalLease(sdir / "leases") if lease_backend != "keeper" else None
+            lease_probe = LocalLease(sdir / "leases")
 
             def _is_run_active(run_row: dict[str, Any]) -> bool:
-                if lease_probe is None:
-                    return False
                 bid = str(run_row.get("board_id") or "").strip()
                 tk = str(run_row.get("task_key") or "").strip()
                 if not bid or not tk:
@@ -1567,13 +1441,10 @@ def main(argv: list[str] | None = None) -> int:
                 budgets=budgets,
                 profiles=profiles,
                 trackers_by_board=unique_trackers,
-                intake_handler=intake_handler,
                 notify_fn=notify_fn,
                 notify_approval_fn=notify_approval_fn,
                 notify_merge_fn=notify_merge_fn,
-                investigator=investigator,
-                is_run_active_fn=_is_run_active if lease_probe is not None else None,
-                hosting_factory=_hosting_factory,
+                is_run_active_fn=_is_run_active,
                 runtime_deploy_hook=(
                     lambda sr_pid, sr_key: _runtime_deploy_call(
                         dry_run=False,
@@ -1598,14 +1469,9 @@ def main(argv: list[str] | None = None) -> int:
             res = sup.sweep(
                 apply=bool(args.apply),
                 stale_run_minutes=max(1, int(args.stale_minutes)),
-                failure_threshold=max(1, int(args.failure_threshold)),
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
-    except Exception as exc:
-        if sentry_hook is not None:
-            sentry_hook.capture_exception(exc, tags={"command": args.command})
-        raise
     finally:
         store.close()
     return 0

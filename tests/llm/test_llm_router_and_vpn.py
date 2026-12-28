@@ -7,7 +7,6 @@ from autofixer.core.models import BudgetPolicy, ModelPolicy
 from autofixer.llm.executor import AuthorExecutor, NetworkConfig, VpnPreflightError
 from autofixer.llm.providers import AgyProvider, FakeProvider, RejectedReply, _matches_no_proxy
 from autofixer.llm.router import ModelCatalog, ModelRouter
-from autofixer.llm.store import ProposalStore
 from autofixer.observability.store import StateStore
 
 
@@ -68,21 +67,6 @@ class TestLlmRouterAndVpn(unittest.TestCase):
                     )
             finally:
                 store.close()
-
-    def test_proposal_store_caches_reply_and_rejects_tool_calls(self):
-        schema = {"type": "object", "required": ["x"], "additionalProperties": False, "properties": {"x": {"type": "string"}}}
-        with tempfile.TemporaryDirectory() as tmp:
-            p = FakeProvider(lambda prompt, s: {"x": "ok"})
-            ps = ProposalStore(Path(tmp) / "p1", lambda text: p.structured(text, schema))
-            r1 = ps.obtain("hello", 1)
-            r2 = ps.obtain("hello", 1)
-            self.assertEqual(r1.reply, r2.reply)
-            self.assertEqual(len(p.calls), 1)
-
-            bad = FakeProvider(lambda prompt, s: {"__tool_call__": True})
-            ps_bad = ProposalStore(Path(tmp) / "p2", lambda text: bad.structured(text, schema))
-            with self.assertRaises(RejectedReply):
-                ps_bad.obtain("bad", 1)
 
     def test_vpn_preflight_fails_closed_and_builds_sidecar_command(self):
         ex_direct_req = AuthorExecutor(NetworkConfig(mode="direct", require_vpn=True))

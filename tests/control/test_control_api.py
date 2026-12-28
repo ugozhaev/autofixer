@@ -99,7 +99,7 @@ class TestControlApi(unittest.TestCase):
                 self.assertEqual(st_list, 200)
                 self.assertEqual(ap_list["approvals"][0]["task_key"], "P-1")
                 self.assertIn("Improve chart contrast", ap_list["approvals"][0]["human_summary"])
-                self.assertIn("Затронет файлов: 1", ap_list["approvals"][0]["human_summary"])
+                self.assertIn("подтвердить или отклонить", ap_list["approvals"][0]["human_summary"])
 
                 st_runs, runs_list = self._req(f"{base}/api/v1/runs?limit=5", token="t-read")
                 self.assertEqual(st_runs, 200)
