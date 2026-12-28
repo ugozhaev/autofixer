@@ -1340,6 +1340,8 @@ def main(argv: list[str] | None = None) -> int:
                 for u in os.environ.get("AUTOFIXER_TELEGRAM_ALLOWED_USERS", "").split(",")
                 if u.strip()
             }
+            tg_auth_max_age_raw = os.environ.get("AUTOFIXER_TELEGRAM_AUTH_MAX_AGE", "").strip()
+            tg_auth_max_age = int(tg_auth_max_age_raw) if tg_auth_max_age_raw.isdigit() else 86400
             server = ControlHttpServer(
                 service,
                 tokens=tokens,
@@ -1347,6 +1349,7 @@ def main(argv: list[str] | None = None) -> int:
                 port=port,
                 telegram_bot_token=os.environ.get("AUTOFIXER_TELEGRAM_BOT_TOKEN", "").strip(),
                 telegram_allowed_users=tg_allowed,
+                telegram_auth_max_age=tg_auth_max_age,
             )
             server.serve_forever()
             return 0

@@ -1342,10 +1342,60 @@ class TestControlApi(unittest.TestCase):
                 st_bad, _ = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": bad_init})
                 self.assertEqual(st_bad, 401)
 
-                # Expired auth_date -> 401
-                exp_init = _sign_init_data(bot_tok, 4242, now_i - 7200)
-                st_exp, _ = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": exp_init})
+                # Expired auth_date (> 24h default) -> 401 with age detail
+                exp_init = _sign_init_data(bot_tok, 4242, now_i - 90000)
+                st_exp, exp_res = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": exp_init})
                 self.assertEqual(st_exp, 401)
+                self.assertIn("expired initData auth_date", exp_res["detail"])
+                self.assertIn("age=", exp_res["detail"])
+
+                # Future auth_date (> 300s skew) -> 401
+                fut_init = _sign_init_data(bot_tok, 4242, now_i + 600)
+                st_fut, fut_res = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": fut_init})
+                self.assertEqual(st_fut, 401)
+                self.assertIn("future initData auth_date", fut_res["detail"])
+
+                # Minimized/reloaded mobile Mini App (2h old) succeeds under default 24h window
+                reopen_init = _sign_init_data(bot_tok, 4242, now_i - 7200)
+                st_reopen, reopen_res = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": reopen_init})
+                self.assertEqual(st_reopen, 200)
+                self.assertTrue(reopen_res["token"])
+
+                # Chunked POST without Content-Length is decoded properly
+                import http.client
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                conn.putrequest("POST", "/api/v1/auth/telegram")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Transfer-Encoding", "chunked")
+                conn.endheaders()
+                chunk_payload = json.dumps({"init_data": reopen_init}).encode("utf-8")
+                conn.send(f"{len(chunk_payload):x}\r\n".encode("ascii") + chunk_payload + b"\r\n0\r\n\r\n")
+                chunk_resp = conn.getresponse()
+                chunk_body = json.loads(chunk_resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(chunk_resp.status, 200)
+                self.assertTrue(chunk_body["token"])
+
+                # Explicit shorter telegram_auth_max_age is still enforced
+                srv_short = ControlHttpServer(
+                    service,
+                    tokens={"t-ctrl": "control"},
+                    host="127.0.0.1",
+                    port=0,
+                    telegram_bot_token=bot_tok,
+                    telegram_allowed_users={"4242"},
+                    telegram_auth_max_age=3600,
+                )
+                hs, ps = srv_short.start_background()
+                try:
+                    st_short, _ = self._req(
+                        f"http://{hs}:{ps}/api/v1/auth/telegram",
+                        method="POST",
+                        body={"init_data": reopen_init},
+                    )
+                    self.assertEqual(st_short, 401)
+                finally:
+                    srv_short.stop()
 
                 # Valid signature but unauthorized user -> 403
                 unauth_init = _sign_init_data(bot_tok, 9999, now_i)

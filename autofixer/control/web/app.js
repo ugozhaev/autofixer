@@ -3,6 +3,7 @@
   const STORAGE_KEY = "autofixer_bearer_token";
   let sessionToken = "";
   let tgWebApp = null;
+  let tgAuthPromise = null;
   const token = () => sessionToken || ($("token") ? $("token").value.trim() : "");
 
   const STATUS_BUCKETS = [
@@ -207,7 +208,40 @@
     }
   }
 
-  async function api(path, method = "GET", body = null) {
+  function formatTelegramAuthError(err) {
+    const msg = String((err && err.message) || err || "Неизвестная ошибка");
+    if (msg.includes("expired initData auth_date")) {
+      return `Сессия Telegram устарела — закройте панель (✕) и откройте её заново из бота (${msg})`;
+    }
+    return `Ошибка входа через Telegram: ${msg}`;
+  }
+
+  async function authenticateTelegram() {
+    if (!tgWebApp || !tgWebApp.initData) {
+      throw new Error("Отсутствуют данные Telegram WebApp");
+    }
+    if (tgAuthPromise) return tgAuthPromise;
+    tgAuthPromise = (async () => {
+      const resp = await fetch("/api/v1/auth/telegram", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: tgWebApp.initData }),
+      });
+      if (!resp.ok) throw new Error(extractErrorMessage(await resp.text()));
+      const data = await resp.json();
+      const nextTok = String(data.token || "");
+      if (!nextTok) throw new Error("Сервер не вернул токен сессии");
+      sessionToken = nextTok;
+      return sessionToken;
+    })();
+    try {
+      return await tgAuthPromise;
+    } finally {
+      tgAuthPromise = null;
+    }
+  }
+
+  async function api(path, method = "GET", body = null, _retried = false) {
     const t = token();
     if (!t) throw new Error("Введите Bearer token и нажмите Connect");
     const headers = { Authorization: "Bearer " + t };
@@ -216,6 +250,15 @@
       headers["Idempotency-Key"] = "web-" + Date.now() + "-" + Math.random().toString(36).slice(2);
     }
     const resp = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
+    if (resp.status === 401 && !_retried && tgWebApp && tgWebApp.initData) {
+      sessionToken = "";
+      try {
+        await authenticateTelegram();
+      } catch (err) {
+        throw new Error(formatTelegramAuthError(err));
+      }
+      return api(path, method, body, true);
+    }
     if (!resp.ok) throw new Error(extractErrorMessage(await resp.text()));
     return resp.json();
   }
@@ -2289,18 +2332,10 @@
       } catch (_) {}
       renderAll();
       try {
-        const resp = await fetch("/api/v1/auth/telegram", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ init_data: tg.initData }),
-        });
-        if (!resp.ok) throw new Error(extractErrorMessage(await resp.text()));
-        const data = await resp.json();
-        sessionToken = String(data.token || "");
-        if (!sessionToken) throw new Error("Сервер не вернул токен сессии");
+        await authenticateTelegram();
         connect();
       } catch (err) {
-        showError(`Ошибка входа через Telegram: ${err.message || err}`);
+        showError(formatTelegramAuthError(err));
       }
       return;
     }

@@ -4,6 +4,7 @@ import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from pathlib import Path
 import queue
 import secrets
@@ -17,6 +18,7 @@ from ..trackers.base import ConflictError
 from .service import AuthContext, ControlService, ForbiddenError, NotFoundError, TokenScope
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+logger = logging.getLogger("autofixer.control.http")
 
 
 def verify_telegram_init_data(
@@ -24,7 +26,7 @@ def verify_telegram_init_data(
     *,
     bot_token: str,
     allowed_user_ids: set[str],
-    max_age_seconds: int = 3600,
+    max_age_seconds: int = 86400,
     now: float | None = None,
 ) -> dict[str, str]:
     """Verify Telegram Mini App initData HMAC-SHA256 signature, freshness, and operator allowlist."""
@@ -52,8 +54,11 @@ def verify_telegram_init_data(
     except ValueError as exc:
         raise ValueError("invalid auth_date") from exc
     cur_ts = float(time.time() if now is None else now)
-    if cur_ts - auth_date > max_age_seconds or auth_date - cur_ts > 300:
-        raise ValueError("expired initData auth_date")
+    age = cur_ts - auth_date
+    if age > max_age_seconds:
+        raise ValueError(f"expired initData auth_date (age={int(age)}s, max={int(max_age_seconds)}s)")
+    if auth_date - cur_ts > 300:
+        raise ValueError(f"future initData auth_date (skew={int(auth_date - cur_ts)}s)")
 
     user_raw = str(data.get("user") or "").strip()
     try:
@@ -156,7 +161,7 @@ class ControlHttpServer:
         telegram_bot_token: str = "",
         telegram_allowed_users: set[str] | None = None,
         telegram_session_ttl: int = 43200,
-        telegram_auth_max_age: int = 3600,
+        telegram_auth_max_age: int = 86400,
     ):
         self.service = service
         self.tokens = dict(tokens)
@@ -218,13 +223,48 @@ class ControlHttpServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _read_chunked_body(self, max_bytes: int = 262144) -> bytes:
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    size_line = self.rfile.readline(128)
+                    if not size_line:
+                        break
+                    size_token = size_line.split(b";", 1)[0].strip()
+                    if not size_token:
+                        continue
+                    try:
+                        chunk_len = int(size_token, 16)
+                    except ValueError as exc:
+                        raise ValueError("invalid chunked request body") from exc
+                    if chunk_len == 0:
+                        # Consume trailing headers / final CRLF
+                        while True:
+                            trailer = self.rfile.readline(256)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    total += chunk_len
+                    if total > max_bytes:
+                        raise ValueError("request body too large")
+                    chunks.append(self.rfile.read(chunk_len))
+                    # Consume trailing CRLF after chunk payload
+                    self.rfile.readline(4)
+                return b"".join(chunks)
+
             def _read_json_body(self) -> dict[str, Any]:
-                length = int(self.headers.get("Content-Length", "0"))
-                if length <= 0:
-                    return {}
-                if length > 262144:
-                    raise ValueError("request body too large")
-                raw = self.rfile.read(length)
+                transfer_enc = str(self.headers.get("Transfer-Encoding", "")).lower()
+                if "chunked" in transfer_enc:
+                    raw = self._read_chunked_body(262144)
+                    if not raw:
+                        return {}
+                else:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0:
+                        return {}
+                    if length > 262144:
+                        raise ValueError("request body too large")
+                    raw = self.rfile.read(length)
                 data = json.loads(raw.decode("utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("JSON object body required")
@@ -506,10 +546,13 @@ class ControlHttpServer:
                             },
                         )
                     except ForbiddenError as exc:
+                        logger.warning("Telegram WebApp auth forbidden (403): %s", redact_text(str(exc))[:200])
                         self._send_json(403, {"error": "forbidden", "detail": str(exc)})
                     except ValueError as exc:
+                        logger.warning("Telegram WebApp auth rejected (401): %s", redact_text(str(exc))[:200])
                         self._send_json(401, {"error": "unauthorized", "detail": str(exc)})
                     except Exception as exc:
+                        logger.warning("Telegram WebApp auth error (500): %s", type(exc).__name__)
                         self._send_json(500, {"error": "internal_error", "detail": redact_text(str(exc))[:300]})
                     return
                 auth = outer._authenticate(self.headers.get("Authorization"))
