@@ -83,20 +83,57 @@ def path_matches_any(path: str, patterns: tuple[str, ...]) -> bool:
     return any(match_glob(path, pat) for pat in patterns)
 
 
-def resolve_base_ref(base: str) -> str:
-    """Resolve `origin/master` -> `refs/remotes/origin/master` or `master` -> `refs/heads/master`."""
+def _git_ref_exists(repo_root: Path, ref: str) -> bool:
+    try:
+        git_run(repo_root, "show-ref", "--verify", "--quiet", ref)
+        return True
+    except subprocess.SubprocessError:
+        return False
+
+
+def _git_remote_names(repo_root: Path) -> set[str]:
+    try:
+        raw = git_run(repo_root, "remote").decode("utf-8", errors="replace")
+    except subprocess.SubprocessError:
+        return set()
+    return {line.strip() for line in raw.splitlines() if line.strip()}
+
+
+def resolve_base_ref(base: str, repo_root: Path | None = None) -> str:
+    """Resolve a configured base branch to a full git ref.
+
+    When `repo_root` is omitted, preserves backwards-compatible behavior:
+    `origin/master` -> `refs/remotes/origin/master`, `master` -> `refs/heads/master`.
+    When `repo_root` is provided and `base` contains `/`, resolves against actual
+    repository refs and configured remotes so local branches with slashes (e.g.
+    `feature/foo`, `hackathon/answer-checker`) map to `refs/heads/<base>`.
+    """
     if base.startswith("refs/"):
         return base
-    if "/" in base:
+    if "/" not in base:
+        return "refs/heads/" + base
+    if repo_root is None:
         return "refs/remotes/" + base
-    return "refs/heads/" + base
+    root = repo_root.resolve()
+    local_ref = "refs/heads/" + base
+    if not root.is_dir():
+        return local_ref
+    remote_ref = "refs/remotes/" + base
+    if _git_ref_exists(root, remote_ref):
+        return remote_ref
+    if _git_ref_exists(root, local_ref):
+        return local_ref
+    remote_candidate = base.split("/", 1)[0]
+    if remote_candidate in _git_remote_names(root):
+        return remote_ref
+    return local_ref
 
 
 def check_repo_clean(repo: RepoConfig, expected_base: str | None = None) -> str:
     root = repo.path.resolve()
     if root != repo.path.resolve() or not root.is_dir():
         raise ValueError(f"repository path does not exist: {repo.path}")
-    base_ref = resolve_base_ref(repo.base)
+    base_ref = resolve_base_ref(repo.base, root)
     accepted = git_run(root, "rev-parse", "--verify", base_ref).decode().strip()
     if base_ref.startswith("refs/heads/"):
         head = git_run(root, "rev-parse", "--verify", "HEAD").decode().strip()
@@ -317,22 +354,26 @@ class MultiRepoWorkspace:
 def open_multi_repo_workspace(profile: ProjectProfile, task_key: str, task_version: int) -> Iterator[MultiRepoWorkspace]:
     bases: dict[str, str] = {}
     for alias, repo_cfg in profile.repos.items():
+        repo_root = repo_cfg.path.resolve()
         if profile.mode == "self_repair":
             # Best-effort fast-forward of an isolated self-repair clone when clean so it always sees latest commits.
             try:
-                repo_root = repo_cfg.path.resolve()
                 if not git_run(repo_root, "status", "--porcelain").strip():
                     git_run(repo_root, "fetch", "origin", repo_cfg.base, timeout=30)
                     git_run(repo_root, "merge", "--ff-only", f"origin/{repo_cfg.base}")
             except subprocess.SubprocessError:
                 pass
-        elif resolve_base_ref(repo_cfg.base).startswith("refs/remotes/") and "/" in repo_cfg.base:
-            # Best-effort refresh of remote tracking ref (e.g. origin/master) without touching working tree.
-            try:
-                remote_name, remote_branch = repo_cfg.base.split("/", 1)
-                git_run(repo_cfg.path.resolve(), "fetch", remote_name, remote_branch, timeout=30)
-            except subprocess.SubprocessError:
-                pass
+        else:
+            resolved_base = resolve_base_ref(repo_cfg.base, repo_root)
+            if resolved_base.startswith("refs/remotes/") and repo_root.is_dir():
+                # Best-effort refresh of remote tracking ref (e.g. origin/master) without touching working tree.
+                remote_spec = resolved_base[len("refs/remotes/"):]
+                if "/" in remote_spec:
+                    try:
+                        remote_name, remote_branch = remote_spec.split("/", 1)
+                        git_run(repo_root, "fetch", remote_name, remote_branch, timeout=30)
+                    except subprocess.SubprocessError:
+                        pass
         bases[alias] = check_repo_clean(repo_cfg)
 
     with TemporaryDirectory(prefix=f"autofixer-{profile.id}-v{task_version}-") as tmp:

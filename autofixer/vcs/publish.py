@@ -34,8 +34,11 @@ def _resolve_pr_target_ref(repo: RepoConfig, *, fetch: bool = True, update_remot
     root = repo.path.resolve()
     remote = repo.delivery.remote or "origin"
     target_branch = repo.delivery.target_branch.strip()
-    if not target_branch and "/" in repo.base and not repo.base.startswith("refs/"):
-        remote, target_branch = repo.base.split("/", 1)
+    resolved_base = resolve_base_ref(repo.base, root)
+    if not target_branch and resolved_base.startswith("refs/remotes/"):
+        remote_spec = resolved_base[len("refs/remotes/"):]
+        if "/" in remote_spec:
+            remote, target_branch = remote_spec.split("/", 1)
     if target_branch:
         remote_ref = f"refs/remotes/{remote}/{target_branch}"
         if fetch:
@@ -44,7 +47,7 @@ def _resolve_pr_target_ref(repo: RepoConfig, *, fetch: bool = True, update_remot
                     git_run(root, "fetch", remote, target_branch, timeout=20)
                 else:
                     # Fetch into FETCH_HEAD only so refs/remotes/<remote>/<branch> stays pinned to ws.bases during publication.
-                    git_run(root, "fetch", "--no-tags", remote, f"refs/heads/{target_branch}", timeout=20)
+                    git_run(root, "fetch", "--no-tags", "--refmap=", remote, f"refs/heads/{target_branch}", timeout=20)
                     sha = git_run(root, "rev-parse", "--verify", "FETCH_HEAD").decode().strip()
                     return remote_ref, sha
             except subprocess.SubprocessError:
@@ -54,9 +57,8 @@ def _resolve_pr_target_ref(repo: RepoConfig, *, fetch: bool = True, update_remot
             return remote_ref, sha
         except subprocess.SubprocessError:
             pass
-    fallback_ref = resolve_base_ref(repo.base)
-    sha = git_run(root, "rev-parse", "--verify", fallback_ref).decode().strip()
-    return fallback_ref, sha
+    sha = git_run(root, "rev-parse", "--verify", resolved_base).decode().strip()
+    return resolved_base, sha
 
 
 def _parse_merge_tree_conflicts(stdout: str) -> tuple[str, ...]:
@@ -169,7 +171,7 @@ def check_patch_merge_conflicts(
         is_remote_or_pr = (
             repo_cfg.delivery.mode == "draft_pr"
             or bool(repo_cfg.delivery.target_branch)
-            or resolve_base_ref(repo_cfg.base).startswith("refs/remotes/")
+            or resolve_base_ref(repo_cfg.base, repo_cfg.path.resolve()).startswith("refs/remotes/")
         )
         if not is_remote_or_pr:
             continue
@@ -213,7 +215,7 @@ def _is_ref_published(repo: RepoConfig, branch: str, base_sha: str, commit_sha: 
     current = git_run(root, "for-each-ref", "--format=%(objectname)", ref).decode().strip()
     if current != commit_sha:
         return False
-    accepted = git_run(root, "rev-parse", "--verify", resolve_base_ref(repo.base)).decode().strip()
+    accepted = git_run(root, "rev-parse", "--verify", resolve_base_ref(repo.base, root)).decode().strip()
     if accepted != base_sha:
         return False
     parent = git_run(root, "show", "-s", "--format=%P", commit_sha).decode().strip()
