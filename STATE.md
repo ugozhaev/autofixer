@@ -13,7 +13,7 @@
 - **Docker suite (`bash check.sh all`):** `116/116 OK`, `herdr-app check`: `passed`, `node --check`: `OK`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
 - **Один прямой агентный конвейер (`workflows/engine.py`, `stages.py`, `reviewer.py`):**
   - Единый цикл `edit -> verify -> review -> publish -> auto_merge` (общий и для обычного запуска, и для разрешения конфликтов PR на месте без дублирования кода).
-  - Без неагентного режима, Фазы 1, `plan_review`, `subtasks`, промежуточных пауз, MCP-цепочек блокировок, `condense_human_text` и санитайзинга тикетов.
+  - Максимальная автономность: убраны `missing_mcp_capabilities`, слепая отбраковка `needs_info`/`manual` до чтения кода и жёсткий запрет на лишние ключи JSON в ответах ревьюера/агента; добавлен автоматический `worker_fallback` с 3-й попытки и чтение тредов Telegram MCP (`telegram-ro`).
   - Diff-first спасение правок при битом/пустом JSON, SQLite-чекпоинты патчей, устойчивый read-only shell-аудит `AgyProvider`, `validate_source_text` только на null-байты.
   - Авто-мердж по политике `autonomy.auto_merge = "all"` (`vcs/merge.py`) после зелёных `verify` + независимого `review` + `git merge-tree` с защитой `require_human_merge_paths` и `FROZEN_SAFETY_PATTERNS`.
 - **Минимальная схема профиля (`core/models.py`, `core/profiles.py`, `llm/router.py`):**

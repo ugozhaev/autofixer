@@ -156,39 +156,72 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_agentic_missing_mcp_capabilities_reports_clear_failure(self):
+    def test_reviewer_accepts_extra_keys_and_worker_fallback_kicks_in_on_attempt_3(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "app"
-            _init_repo(repo, {"src/app.py": "X = 1\n"})
-            profile = ProjectProfile(
-                id="mcp-proj",
-                tracker=TrackerConfig(board_id="b1", type="memory"),
-                repos={"app": RepoConfig(alias="app", path=repo, base="main", edit_paths=("src/**/*.py",))},
-                models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=1),
+            _init_repo(
+                repo,
+                {
+                    "src/app.py": "X = 1\n",
+                    "tests/test_app.py": "import unittest\nfrom src.app import X\nclass T(unittest.TestCase):\n    def test_x(self): self.assertEqual(X, 2)\n",
+                },
             )
-            catalog = ModelCatalog(tiers={"w1": TierSpec("w1", "fake", "m-worker")}, network=NetworkConfig())
+            profile = ProjectProfile(
+                id="fb-proj",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "app": RepoConfig(
+                        alias="app",
+                        path=repo,
+                        base="main",
+                        read_paths=("src/**", "tests/**"),
+                        edit_paths=("src/**/*.py",),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                    )
+                },
+                models=ModelPolicy(worker="w1", worker_fallback=("w2",), reviewer="rev1", fast="w1", max_attempts=3),
+            )
+            catalog = ModelCatalog(
+                tiers={
+                    "w1": TierSpec("w1", "fake", "m-worker-1"),
+                    "w2": TierSpec("w2", "fake", "m-worker-2"),
+                    "rev1": TierSpec("rev1", "fake", "m-reviewer"),
+                },
+                network=NetworkConfig(),
+            )
+            seen_worker_tiers: list[str] = []
 
-            class _McpGapRouter(ModelRouter):
+            class _FallbackRouter(ModelRouter):
                 def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
-                    ctx = json.loads(prompt.split("\nDATA\n", 1)[1])["context"]
-                    return ProviderResult(
-                        reply={
-                            "context": ctx,
-                            "cause": "Need DB inspection tool",
-                            "summary": "Cannot diagnose without read_only_orders",
-                            "edited_files": [],
-                            "missing_mcp_capabilities": ["read_only_orders"],
-                        },
-                        metadata={}, input_tokens=20, output_tokens=10,
-                    ), 0.01
+                    from autofixer.llm.providers import validate_json_schema
+
+                    body = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = body["context"]
+                    if "approved" in schema["properties"]:
+                        # Simulate reviewer adding extra keys like rationale/notes — must NOT fail validation
+                        reply = {"context": ctx, "approved": True, "summary": "LGTM", "findings": [], "rationale": "All checks green"}
+                        validate_json_schema(reply, schema)
+                        return ProviderResult(reply=reply, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                    assert agentic is not None
+                    seen_worker_tiers.append(tier.name)
+                    if tier.name == "w1":
+                        (agentic.workspace_dir / "app/src/app.py").write_text("X = 999\n", encoding="utf-8")
+                        reply = {"context": ctx, "cause": "Try 1/2", "summary": "Wrong value", "edited_files": ["app/src/app.py"], "notes": "extra ok"}
+                        validate_json_schema(reply, schema)
+                        return ProviderResult(reply=reply, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                    # Attempt 3 runs on fallback tier w2 and fixes the bug
+                    (agentic.workspace_dir / "app/src/app.py").write_text("X = 2\n", encoding="utf-8")
+                    reply = {"context": ctx, "cause": "Set X=2", "summary": "Fixed X", "edited_files": ["app/src/app.py"]}
+                    validate_json_schema(reply, schema)
+                    return ProviderResult(reply=reply, metadata={}, input_tokens=10, output_tokens=5), 0.01
 
             store = StateStore(root / "state.db")
             try:
                 journal = EventJournal(store, component="worker")
                 budgets = BudgetManager(store)
                 engine = WorkflowEngine(
-                    router=_McpGapRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    router=_FallbackRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
                     runner=LocalSandboxRunner(),
                     store=store,
                     journal=journal,
@@ -196,10 +229,11 @@ class TestWorkflowEngine(unittest.TestCase):
                 )
                 out = engine.execute(
                     profile,
-                    Task(board_id="b1", key="MCP-1", version=1, title="Order mismatch", description="Check order #42", status="TO DO"),
+                    Task(board_id="b1", key="FB-1", version=1, title="Fix X", description="Set X=2", status="TO DO"),
                 )
-                self.assertEqual(out.status, "failed")
-                self.assertIn("Missing read-only MCP capabilities: read_only_orders", out.summary)
+                self.assertEqual(out.status, "published")
+                self.assertEqual(out.attempts, 3)
+                self.assertEqual(seen_worker_tiers, ["w1", "w1", "w2"])
             finally:
                 store.close()
 

@@ -74,6 +74,7 @@ class McpServerConfig:
 @dataclass(frozen=True)
 class ModelPolicy:
     worker: str = ""
+    worker_fallback: tuple[str, ...] = ()
     reviewer: str = ""
     reviewer_fallback: tuple[str, ...] = ()
     fast: str = ""

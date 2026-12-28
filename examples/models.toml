@@ -9,6 +9,7 @@ healthcheck_url = "https://api.openai.com/v1/models"
 
 [defaults]
 worker = "strong-default"
+worker_fallback = ["strong-reviewer"]
 reviewer = "strong-reviewer"
 reviewer_fallback = ["balanced-default"]
 fast = "fast-default"

@@ -10,7 +10,7 @@ from ..llm.router import ModelRouter
 
 FORMALIZE_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "additionalProperties": False,
+    "additionalProperties": True,
     "required": ["context", "title", "description", "work_type", "labels"],
     "properties": {
         "context": {"type": "string"},

@@ -555,15 +555,6 @@ class WorkflowEngine:
             )
             return WorkflowOutcome(run_id=run_id, status="skipped_type", summary=msg)
 
-        if work_type in ("needs_info", "manual"):
-            msg = f"Task classified as {work_type}; human action required"
-            self.store.upsert_run(
-                run_id=run_id, project_id=profile.id, board_id=task.board_id,
-                task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
-                status="needs_human", summary=msg, is_backlog=is_backlog,
-            )
-            return WorkflowOutcome(run_id=run_id, status="needs_human", summary=f"Routed to {work_type}")
-
         total_tokens = 0
         total_cost = 0.0
         history: list[dict[str, Any]] = []

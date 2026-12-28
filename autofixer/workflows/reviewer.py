@@ -14,7 +14,7 @@ from ..vcs.workspace import MultiRepoWorkspace
 
 REVIEW_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "additionalProperties": False,
+    "additionalProperties": True,
     "required": ["context", "approved", "summary", "findings"],
     "properties": {
         "context": {"type": "string"},
@@ -86,22 +86,21 @@ class IndependentReviewer:
                     "read-only at /workspace/<repo_alias> (no .git directory — do not run git commands). Use file search/read tools (grep/find/ls via run_command, read_file) "
                     "and the listed read-only MCP tools to verify callers, neighboring repo contracts, runtime_hint language/version compatibility, correctness, security, "
                     "and edge cases around unified_diff. "
-                    "SCOPE & PROPORTIONALITY RULE: Set approved=false ONLY for concrete correctness, regression, contract, or real security-boundary defects within the ticket scope. "
-                    "Do NOT reject a patch to demand rewriting unrelated subsystems or chasing theoretical edge cases; "
-                    "record minor or follow-up improvements in findings while still approving if the ticket's acceptance criteria and real security boundaries are satisfied. "
-                    "DATA ACCESS RULE: read live task/user/DB data ONLY via read-only MCP tools "
-                    "(never scan runtime data directories or attempt direct DB/SSH/HTTP access); if a needed read-only MCP method "
-                    "is missing, note it in findings. Do not attempt writes or non-search commands. "
+                    "PRAGMATIC APPROVAL RULE: Set approved=true whenever the patch is safe, compatible with runtime_hint, and solves the ticket cleanly. "
+                    "Set approved=false ONLY for concrete bugs, regressions, broken cross-repo contracts, runtime syntax incompatibility, or real security defects. "
+                    "Do NOT reject for style preferences, theoretical edge cases, or requesting unrelated refactors — note minor suggestions in findings while still approving. "
+                    "DATA ACCESS RULE: read live data ONLY via read-only MCP tools; do not attempt writes or non-search commands. "
                     + language_instruction(profile.autonomy.report_language)
-                    + "Echo context. Return JSON matching schema.\nDATA\n"
+                    + "Return ONLY a JSON object with keys: context (exact echo), approved (boolean), summary (string), findings (array of strings).\nDATA\n"
                     + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
                 )
             else:
                 prompt = (
-                    "You are an independent senior code reviewer. Check correctness, security, edge cases, "
+                    "You are an independent senior code reviewer. Check correctness, security, runtime compatibility, "
                     "and cross-repository contract consistency across all affected repos. "
+                    "Approve if safe and correct; reject only for real defects or regressions. "
                     + language_instruction(profile.autonomy.report_language)
-                    + "Echo context. Return JSON matching schema.\nDATA\n"
+                    + "Return ONLY a JSON object with keys: context (exact echo), approved (boolean), summary (string), findings (array of strings).\nDATA\n"
                     + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
                 )
 

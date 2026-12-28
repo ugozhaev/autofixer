@@ -56,14 +56,13 @@ class PartialAgenticEditError(OSError):
 
 AGENTIC_EDIT_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "additionalProperties": False,
-    "required": ["context", "cause", "summary", "edited_files", "missing_mcp_capabilities"],
+    "additionalProperties": True,
+    "required": ["context", "cause", "summary", "edited_files"],
     "properties": {
         "context": {"type": "string"},
         "cause": {"type": "string"},
         "summary": {"type": "string"},
         "edited_files": {"type": "array", "items": {"type": "string"}},
-        "missing_mcp_capabilities": {"type": "array", "items": {"type": "string"}},
     },
 }
 
@@ -88,7 +87,7 @@ class StageController:
         timeout_s: int = 1200,
     ) -> tuple[PatchSet, int, float, str, dict[str, Any]]:
         """Run an isolated agentic coding session over a sanitized multi-repo copy and diff edits on the host."""
-        tier = self.router.select_worker_tier(profile.models, project_id=profile.id)
+        tier = self.router.select_worker_tier(profile.models, attempt=attempt, project_id=profile.id)
         with tempfile.TemporaryDirectory(prefix=f"autofixer-agent-{profile.id}-") as tmp:
             work_dir = Path(tmp) / "workspace"
             baseline = workspace.export_sanitized_dir(work_dir)
@@ -149,21 +148,30 @@ class StageController:
                     else ""
                 )
             )
+            tg_note = (
+                "CHAT CONTEXT RULE: When the ticket references chat messages (e.g. #<message_id>, t.me/... links, or a support discussion) "
+                "and Telegram MCP tools (tg_*) are listed in read_only_mcp_tools, ALWAYS inspect those messages, their full thread (tg_get_thread), "
+                "and surrounding context (tg_get_context_around / tg_search_chat) to gather task IDs, user IDs, reproduction steps, and developer replies. "
+                if any("tg_" in t for t in mcp_tools)
+                else ""
+            )
             prompt = (
-                "You are an autonomous software engineer working inside a sanitized multi-repo source copy at /workspace "
+                "You are a fully autonomous senior software engineer working inside a multi-repo source copy at /workspace "
                 "(there is no .git directory in /workspace — NEVER run git, tests, linters, builds, npm, vitest, php, or python commands; "
-                "offline build/lint/test verification runs automatically in a separate container after you return JSON). "
+                "offline build/lint/test verification runs automatically in a separate container right after you return JSON). "
                 + carry_note
-                + "Investigate the task using file search/read tools and the listed read-only MCP tools. "
-                "DATA ACCESS RULE: Read any live/production task, user, or database data EXCLUSIVELY via the listed read-only MCP tools "
-                "(never scan runtime data directories, never attempt direct DB/SSH/HTTP access). "
-                "If a needed read-only MCP capability is missing, record it in missing_mcp_capabilities instead of guessing; "
-                "if the repository set includes the MCP server repo, only edit it when explicitly required by the task. "
+                + tg_note
+                + "AUTONOMY RULE: Solve the task completely on your own — do NOT stop to ask the human for clarification or hand off follow-up work. "
+                "Use file search/read tools and the listed read-only MCP tools to investigate thoroughly. "
+                "If live/production MCP data is incomplete or a specific MCP method does not exist, deduce the root cause from source code, schemas, "
+                "configs, and tests inside /workspace; if extending a read-only MCP repo inside /workspace is part of solving the task, implement it directly in this change. "
+                "When requirements have minor ambiguity, choose the safest, cleanest, backwards-compatible engineering decision consistent with the codebase and add tests. "
+                "DATA ACCESS RULE: Read live/production data ONLY via the listed read-only MCP tools (never attempt direct DB/SSH/HTTP access). "
                 "Make minimal, clean, backwards-compatible edits ONLY inside each repo's allowed edit_paths "
                 "(never touch forbidden_paths, never delete files, never add secrets). "
                 "Strictly follow each repository's runtime_hint language/version constraints (never use syntax or standard library functions unsupported by that runtime). "
                 + language_instruction(profile.autonomy.report_language)
-                + "When edits are saved on disk in /workspace, echo context and return JSON matching schema.\nDATA\n"
+                + "When edits are saved on disk in /workspace, return ONLY a JSON object with keys: context (exact echo), cause, summary, edited_files.\nDATA\n"
                 + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
             )
             agentic = AgenticContext(
@@ -201,7 +209,7 @@ class StageController:
                 )
                 if not any(marker in err_text for marker in hard_security_markers):
                     # Diff-first salvage: valid on-disk edits in /workspace are the source of truth
-                    # even when the final stdout JSON was malformed, truncated, empty, or had extra keys.
+                    # even when the final stdout JSON was malformed, truncated, or empty.
                     try:
                         patch = collect_patch_from_dir(profile, baseline, work_dir)
                     except ValueError:
@@ -216,7 +224,7 @@ class StageController:
                     try:
                         diff_summary_schema = {
                             "type": "object",
-                            "additionalProperties": False,
+                            "additionalProperties": True,
                             "required": ["cause", "summary"],
                             "properties": {
                                 "cause": {"type": "string", "minLength": 1},
@@ -258,25 +266,10 @@ class StageController:
                         "cause": cause_text,
                         "summary": summary_text,
                         "edited_files": edited,
-                        "missing_mcp_capabilities": [],
                     }
                     return patch, in_tok + out_tok, est_cost, tier.model, fallback_reply
                 raise
             if res.reply.get("context") != ctx:
                 raise ValueError("stale context hash from agentic executor")
-            missing_mcp = [
-                str(item).strip()
-                for item in res.reply.get("missing_mcp_capabilities", [])
-                if str(item).strip()
-            ]
-            try:
-                patch = collect_patch_from_dir(profile, baseline, work_dir)
-            except ValueError as exc:
-                if missing_mcp and "no file edits" in str(exc):
-                    extra = str(res.reply.get("summary", "")).strip()
-                    msg = f"Missing read-only MCP capabilities: {', '.join(missing_mcp)}"
-                    if extra:
-                        msg = f"{msg}. {extra}"
-                    raise ValueError(msg) from exc
-                raise
+            patch = collect_patch_from_dir(profile, baseline, work_dir)
             return patch, res.total_tokens, cost, tier.model, res.reply

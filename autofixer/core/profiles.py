@@ -235,6 +235,13 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     mod_raw = raw.get("models", {})
     if not isinstance(mod_raw, dict):
         raise ValueError("models must be a table")
+    raw_worker_fb = mod_raw.get("worker_fallback", [])
+    if isinstance(raw_worker_fb, str):
+        worker_fallback = (raw_worker_fb.strip(),) if raw_worker_fb.strip() else ()
+    elif isinstance(raw_worker_fb, list) and all(isinstance(x, str) and x.strip() for x in raw_worker_fb):
+        worker_fallback = tuple(x.strip() for x in raw_worker_fb)
+    else:
+        raise ValueError("models.worker_fallback must be a tier name or list of tier names")
     raw_rev_fb = mod_raw.get("reviewer_fallback", [])
     if isinstance(raw_rev_fb, str):
         reviewer_fallback = (raw_rev_fb.strip(),) if raw_rev_fb.strip() else ()
@@ -257,6 +264,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         parsed_auth_paths.append((key.strip(), str(expanded)))
     models = ModelPolicy(
         worker=str(mod_raw.get("worker", "")).strip(),
+        worker_fallback=worker_fallback,
         reviewer=str(mod_raw.get("reviewer", "")).strip(),
         reviewer_fallback=reviewer_fallback,
         fast=str(mod_raw.get("fast", "")).strip(),

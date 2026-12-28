@@ -486,7 +486,12 @@ class ServiceHealthMonitor:
                     },
                 }
             ).encode("utf-8")
-            code, err = _http_request(d.endpoint, method="POST", headers=headers, body=payload, timeout_s=self._timeout_s)
+            probe_url = d.endpoint
+            parsed_mcp = urllib.parse.urlparse(probe_url)
+            if parsed_mcp.hostname == "host.docker.internal":
+                netloc = f"127.0.0.1:{parsed_mcp.port}" if parsed_mcp.port else "127.0.0.1"
+                probe_url = urllib.parse.urlunparse(parsed_mcp._replace(netloc=netloc))
+            code, err = _http_request(probe_url, method="POST", headers=headers, body=payload, timeout_s=self._timeout_s)
             return _classify_http(code, err)
 
         if d.kind == "runner" and d.subtype == "docker":

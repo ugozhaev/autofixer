@@ -31,6 +31,7 @@ class TierSpec:
 @dataclass(frozen=True)
 class ModelDefaults:
     worker: str = ""
+    worker_fallback: tuple[str, ...] = ()
     reviewer: str = ""
     reviewer_fallback: tuple[str, ...] = ()
     fast: str = ""
@@ -84,6 +85,13 @@ class ModelCatalog:
         def_raw = raw.get("defaults") or {}
         if not isinstance(def_raw, dict):
             raise ValueError("models [defaults] must be a table")
+        raw_def_wfb = def_raw.get("worker_fallback", [])
+        if isinstance(raw_def_wfb, str):
+            def_wfb = (raw_def_wfb.strip(),) if raw_def_wfb.strip() else ()
+        elif isinstance(raw_def_wfb, list) and all(isinstance(x, str) and x.strip() for x in raw_def_wfb):
+            def_wfb = tuple(x.strip() for x in raw_def_wfb)
+        else:
+            raise ValueError("defaults.worker_fallback must be a tier name or list of tier names")
         raw_def_fb = def_raw.get("reviewer_fallback", [])
         if isinstance(raw_def_fb, str):
             def_fb = (raw_def_fb.strip(),) if raw_def_fb.strip() else ()
@@ -93,6 +101,7 @@ class ModelCatalog:
             raise ValueError("defaults.reviewer_fallback must be a tier name or list of tier names")
         defaults = ModelDefaults(
             worker=str(def_raw.get("worker", "")).strip(),
+            worker_fallback=def_wfb,
             reviewer=str(def_raw.get("reviewer", "")).strip(),
             reviewer_fallback=def_fb,
             fast=str(def_raw.get("fast", "")).strip(),
@@ -104,6 +113,9 @@ class ModelCatalog:
         ):
             if tname and tname not in tiers:
                 raise ValueError(f"unknown tier {tname!r} in {field_name}")
+        for tname in defaults.worker_fallback:
+            if tname not in tiers:
+                raise ValueError(f"unknown tier {tname!r} in defaults.worker_fallback")
         for tname in defaults.reviewer_fallback:
             if tname not in tiers:
                 raise ValueError(f"unknown tier {tname!r} in defaults.reviewer_fallback")
@@ -149,17 +161,25 @@ class ModelRouter:
     def _first_tier_name(self) -> str:
         return next(iter(self.catalog.tiers))
 
-    def select_worker_tier(self, policy: ModelPolicy, *, project_id: str = "") -> TierSpec:
-        name = (
+    def select_worker_tier(self, policy: ModelPolicy, *, attempt: int = 1, project_id: str = "") -> TierSpec:
+        primary = (
             self._runtime_override("worker", project_id)
             or policy.worker
             or self.catalog.defaults.worker
             or self._first_tier_name()
         )
-        return self._resolve_tier(name, policy, "worker")
+        if attempt >= 3:
+            fallbacks = [
+                t for t in (policy.worker_fallback or self.catalog.defaults.worker_fallback)
+                if t and t != primary and t in self.catalog.tiers
+            ]
+            if fallbacks:
+                chosen = fallbacks[min(attempt - 3, len(fallbacks) - 1)]
+                return self._resolve_tier(chosen, policy, "worker")
+        return self._resolve_tier(primary, policy, "worker")
 
-    def select_executor_tier(self, policy: ModelPolicy, _complexity: Any = None, _attempt: int = 1, *, project_id: str = "") -> TierSpec:
-        return self.select_worker_tier(policy, project_id=project_id)
+    def select_executor_tier(self, policy: ModelPolicy, _complexity: Any = None, attempt: int = 1, *, project_id: str = "") -> TierSpec:
+        return self.select_worker_tier(policy, attempt=attempt, project_id=project_id)
 
     def select_reviewer_tiers(self, policy: ModelPolicy, *, project_id: str = "") -> list[TierSpec]:
         primary = (

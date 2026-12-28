@@ -45,12 +45,12 @@ def language_instruction(report_language: str = "") -> str:
     if code:
         lang = _LANG_NAMES.get(code, report_language.strip())
         return (
-            f"Write all human-facing explanation fields (cause, summary, rationale, findings) "
-            f"strictly in {lang} using plain, concise language understandable without reading the diff. "
+            f"Write all human-facing explanation text strictly in {lang} "
+            "using plain, concise language understandable without reading the diff. "
         )
     return (
-        "Write all human-facing explanation fields (cause, summary, rationale, findings) "
-        "in the same language as the task ticket, using plain, concise language understandable without reading the diff. "
+        "Write all human-facing explanation text in the same language as the task ticket, "
+        "using plain, concise language understandable without reading the diff. "
     )
 
 
