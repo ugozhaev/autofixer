@@ -36,6 +36,7 @@ def evaluate_auto_merge_eligibility(
     pr_urls: dict[str, str],
 ) -> AutoMergeDecision:
     """Decide whether a verified, reviewed, conflict-free PR chain may be merged automatically."""
+    del work_type
     mode = profile.autonomy.auto_merge
     if mode == "off":
         return AutoMergeDecision(eligible=False, reason="auto_merge is disabled (off)")
@@ -45,16 +46,12 @@ def evaluate_auto_merge_eligibility(
         return AutoMergeDecision(eligible=False, reason="offline verification did not pass")
     if not review_approved:
         return AutoMergeDecision(eligible=False, reason="independent review did not approve")
-    if profile.mode == "self_repair" and not profile.autonomy.allow_auto_merge_self_repair:
-        return AutoMergeDecision(eligible=False, reason="self_repair auto_merge is disabled by policy")
 
-    changed_qpaths: list[str] = []
     human_hits: list[str] = []
     frozen_hits: list[str] = []
     for alias, files in sorted(patch.files_by_repo.items()):
         for rel in sorted(files):
             qpath = f"{alias}/{rel}"
-            changed_qpaths.append(qpath)
             if profile.autonomy.require_human_merge_paths and (
                 path_matches_any(rel, profile.autonomy.require_human_merge_paths)
                 or path_matches_any(qpath, profile.autonomy.require_human_merge_paths)
@@ -75,21 +72,6 @@ def evaluate_auto_merge_eligibility(
             reason=f"touches require_human_merge_paths: {', '.join(human_hits)}",
             matched_paths=tuple(human_hits),
         )
-
-    if mode == "low_risk":
-        if work_type == "feature":
-            return AutoMergeDecision(eligible=False, reason="work_type=feature requires human merge in low_risk mode")
-        if len(changed_qpaths) > profile.autonomy.auto_merge_max_files:
-            return AutoMergeDecision(
-                eligible=False,
-                reason=f"changed files ({len(changed_qpaths)}) exceed auto_merge_max_files ({profile.autonomy.auto_merge_max_files})",
-            )
-        changed_lines = count_diff_changed_lines(patch.unified_diff)
-        if changed_lines > profile.autonomy.auto_merge_max_lines:
-            return AutoMergeDecision(
-                eligible=False,
-                reason=f"changed lines ({changed_lines}) exceed auto_merge_max_lines ({profile.autonomy.auto_merge_max_lines})",
-            )
 
     return AutoMergeDecision(eligible=True, reason=f"policy auto_merge={mode} satisfied")
 

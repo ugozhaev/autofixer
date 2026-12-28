@@ -7,6 +7,12 @@ proxy_url = "http://host.docker.internal:7890"
 no_proxy = "localhost,127.0.0.1"
 healthcheck_url = "https://api.openai.com/v1/models"
 
+[defaults]
+worker = "strong-default"
+reviewer = "strong-reviewer"
+reviewer_fallback = ["balanced-default"]
+fast = "fast-default"
+
 [tiers.fast-default]
 provider = "deepseek"
 model = "deepseek-chat"

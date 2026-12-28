@@ -3551,7 +3551,7 @@ export default class AutofixerPanel extends View {
                 .gap(5)
                 .child(div().size(7).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
                 .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().tooltip(p.id).child(p.id))
-                .when(p.auto_merge === "all" || p.auto_merge === "low_risk", (el) =>
+                .when(p.auto_merge === "all", (el) =>
                   el.child(
                     div()
                       .flex_none()
@@ -3561,7 +3561,7 @@ export default class AutofixerPanel extends View {
                       .bg(t.background)
                       .text_size(9)
                       .text_color(t.done)
-                      .child(p.auto_merge === "all" ? "авто-мердж" : "авто-мердж: простой")
+                      .child("авто-мердж")
                   )
                 )
                 .when(Boolean(p.limits_overridden), (el) =>
@@ -3733,7 +3733,7 @@ export default class AutofixerPanel extends View {
                   .gap(6)
                   .child(div().size(8).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
                   .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(p.id))
-                  .when(p.auto_merge === "all" || p.auto_merge === "low_risk", (b) =>
+                  .when(p.auto_merge === "all", (b) =>
                     b.child(
                       div()
                         .flex_none()
@@ -3743,7 +3743,7 @@ export default class AutofixerPanel extends View {
                         .bg(t.background)
                         .text_size(9.5)
                         .text_color(t.done)
-                        .child(p.auto_merge === "all" ? "авто-мердж: всё" : "авто-мердж: простой")
+                        .child("авто-мердж")
                     )
                   )
                   .when(Boolean(p.limits_overridden), (b) =>

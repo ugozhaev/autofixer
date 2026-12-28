@@ -290,14 +290,6 @@ class BudgetManager:
             duration_ms=duration_ms,
         )
 
-    def is_backlog_quota_available(self, project_id: str, policy: BacklogPolicy) -> bool:
-        count, cost = self.store.get_daily_backlog_usage(self._today(), project_id)
-        if count >= policy.daily_backlog_limit:
-            return False
-        if cost >= policy.daily_backlog_cost_usd:
-            return False
-        return True
-
     @contextmanager
     def acquire_slot(self, project_id: str, project_max_concurrency: int) -> Iterator[None]:
         eff_max = self.effective_concurrency(project_id, project_max_concurrency)

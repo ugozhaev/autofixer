@@ -234,7 +234,7 @@ class TestTelegramGateway(unittest.TestCase):
             r1.mkdir()
             r2.mkdir()
             store = StateStore(root / "state.db")
-            mp = ModelPolicy(low="fast", medium="fast", high="fast", reviewer="fast", triage="fast")
+            mp = ModelPolicy(worker="fast", reviewer="fast", fast="fast")
             p1 = ProjectProfile(
                 id="billing",
                 tracker=TrackerConfig(board_id="b1", type="memory", todo="TO DO", labels=("bill",)),

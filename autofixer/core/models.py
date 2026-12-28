@@ -6,36 +6,18 @@ from typing import Any, Literal
 WorkType = Literal["bug", "feature", "chore", "research", "needs_info", "manual"]
 ComplexityTier = Literal["low", "medium", "high"]
 DeliveryMode = Literal["local_only", "draft_pr"]
-AutoMergeMode = Literal["off", "low_risk", "all"]
+AutoMergeMode = Literal["off", "all"]
 RunnerKind = Literal["docker", "plugin", "remote"]
 ProjectMode = Literal["standard", "self_repair"]
 IntakeMode = Literal["auto", "confirm"]
-AuditStatus = Literal[
-    "still_valid",
-    "already_done",
-    "partially_done",
-    "obsolete",
-    "needs_info",
-    "needs_approval",
-    "skipped_type",
-]
 
 
 @dataclass(frozen=True)
 class AutonomyPolicy:
-    auto_bugfix: bool = True
-    auto_mcp_readonly: bool = False
-    approve_features: bool = True
-    approve_ambiguous_triage: bool = True
-    approve_monitors: bool = False
-    report_language: str = ""
-    sanitize_tickets: bool = False
-    skip_intermediate_approvals: bool = True
     auto_merge: AutoMergeMode = "off"
-    auto_merge_max_files: int = 4
-    auto_merge_max_lines: int = 200
     require_human_merge_paths: tuple[str, ...] = ()
-    allow_auto_merge_self_repair: bool = False
+    report_language: str = ""
+    auto_mcp_readonly: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,23 +80,11 @@ class McpServerConfig:
 @dataclass(frozen=True)
 class ModelPolicy:
     worker: str = ""
-    low: str = "fast-default"
-    medium: str = "balanced-default"
-    high: str = "strong-default"
-    planner: str = ""
-    reviewer: str = "strong-reviewer"
+    reviewer: str = ""
     reviewer_fallback: tuple[str, ...] = ()
     fast: str = ""
-    triage: str = "fast-default"
-    triage_escalation: tuple[str, ...] = ()
-    escalation: bool = True
     max_attempts: int = 3
-    agentic_executor: bool = False
-    agentic_reviewer: bool = False
-    investigate_first: bool = False
-    plan_review: bool = False
     auth_paths: tuple[tuple[str, str], ...] = ()
-    explicit_fields: tuple[str, ...] = ()
 
     def auth_path_for(self, *, provider: str, tier_name: str = "") -> str:
         """Resolve per-project auth path override (tier name takes precedence over provider name)."""
@@ -138,12 +108,8 @@ class BudgetPolicy:
 
 @dataclass(frozen=True)
 class BacklogPolicy:
-    audit_required: bool = True
     stale_after_days: int = 14
-    daily_backlog_limit: int = 3
-    daily_backlog_cost_usd: float = 5.0
     skip_task_types: tuple[str, ...] = ("Epic",)
-    risk_paths: tuple[str, ...] = ("**/migrations/**", "**/auth/**", "**/billing/**", "**/infra/**")
 
 
 @dataclass(frozen=True)
@@ -291,19 +257,6 @@ class TriageDecision:
     confidence: float
     rationale: str = ""
     needs_confirmation: bool = False
-
-
-@dataclass(frozen=True)
-class AuditVerdict:
-    status: AuditStatus
-    confidence: float
-    rationale: str = ""
-    evidence_commits: tuple[str, ...] = ()
-    evidence_paths: tuple[str, ...] = ()
-    remaining_scope: str = ""
-    recommended_complexity: ComplexityTier = "low"
-    tokens: int = 0
-    cost_usd: float = 0.0
 
 
 @dataclass(frozen=True)

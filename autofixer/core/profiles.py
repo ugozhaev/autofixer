@@ -30,7 +30,7 @@ VALID_DELIVERY_MODES = frozenset({"local_only", "draft_pr"})
 VALID_DELIVERY_PROVIDERS = frozenset({"", "github", "forgejo", "bitbucket"})
 VALID_PROJECT_MODES = frozenset({"standard", "self_repair"})
 VALID_INTAKE_MODES = frozenset({"auto", "confirm"})
-VALID_AUTO_MERGE_MODES = frozenset({"off", "low_risk", "all"})
+VALID_AUTO_MERGE_MODES = frozenset({"off", "all"})
 
 
 def _check_glob_list(
@@ -97,23 +97,10 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         allow_empty=True,
     )
     autonomy = AutonomyPolicy(
-        auto_bugfix=bool(aut_raw.get("auto_bugfix", True)),
-        auto_mcp_readonly=bool(aut_raw.get("auto_mcp_readonly", False)),
-        approve_features=bool(aut_raw.get("approve_features", True)),
-        approve_ambiguous_triage=bool(aut_raw.get("approve_ambiguous_triage", True)),
-        approve_monitors=bool(aut_raw.get("approve_monitors", False)),
-        report_language=str(aut_raw.get("report_language", "")).strip(),
-        sanitize_tickets=bool(aut_raw.get("sanitize_tickets", False)),
-        skip_intermediate_approvals=bool(aut_raw.get("skip_intermediate_approvals", True)),
         auto_merge=auto_merge_mode,  # type: ignore[arg-type]
-        auto_merge_max_files=_check_positive_int(
-            aut_raw.get("auto_merge_max_files", 4), "project.autonomy.auto_merge_max_files"
-        ),
-        auto_merge_max_lines=_check_positive_int(
-            aut_raw.get("auto_merge_max_lines", 200), "project.autonomy.auto_merge_max_lines"
-        ),
         require_human_merge_paths=req_human_paths,
-        allow_auto_merge_self_repair=bool(aut_raw.get("allow_auto_merge_self_repair", False)),
+        report_language=str(aut_raw.get("report_language", "")).strip(),
+        auto_mcp_readonly=bool(aut_raw.get("auto_mcp_readonly", False)),
     )
 
     tr = raw.get("tracker")
@@ -261,13 +248,6 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     mod_raw = raw.get("models", {})
     if not isinstance(mod_raw, dict):
         raise ValueError("models must be a table")
-    raw_triage_esc = mod_raw.get("triage_escalation", [])
-    if isinstance(raw_triage_esc, str):
-        triage_escalation = (raw_triage_esc.strip(),) if raw_triage_esc.strip() else ()
-    elif isinstance(raw_triage_esc, list) and all(isinstance(x, str) and x.strip() for x in raw_triage_esc):
-        triage_escalation = tuple(x.strip() for x in raw_triage_esc)
-    else:
-        raise ValueError("models.triage_escalation must be a tier name or list of tier names")
     raw_rev_fb = mod_raw.get("reviewer_fallback", [])
     if isinstance(raw_rev_fb, str):
         reviewer_fallback = (raw_rev_fb.strip(),) if raw_rev_fb.strip() else ()
@@ -288,26 +268,13 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         if not expanded.is_absolute() and source_path is not None:
             expanded = source_path.parent / expanded
         parsed_auth_paths.append((key.strip(), str(expanded)))
-    explicit_model_fields = tuple(sorted(str(k) for k in mod_raw.keys()))
     models = ModelPolicy(
         worker=str(mod_raw.get("worker", "")).strip(),
-        low=str(mod_raw.get("low", "fast-default")).strip(),
-        medium=str(mod_raw.get("medium", "balanced-default")).strip(),
-        high=str(mod_raw.get("high", "strong-default")).strip(),
-        planner=str(mod_raw.get("planner", "")).strip(),
-        reviewer=str(mod_raw.get("reviewer", "strong-reviewer")).strip(),
+        reviewer=str(mod_raw.get("reviewer", "")).strip(),
         reviewer_fallback=reviewer_fallback,
         fast=str(mod_raw.get("fast", "")).strip(),
-        triage=str(mod_raw.get("triage", "fast-default")).strip(),
-        triage_escalation=triage_escalation,
-        escalation=bool(mod_raw.get("escalation", True)),
         max_attempts=_check_positive_int(mod_raw.get("max_attempts", 3), "models.max_attempts"),
-        agentic_executor=bool(mod_raw.get("agentic_executor", False)),
-        agentic_reviewer=bool(mod_raw.get("agentic_reviewer", False)),
-        investigate_first=bool(mod_raw.get("investigate_first", False)),
-        plan_review=bool(mod_raw.get("plan_review", False)),
         auth_paths=tuple(parsed_auth_paths),
-        explicit_fields=explicit_model_fields,
     )
 
     bud_raw = raw.get("budgets", {})
@@ -326,20 +293,9 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     skip_types_raw = bl_raw.get("skip_task_types", ["Epic"])
     if not isinstance(skip_types_raw, list) or any(not isinstance(x, str) or not x.strip() for x in skip_types_raw):
         raise ValueError("backlog.skip_task_types must be a list of non-empty strings")
-    risk_paths = _check_glob_list(
-        bl_raw.get("risk_paths", ["**/migrations/**", "**/auth/**", "**/billing/**", "**/infra/**"]),
-        "backlog.risk_paths",
-        allow_empty=True,
-    )
     backlog = BacklogPolicy(
-        audit_required=bool(bl_raw.get("audit_required", True)),
         stale_after_days=_check_positive_int(bl_raw.get("stale_after_days", 14), "backlog.stale_after_days"),
-        daily_backlog_limit=_check_positive_int(bl_raw.get("daily_backlog_limit", 3), "backlog.daily_backlog_limit"),
-        daily_backlog_cost_usd=_check_positive_number(
-            bl_raw.get("daily_backlog_cost_usd", 5.0), "backlog.daily_backlog_cost_usd"
-        ),
         skip_task_types=tuple(x.strip() for x in skip_types_raw),
-        risk_paths=risk_paths,
     )
 
     sp_raw = raw.get("sprint", {})

@@ -14,7 +14,7 @@ from uuid import uuid4
 from .control.health import ServiceHealthMonitor
 from .control.http import ControlHttpServer
 from .control.service import AuthContext, ControlService, TokenScope
-from .core.budgets import BudgetManager, GlobalLimits, is_task_stale, order_tasks_fresh_first, order_tasks_with_queue_controls
+from .core.budgets import BudgetManager, GlobalLimits, is_task_stale, order_tasks_with_queue_controls
 from .core.lease import KeeperLease, LocalLease
 from .core.models import MonitorConfig, ProjectProfile
 from .core.profiles import load_profile, load_profiles_dir, profile_json_schema
@@ -52,9 +52,7 @@ from .triage.formalizer import TicketFormalizer
 from .vcs.hosting.bitbucket import BitbucketHostingProvider
 from .vcs.hosting.forgejo import ForgejoHostingProvider
 from .vcs.hosting.github import GitHubHostingProvider
-from .workflows.auditor import TicketAuditor
 from .workflows.engine import WorkflowEngine, WorkflowOutcome
-from .workflows.explorer import RepoExplorer
 from .workflows.supervisor import SupervisorEngine
 from .workflows.self_repair import SelfRepairGuard
 from .workflows.sprints import build_sprint_summary, refill_active_sprint
@@ -542,8 +540,6 @@ def _run_poll_cycle(
 
     router = ModelRouter(catalog, provider_factory, budgets=budgets)
     classifier = TaskClassifier(router)
-    explorer = RepoExplorer(router)
-    auditor = TicketAuditor(router)
     guard = SelfRepairGuard()
 
     waiting_deps = store.list_dependencies(status="waiting")
@@ -583,40 +579,8 @@ def _run_poll_cycle(
             complexity = "low"
             if len(board_profiles) > 1 or profile.tracker.shared_board:
                 decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
-                skip_triage_approval = all(p.autonomy.skip_intermediate_approvals for p in board_profiles)
                 matched_profile = next((p for p in board_profiles if p.id == decision.project_id), None)
-                if decision.needs_confirmation and not (skip_triage_approval and matched_profile is not None):
-                    approval_id = f"triage-{bid}-{candidate.key}"
-                    store.create_approval(
-                        approval_id,
-                        run_id=approval_id,
-                        project_id=decision.project_id or profile.id,
-                        kind="triage_confirm",
-                        payload={"task_key": candidate.key, "decision": decision.project_id, "work_type": decision.work_type, "confidence": decision.confidence},
-                    )
-                    approval_col = next((p.tracker.approval for p in board_profiles if p.tracker.approval), "")
-                    if approval_col:
-                        safe_post_comment(
-                            store,
-                            adapter,
-                            project_id=decision.project_id or profile.id,
-                            board_id=bid,
-                            task_key=candidate.key,
-                            body=f"Awaiting triage approval ({approval_id}): suggested project={decision.project_id or 'unknown'}, work_type={decision.work_type}, confidence={decision.confidence:.2f}.",
-                            idempotency_key=f"autofixer-{candidate.key}-{candidate.version}-triage-comment",
-                        )
-                        safe_transition(
-                            store,
-                            adapter,
-                            project_id=decision.project_id or profile.id,
-                            board_id=bid,
-                            task=candidate,
-                            task_key=candidate.key,
-                            target_column=approval_col,
-                            idempotency_key=f"autofixer-{candidate.key}-{candidate.version}-triage-approval",
-                        )
-                    continue
-                profile = next(p for p in board_profiles if p.id == decision.project_id)
+                profile = matched_profile or board_profiles[0]
                 work_type = decision.work_type
                 complexity = decision.complexity
 
@@ -625,8 +589,6 @@ def _run_poll_cycle(
             if candidate.task_type in profile.backlog.skip_task_types:
                 continue
             is_stale = is_task_stale(candidate, profile.backlog.stale_after_days)
-            if is_stale and not budgets.is_backlog_quota_available(profile.id, profile.backlog):
-                continue
             receipt_store = ReceiptStore(state_dir / "receipts" / f"{profile.id}.json")
             if receipt_store.is_quarantined(candidate.key):
                 continue
@@ -669,8 +631,6 @@ def _run_poll_cycle(
                     store=store,
                     journal=journal,
                     budgets=budgets,
-                    explorer=explorer,
-                    auditor=auditor,
                     hosting_factory=_hosting_factory,
                     self_repair_guard=guard,
                     merge_post_hook=_worker_merge_post_hook,
@@ -777,15 +737,6 @@ def main(argv: list[str] | None = None) -> int:
 
     p_tglogin = sub.add_parser("telegram-mcp-login", help="One-time interactive MTProto sign-in for telegram-mcp")
     p_tglogin.add_argument("--config", type=Path, required=True, help="External telegram-mcp.toml config path")
-
-    p_aud = sub.add_parser("audit", help="Run read-only pre-flight staleness audits over pending board tasks")
-    p_aud.add_argument("--profile", type=Path)
-    p_aud.add_argument("--profiles-dir", type=Path)
-    p_aud.add_argument("--repo", action="append")
-    p_aud.add_argument("--models", type=Path, required=True)
-    p_aud.add_argument("--limit", type=int, default=10, help="Maximum pending tasks to audit per project")
-    p_aud.add_argument("--state-dir", type=Path)
-    p_aud.add_argument("--execution", type=Path)
 
     p_spr = sub.add_parser("sprint", help="Inspect or refill active sprints on sprint-enabled boards")
     p_spr.add_argument("action", choices=("status", "refill"))
@@ -1520,34 +1471,6 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
-        if args.command == "audit":
-            if not profiles or poller is None:
-                parser.error("provide --profile or --profiles-dir")
-            if optional_router is None:
-                parser.error("--models is required for audit")
-            AuthorExecutor(optional_router.catalog.network).preflight()
-            explorer = RepoExplorer(optional_router)
-            auditor = TicketAuditor(optional_router)
-            results: list[dict[str, Any]] = []
-            for profile in profiles:
-                adapter = unique_trackers[profile.tracker.board_id]
-                pending_tasks = order_tasks_fresh_first(adapter.list_pending(), profile.backlog.stale_after_days)
-                for candidate in pending_tasks[: max(1, args.limit)]:
-                    hydrated = adapter.get_task(candidate.key)
-                    report = auditor.audit_dry_run(profile, hydrated, run_id=str(uuid4()), explorer=explorer)
-                    results.append(
-                        {
-                            "project_id": profile.id,
-                            "task_key": hydrated.key,
-                            "task_type": hydrated.task_type,
-                            "created_at": hydrated.created_at,
-                            "is_backlog": is_task_stale(hydrated, profile.backlog.stale_after_days),
-                            **report.to_dict(),
-                        }
-                    )
-            print(json.dumps({"ok": True, "dry_run": True, "audited": len(results), "results": results}, ensure_ascii=False, indent=2))
-            return 0
-
         if args.command == "sprint":
             if not profiles:
                 parser.error("provide --profile or --profiles-dir")
@@ -1610,7 +1533,12 @@ def main(argv: list[str] | None = None) -> int:
                 self_prof = next((p for p in profiles if p.mode == "self_repair"), None)
                 diag_tier = ""
                 if self_prof is not None:
-                    for cand in (self_prof.models.triage, self_prof.models.low):
+                    for cand in (
+                        self_prof.models.fast,
+                        optional_router.catalog.defaults.fast,
+                        self_prof.models.worker,
+                        optional_router.catalog.defaults.worker,
+                    ):
                         if cand and cand in optional_router.catalog.tiers:
                             diag_tier = cand
                             break

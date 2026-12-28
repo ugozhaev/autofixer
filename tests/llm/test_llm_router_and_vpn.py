@@ -12,10 +12,10 @@ from autofixer.observability.store import StateStore
 
 
 class TestLlmRouterAndVpn(unittest.TestCase):
-    def test_catalog_loads_example_and_escalates_tiers_with_separate_reviewer(self):
+    def test_catalog_loads_example_and_selects_worker_and_separate_reviewer(self):
         root = Path(__file__).resolve().parents[2]
         catalog = ModelCatalog.load(root / "examples/models.toml")
-        policy = ModelPolicy(low="fast-default", medium="balanced-default", high="strong-default", reviewer="strong-reviewer", escalation=True)
+        policy = ModelPolicy(worker="strong-default", reviewer="strong-reviewer", fast="fast-default")
         seen_models: list[str] = []
 
         def factory(tier):
@@ -27,15 +27,13 @@ class TestLlmRouterAndVpn(unittest.TestCase):
             try:
                 budgets = BudgetManager(store)
                 router = ModelRouter(catalog, factory, budgets=budgets)
-                t1 = router.select_executor_tier(policy, "low", attempt=1)
-                t2 = router.select_executor_tier(policy, "low", attempt=2)
-                t3 = router.select_executor_tier(policy, "low", attempt=3)
+                t1 = router.select_worker_tier(policy)
                 rev = router.select_reviewer_tier(policy)
+                fast = router.select_triage_tier(policy)
 
-                self.assertEqual(t1.name, "fast-default")
-                self.assertEqual(t2.name, "balanced-default")
-                self.assertEqual(t3.name, "strong-default")
+                self.assertEqual(t1.name, "strong-default")
                 self.assertEqual(rev.name, "strong-reviewer")
+                self.assertEqual(fast.name, "fast-default")
                 self.assertNotEqual(t1.model, rev.model)
 
                 schema = {"type": "object", "required": ["ok"], "additionalProperties": False, "properties": {"ok": {"type": "boolean"}}}
@@ -386,7 +384,7 @@ class TestLlmRouterAndVpn(unittest.TestCase):
                     )
                 },
                 models=ModelPolicy(
-                    low="m1", medium="m1", high="m1", reviewer="rev1", reviewer_fallback=("rev2",), triage="m1"
+                    worker="m1", reviewer="rev1", reviewer_fallback=("rev2",), fast="m1"
                 ),
                 mcp_servers=(McpServerConfig(name="srv", url="https://example.org/mcp", allowed_tools=("read_only",)),),
             )
@@ -492,12 +490,9 @@ path = "{repo_dir}"
 edit_paths = ["src/**"]
 
 [models]
-planner = "agy-main"
-low = "ds-shared"
-medium = "ds-custom"
-high = "agy-main"
+worker = "agy-main"
 reviewer = "ds-custom"
-triage = "ds-shared"
+fast = "ds-shared"
 
 [models.auth_paths]
 agy = "agy-proj-b"
@@ -510,17 +505,15 @@ ds-custom = "{proj_key}"
 
             router = ModelRouter(catalog, lambda tier: FakeProvider(lambda p, s: {"ok": True}, model=tier.model))
             # No override -> global default (empty auth_path)
-            self.assertEqual(router.select_executor_tier(profile.models, "low", 1).auth_path, "")
+            self.assertEqual(router.select_triage_tier(profile.models).auth_path, "")
             # Project tier override beats catalog tier auth_path
-            self.assertEqual(router.select_executor_tier(profile.models, "medium", 1).auth_path, str(proj_key))
             self.assertEqual(router.select_reviewer_tier(profile.models).auth_path, str(proj_key))
-            # Project provider override applies to planner & executor agy tier
-            self.assertEqual(router.select_planner_tier(profile.models).auth_path, str(agy_dir))
-            self.assertEqual(router.select_executor_tier(profile.models, "high", 1).auth_path, str(agy_dir))
+            # Project provider override applies to worker agy tier
+            self.assertEqual(router.select_worker_tier(profile.models).auth_path, str(agy_dir))
             # Without project override, catalog tier auth_path is preserved
-            plain_policy = ModelPolicy(low="ds-shared", medium="ds-custom", high="agy-main", reviewer="ds-custom")
-            self.assertEqual(router.select_executor_tier(plain_policy, "medium", 1).auth_path, str(tier_key))
-            self.assertEqual(router.select_executor_tier(plain_policy, "low", 1).auth_path, "")
+            plain_policy = ModelPolicy(worker="ds-custom", reviewer="ds-custom", fast="ds-shared")
+            self.assertEqual(router.select_worker_tier(plain_policy).auth_path, str(tier_key))
+            self.assertEqual(router.select_triage_tier(plain_policy).auth_path, "")
 
             # ContainerLLMProvider forwards auth_file into AuthorExecutor mounts (file, agy dir, None, symlink rejection)
             seen_cmds: list[list[str]] = []
@@ -576,7 +569,7 @@ ds-custom = "{proj_key}"
                     "properties": {"ok": {"type": "boolean"}},
                 }
                 val = router.invoke_triage(
-                    policy=ModelPolicy(triage="fast", low="fast", medium="fast", high="fast", reviewer="fast"),
+                    policy=ModelPolicy(worker="fast", reviewer="fast", fast="fast"),
                     project_id="proj-a",
                     run_id="r-dur-1",
                     budget_policy=BudgetPolicy(),
@@ -688,7 +681,7 @@ model = "m-fast"
                 id="demo",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
                 repos={"app": RepoConfig(alias="app", path=repo, base="main", edit_paths=("src/**",))},
-                models=ModelPolicy(worker="w1", reviewer="w1", fast="f1", agentic_executor=True),
+                models=ModelPolicy(worker="w1", reviewer="w1", fast="f1"),
             )
             cat = ModelCatalog(
                 network=NetworkConfig(),
@@ -725,7 +718,6 @@ model = "m-fast"
                     workspace=ws,
                     run_id="r1",
                     task=Task(board_id="b1", key="T-1", version=1, title="Fix x", description="Set x=2", status="IN PROGRESS"),
-                    complexity="low",
                     attempt=1,
                 )
                 self.assertEqual(patch.files_by_repo["app"]["src/app.py"], "x = 2\n")

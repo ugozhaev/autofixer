@@ -487,7 +487,7 @@ class TestControlApi(unittest.TestCase):
                         delivery=DeliveryPolicy(mode="local_only"),
                     )
                 },
-                models=ModelPolicy(triage="fast", low="fast", medium="fast", high="fast", reviewer="fast"),
+                models=ModelPolicy(worker="fast", reviewer="fast", fast="fast"),
                 budgets=BudgetPolicy(daily_cost_usd=5.0, daily_tokens=500_000, max_cost_usd_per_task=2.0, max_tokens_per_task=100_000),
             )
 
@@ -1287,7 +1287,7 @@ class TestControlApi(unittest.TestCase):
                 id="proj-u",
                 repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
                 tracker=TrackerConfig(board_id="b-u", type="vibe", project="PRJ", todo="TO DO", progress="IN PROGRESS"),
-                models=ModelPolicy(triage="cheap", low="cheap", medium="cheap", high="cheap", reviewer="cheap"),
+                models=ModelPolicy(worker="cheap", reviewer="cheap", fast="cheap"),
                 budgets=BudgetPolicy(),
             )
             tracker = InMemoryTracker(prof.tracker)
@@ -1759,7 +1759,7 @@ class TestControlApi(unittest.TestCase):
             (repo_b / "README.md").write_text("# Auth\nLogin and OAuth tokens.", encoding="utf-8")
             store = StateStore(root / "state.db")
 
-            mp = ModelPolicy(low="fast", medium="fast", high="fast", reviewer="fast", triage="fast")
+            mp = ModelPolicy(worker="fast", reviewer="fast", fast="fast")
             p_a = ProjectProfile(
                 id="proj-a",
                 repos={"app": RepoConfig(alias="app", path=repo_a, edit_paths=("**",))},

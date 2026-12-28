@@ -6,10 +6,10 @@ mode = "standard"
 max_concurrency = 2
 
 [project.autonomy]
-auto_bugfix = true
-approve_features = true
-approve_ambiguous_triage = true
-approve_monitors = true
+auto_merge = "all"
+require_human_merge_paths = ["**/migrations/**", "**/auth/**"]
+report_language = "en"
+auto_mcp_readonly = true
 
 [tracker]
 board_id = "shared-board"
@@ -21,6 +21,7 @@ todo = "todo"
 progress = "in-progress"
 review = "code-review"
 rework = "rework"
+done = "done"
 poll_interval_s = 60
 
 [repos.api]
@@ -68,12 +69,6 @@ candidate_image = "python:3.13-bookworm"
 kind = "docker"
 
 [models]
-low = "fast-default"
-medium = "balanced-default"
-high = "strong-default"
-reviewer = "strong-reviewer"
-triage = "fast-default"
-escalation = true
 max_attempts = 3
 
 [budgets]

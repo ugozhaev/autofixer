@@ -64,7 +64,7 @@ class MonitorIntakePipeline:
                 break
 
             draft = self.formalizer.from_error_event(profile, ev)
-            if config.intake_mode == "auto" and not profile.autonomy.approve_monitors:
+            if config.intake_mode == "auto":
                 task = tracker.create_task(
                     title=draft.title,
                     description=draft.description,

@@ -6,10 +6,10 @@ mode = "standard"
 max_concurrency = 1
 
 [project.autonomy]
-auto_bugfix = true
-approve_features = true
-approve_ambiguous_triage = true
-approve_monitors = false
+auto_merge = "off"
+require_human_merge_paths = ["**/migrations/**", "**/auth/**", "**/billing/**"]
+report_language = "en"
+auto_mcp_readonly = true
 
 [tracker]
 board_id = "github-main"
@@ -21,7 +21,7 @@ todo = "open"
 progress = "in-progress"
 review = "in-review"
 rework = "needs-rework"
-approval = "needs-approval"
+done = "closed"
 poll_interval_s = 60
 
 [repos.app]
@@ -42,12 +42,6 @@ mode = "local_only"
 kind = "docker"
 
 [models]
-low = "fast-default"
-medium = "balanced-default"
-high = "strong-default"
-reviewer = "strong-reviewer"
-triage = "fast-default"
-escalation = true
 max_attempts = 3
 
 [budgets]
@@ -57,12 +51,8 @@ daily_tokens = 1000000
 daily_cost_usd = 20.0
 
 [backlog]
-audit_required = true
 stale_after_days = 14
-daily_backlog_limit = 3
-daily_backlog_cost_usd = 5.0
 skip_task_types = ["Epic"]
-risk_paths = ["**/migrations/**", "**/auth/**", "**/billing/**", "**/infra/**"]
 
 [sprint]
 use_active_sprint = false

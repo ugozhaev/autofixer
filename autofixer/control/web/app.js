@@ -1240,8 +1240,7 @@
   }
 
   function formatAutoMergeLabel(mode) {
-    if (mode === "all") return "авто-мердж: всё";
-    if (mode === "low_risk") return "авто-мердж: простой";
+    if (mode === "all") return "авто-мердж";
     return "";
   }
 

@@ -181,12 +181,10 @@ edit_paths = ["src/**"]
 
     def test_backlog_policy_defaults_and_validation(self):
         single = load_profile(Path(__file__).resolve().parents[2] / "examples/profile.single-repo.toml")
-        self.assertTrue(single.backlog.audit_required)
         self.assertEqual(single.backlog.stale_after_days, 14)
-        self.assertEqual(single.backlog.daily_backlog_limit, 3)
         self.assertIn("Epic", single.backlog.skip_task_types)
-        self.assertIn("**/migrations/**", single.backlog.risk_paths)
-        self.assertEqual(single.tracker.approval, "needs-approval")
+        self.assertIn("**/migrations/**", single.autonomy.require_human_merge_paths)
+        self.assertEqual(single.tracker.done, "closed")
 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "bad.toml"
@@ -263,16 +261,15 @@ edit_paths = ["src/**"]
             )
             prof = load_profile(p_default)
             self.assertEqual(prof.autonomy.auto_merge, "off")
-            self.assertFalse(prof.autonomy.sanitize_tickets)
-            self.assertTrue(prof.autonomy.skip_intermediate_approvals)
-            self.assertFalse(prof.models.investigate_first)
-            self.assertFalse(prof.models.plan_review)
+            self.assertFalse(prof.autonomy.auto_mcp_readonly)
+            self.assertEqual(prof.models.worker, "")
+            self.assertEqual(prof.models.reviewer, "")
+            self.assertEqual(prof.models.fast, "")
 
             p_full = prof_dir / "full.toml"
             p_full.write_text(
                 f'schema_version = 1\n[project]\nid = "pfull"\n[project.autonomy]\nauto_merge = "all"\n'
-                f'auto_merge_max_files = 6\nauto_merge_max_lines = 400\nrequire_human_merge_paths = ["migrations/**"]\n'
-                f'allow_auto_merge_self_repair = true\nsanitize_tickets = false\n'
+                f'require_human_merge_paths = ["migrations/**"]\n'
                 f'[tracker]\nboard_id = "b2"\ntype = "memory"\n'
                 f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n'
                 f'[models]\nworker = "strong-worker"\nfast = "fast-default"\n',
@@ -281,7 +278,6 @@ edit_paths = ["src/**"]
             prof_full = load_profile(p_full)
             self.assertEqual(prof_full.autonomy.auto_merge, "all")
             self.assertEqual(prof_full.autonomy.require_human_merge_paths, ("migrations/**",))
-            self.assertTrue(prof_full.autonomy.allow_auto_merge_self_repair)
             self.assertEqual(prof_full.models.worker, "strong-worker")
             self.assertEqual(prof_full.models.fast, "fast-default")
 

@@ -418,9 +418,9 @@ class ControlService:
                 self.router.effective_models_for_project(p.id, p.models)
                 if self.router is not None and hasattr(self.router, "effective_models_for_project")
                 else {
-                    "worker": p.models.worker or p.models.medium,
+                    "worker": p.models.worker,
                     "reviewer": p.models.reviewer,
-                    "fast": p.models.fast or p.models.triage,
+                    "fast": p.models.fast,
                     "override": self.store.get_model_override(p.id),
                 }
             ),
@@ -481,12 +481,12 @@ class ControlService:
                 projects_map[pid] = self.router.effective_models_for_project(pid, prof.models)
             else:
                 projects_map[pid] = {
-                    "worker": prof.models.worker or prof.models.medium,
-                    "worker_model": prof.models.worker or prof.models.medium,
+                    "worker": prof.models.worker,
+                    "worker_model": prof.models.worker,
                     "reviewer": prof.models.reviewer,
                     "reviewer_model": prof.models.reviewer,
-                    "fast": prof.models.fast or prof.models.triage,
-                    "fast_model": prof.models.fast or prof.models.triage,
+                    "fast": prof.models.fast,
+                    "fast_model": prof.models.fast,
                     "override": overrides["projects"].get(pid, {}),
                 }
         return {

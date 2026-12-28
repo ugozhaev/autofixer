@@ -233,7 +233,7 @@ class TestWebAndMcp(unittest.TestCase):
                 id="p1",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
                 repos={"app": RepoConfig(alias="app", path=Path(tmp), edit_paths=("src/**",))},
-                models=ModelPolicy(explicit_fields=()),
+                models=ModelPolicy(),
             )
             service = ControlService(
                 store=store,

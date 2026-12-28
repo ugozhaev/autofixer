@@ -117,18 +117,15 @@ class TestLeaseAndBudgets(unittest.TestCase):
                 ordered = order_tasks_fresh_first([old_t, fresh_t], 14, now=now)
                 self.assertEqual([t.key for t in ordered], ["NEW-1", "OLD-1"])
 
-                bpol = BacklogPolicy(stale_after_days=14, daily_backlog_limit=2, daily_backlog_cost_usd=3.0)
-                self.assertTrue(mgr.is_backlog_quota_available("p1", bpol))
+                bpol = BacklogPolicy(stale_after_days=14, skip_task_types=("Epic",))
+                self.assertEqual(bpol.stale_after_days, 14)
                 store.upsert_run(
                     run_id="r-b1", project_id="p1", board_id="b", task_key="OLD-1", task_version=1,
-                    status="already_done", cost_usd=1.0, is_backlog=True,
-                )
-                self.assertTrue(mgr.is_backlog_quota_available("p1", bpol))
-                store.upsert_run(
-                    run_id="r-b2", project_id="p1", board_id="b", task_key="OLD-2", task_version=1,
                     status="published", cost_usd=1.0, is_backlog=True,
                 )
-                self.assertFalse(mgr.is_backlog_quota_available("p1", bpol))
+                row = store.get_run("r-b1")
+                self.assertIsNotNone(row)
+                self.assertTrue(row["is_backlog"])
             finally:
                 store.close()
 

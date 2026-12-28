@@ -920,7 +920,7 @@ class TestSupervisor(unittest.TestCase):
                     id="app",
                     repos={"svc": RepoConfig(alias="svc", path=root, edit_paths=("src/**",))},
                     tracker=tr_cfg,
-                    autonomy=AutonomyPolicy(skip_intermediate_approvals=True),
+                    autonomy=AutonomyPolicy(),
                 )
                 store.create_approval(
                     "triage-b-app-APP-807",

@@ -6,11 +6,6 @@ import unittest
 import urllib.error
 import urllib.request
 
-from autofixer.core.budgets import BudgetManager
-from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
-from autofixer.llm.executor import NetworkConfig
-from autofixer.llm.providers import FakeProvider
-from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
 from autofixer.messengers.telegram_mcp import (
     AllowedTelegramChat,
     ChatMessageRecord,
@@ -19,8 +14,6 @@ from autofixer.messengers.telegram_mcp import (
     load_telegram_mcp_config,
 )
 from autofixer.observability.store import StateStore, extract_chat_message_refs
-from autofixer.vcs.workspace import git_run, open_multi_repo_workspace
-from autofixer.workflows.auditor import TicketAuditor
 
 
 class _FakeTelegramBackend:
@@ -264,52 +257,10 @@ class TestTelegramMcpAndChatThreads(unittest.TestCase):
                     prune=False,
                 )
                 # Reference the reply #48197 -> must walk UP to #48196 and keep full untruncated text
-                ctx = store.list_task_chat_context("p1", "THP-771", referenced_message_ids=("48197",))
+                ctx = store.list_task_chat_context("p1", "DEMO-771", referenced_message_ids=("48197",))
                 mids = [m["message_id"] for m in ctx["thread_replies"]]
                 self.assertEqual(mids, ["48196", "48197"])
                 self.assertIn("КОНЕЦ_СООБЩЕНИЯ_48196", ctx["thread_replies"][0]["text"])
-
-                # TicketAuditor passes chat_updates into prompt body
-                repo = root / "app"
-                repo.mkdir()
-                git_run(repo, "init", "-b", "main")
-                (repo / "src").mkdir()
-                (repo / "src/a.py").write_text("x = 1\n", encoding="utf-8")
-                git_run(repo, "add", "-A")
-                git_run(repo, "commit", "-m", "init")
-                profile = ProjectProfile(
-                    id="p1",
-                    repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("src/**",))},
-                    tracker=TrackerConfig(board_id="b1", type="memory"),
-                    models=ModelPolicy(triage="fast-default"),
-                )
-                seen_bodies: list[dict] = []
-
-                def _fake_audit(prompt, _schema):
-                    body = json.loads(prompt.split("\nDATA\n", 1)[1])
-                    seen_bodies.append(body)
-                    return {
-                        "context": body["context"],
-                        "status": "already_done",
-                        "confidence": 0.95,
-                        "rationale": "Confirmed via chat thread",
-                        "evidence_commits": [],
-                        "evidence_paths": [],
-                        "remaining_scope": "",
-                        "recommended_complexity": "low",
-                    }
-
-                catalog = ModelCatalog(
-                    tiers={"fast-default": TierSpec(name="fast-default", provider="codex", model="m-fast")},
-                    network=NetworkConfig(mode="direct"),
-                )
-                router = ModelRouter(catalog, lambda _t: FakeProvider(_fake_audit), budgets=BudgetManager(store))
-                auditor = TicketAuditor(router)
-                task = Task(board_id="b1", key="THP-771", version=1, title="Bug #48197", description="Check #48197", status="TO DO")
-                with open_multi_repo_workspace(profile, task.key, task.version) as ws:
-                    rep = auditor.audit(profile, task, ws, ws.files_by_repo(), run_id="r1", chat_updates=ctx)
-                self.assertEqual(rep.verdict.status, "already_done")
-                self.assertEqual(len(seen_bodies[0]["chat_updates"]["thread_replies"]), 2)
             finally:
                 store.close()
 

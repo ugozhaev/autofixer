@@ -254,7 +254,7 @@ class SupervisorEngine:
                     task_version=run["task_version"],
                 )
 
-        # 1b. Auto-resolve stale intermediate approvals when project has skip_intermediate_approvals enabled.
+        # 1b. Auto-resolve any leftover legacy intermediate approvals from earlier runs.
         _AUTO_CLEAR_APPROVAL_KINDS = frozenset(
             {"triage_confirm", "audit_confirm", "feature_plan", "plan_review_rejected"}
         )
@@ -265,7 +265,7 @@ class SupervisorEngine:
                     continue
                 pid = str(ap.get("project_id") or "")
                 prof = self.profiles.get(pid)
-                if prof is None or not prof.autonomy.skip_intermediate_approvals:
+                if prof is None:
                     continue
                 payload = ap.get("payload") or {}
                 tk = str(payload.get("task_key") or "").strip()
@@ -280,7 +280,7 @@ class SupervisorEngine:
                     self.store.decide_approval(
                         ap["approval_id"],
                         "approved",
-                        "supervisor:skip_intermediate_approvals",
+                        "supervisor:auto_clear_legacy_approval",
                     )
                     ap_run = self.store.get_run(ap["run_id"])
                     if ap_run is not None and ap_run.get("status") == "awaiting_approval":
@@ -293,7 +293,7 @@ class SupervisorEngine:
                             work_type=ap_run["work_type"],
                             complexity=ap_run["complexity"],
                             status="approved",
-                            summary=f"Auto-approved intermediate {kind} by supervisor (skip_intermediate_approvals)",
+                            summary=f"Auto-approved legacy intermediate {kind} by supervisor",
                             tokens_used=int(ap_run.get("tokens_used", 0)),
                             cost_usd=float(ap_run.get("cost_usd", 0.0)),
                             is_backlog=bool(ap_run.get("is_backlog", False)),
