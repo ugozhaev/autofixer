@@ -1024,6 +1024,7 @@ class ControlService:
                     "status": "queued",
                     "last_run_status": "",
                     "effective_status": "held" if is_held else "queued",
+                    "simple_status": "queued",
                     "board_status": str(bq.get("status") or ""),
                     "board_synced_at": str(bq.get("synced_at") or ""),
                     "status_group": "queued",

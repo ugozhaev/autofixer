@@ -15,9 +15,9 @@ const SHIPPED_LAYOUTS = new Set(["main", "terminals", "win98"]);
 const STATUS_BUCKETS = [
   { id: "all", label: "Все" },
   { id: "active", label: "В работе" },
-  { id: "queued", label: "Очередь" },
-  { id: "attention", label: "Действие" },
-  { id: "problem", label: "Проблемы" },
+  { id: "queued", label: "В очереди" },
+  { id: "attention", label: "На мердж" },
+  { id: "problem", label: "Ошибки" },
   { id: "done", label: "Готово" },
 ];
 
@@ -64,12 +64,15 @@ const STATUS_LABELS = {
   closed_externally: "готово",
   skipped_type: "готово",
   obsolete: "готово",
+  completed: "готово",
+  report_ready: "готово",
   done: "готово",
   failed: "ошибка",
   blocked: "ошибка",
   rejected: "ошибка",
   needs_info: "ошибка",
   needs_human: "ошибка",
+  not_reproducible: "ошибка",
   budget_exhausted: "ошибка",
 };
 
@@ -1516,12 +1519,10 @@ export default class AutofixerPanel extends View {
 
   statusBadgeText(task) {
     const eff = task.effective_status || task.status || "";
-    if (eff === "running" && task.current_stage) return `в работе: ${task.current_stage}`;
-    if (eff === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length) {
-      return task.blocked_by[0].badge || `ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`;
-    }
-    if (task.pending_approval) return "аппрув";
-    return STATUS_LABELS[eff] || eff || "-";
+    if (Boolean(task.held) || eff === "held") return "не брать";
+    const simple = task.simple_status || "";
+    if ((simple === "running" || eff === "running") && task.current_stage) return `в работе: ${task.current_stage}`;
+    return STATUS_LABELS[simple] || STATUS_LABELS[eff] || eff || "-";
   }
 
   serviceColor(t, status) {
@@ -2571,9 +2572,11 @@ export default class AutofixerPanel extends View {
               ? `${boardSrc}: ${task.board_status}`
               : `доска: ${task.board_status}`
             : boardSrc;
+          const curLabel = STATUS_LABELS[task.simple_status || ""] || STATUS_LABELS[effStatus] || effStatus;
+          const lastLabel = task.last_run_status ? (STATUS_LABELS[task.last_run_status] || task.last_run_status) : "";
           const lastNote =
-            task.last_run_status && task.last_run_status !== effStatus
-              ? `посл.: ${STATUS_LABELS[task.last_run_status] || task.last_run_status}`
+            lastLabel && lastLabel !== curLabel
+              ? `посл.: ${lastLabel}`
               : "";
           const metaLine = [task.project_id, task.work_type, attemptsStr, boardNote, lastNote, rel].filter(Boolean).join(" · ");
           const prCount = task.pr_urls ? Object.keys(task.pr_urls).length : 0;
@@ -2587,11 +2590,17 @@ export default class AutofixerPanel extends View {
               ? `Позиция в очереди: #${qPos}${qPrio ? ` (приоритет ${qPrio > 0 ? "+" : ""}${qPrio})` : ""}`
               : "";
           const canQueueCtrl = task.status_group === "queued" || isHeld;
+          const blockedHint =
+            effStatus === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length
+              ? `Ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`
+              : "";
           const previewRaw = task.pending_approval
-            ? `Аппрув (${task.pending_approval.kind}): ${task.pending_approval.human_summary || ""}`
+            ? `${task.pending_approval.human_summary || ""}`
             : isHeld && task.hold_reason
               ? `Не брать: ${task.hold_reason}`
-              : this.stripPrBlock(task.human_summary || "");
+              : blockedHint
+                ? `${blockedHint}${task.human_summary ? ` · ${this.stripPrBlock(task.human_summary)}` : ""}`
+                : this.stripPrBlock(task.human_summary || "");
           const preview = previewRaw.replace(/\s+/g, " ").trim();
           const cardId = `af-task-${task.project_id}-${task.task_key}`;
 
@@ -4078,7 +4087,27 @@ export default class AutofixerPanel extends View {
     } else if (dim === "model") {
       rows = data?.by_model || [];
     } else if (dim === "status") {
-      rows = [...(data?.by_status || [])];
+      const grouped = new Map();
+      for (const s of data?.by_status || []) {
+        const key = STATUS_LABELS[s.status] || s.status || "-";
+        const acc = grouped.get(key) || {
+          status: key,
+          runs_count: 0,
+          tasks_count: 0,
+          cost_usd: 0,
+          duration_seconds: 0,
+          share_pct: 0,
+          duration_share_pct: 0,
+        };
+        acc.runs_count += Number(s.runs_count || 0);
+        acc.tasks_count += Number(s.tasks_count || 0);
+        acc.cost_usd += Number(s.cost_usd || 0);
+        acc.duration_seconds += Number(s.duration_seconds || 0);
+        acc.share_pct += Number(s.share_pct || 0);
+        acc.duration_share_pct += Number(s.duration_share_pct || 0);
+        grouped.set(key, acc);
+      }
+      rows = [...grouped.values()];
       if (metric === "time") {
         rows.sort((a, b) => Number(b.duration_seconds || 0) - Number(a.duration_seconds || 0) || Number(b.runs_count || 0) - Number(a.runs_count || 0));
       } else {

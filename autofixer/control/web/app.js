@@ -61,12 +61,15 @@
     closed_externally: "готово",
     skipped_type: "готово",
     obsolete: "готово",
+    completed: "готово",
+    report_ready: "готово",
     done: "готово",
     failed: "ошибка",
     blocked: "ошибка",
     rejected: "ошибка",
     needs_info: "ошибка",
     needs_human: "ошибка",
+    not_reproducible: "ошибка",
     budget_exhausted: "ошибка",
   };
 
@@ -354,12 +357,10 @@
 
   function statusBadgeText(task) {
     const eff = task.effective_status || task.status || "";
-    if (eff === "running" && task.current_stage) return `в работе: ${task.current_stage}`;
-    if (eff === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length) {
-      return task.blocked_by[0].badge || `ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`;
-    }
-    if (task.pending_approval) return "аппрув";
-    return STATUS_LABELS[eff] || eff || "-";
+    if (Boolean(task.held) || eff === "held") return "не брать";
+    const simple = task.simple_status || "";
+    if ((simple === "running" || eff === "running") && task.current_stage) return `в работе: ${task.current_stage}`;
+    return STATUS_LABELS[simple] || STATUS_LABELS[eff] || eff || "-";
   }
 
   function groupDotClass(group) {
@@ -697,9 +698,11 @@
           ? `${boardSrc}: ${task.board_status}`
           : `доска: ${task.board_status}`
         : boardSrc;
+      const curLabel = STATUS_LABELS[task.simple_status || ""] || STATUS_LABELS[eff] || eff;
+      const lastLabel = task.last_run_status ? (STATUS_LABELS[task.last_run_status] || task.last_run_status) : "";
       const lastNote =
-        task.last_run_status && task.last_run_status !== eff
-          ? `посл.: ${STATUS_LABELS[task.last_run_status] || task.last_run_status}`
+        lastLabel && lastLabel !== curLabel
+          ? `посл.: ${lastLabel}`
           : "";
       const meta = [task.project_id, task.work_type, attemptsStr, boardNote, lastNote, formatRelTime(task.updated_at)]
         .filter(Boolean)
@@ -713,11 +716,17 @@
           ? `Позиция в очереди: #${qPos}${qPrio ? ` (приоритет ${qPrio > 0 ? "+" : ""}${qPrio})` : ""}`
           : "";
       const canQueueCtrl = task.status_group === "queued" || isHeld;
+      const blockedHint =
+        eff === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length
+          ? `Ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`
+          : "";
       const preview = task.pending_approval
-        ? `Аппрув (${task.pending_approval.kind}): ${task.pending_approval.human_summary || ""}`
+        ? `${task.pending_approval.human_summary || ""}`
         : isHeld && task.hold_reason
           ? `Не брать: ${task.hold_reason}`
-          : stripPrBlock(task.human_summary || "");
+          : blockedHint
+            ? `${blockedHint}${task.human_summary ? ` · ${stripPrBlock(task.human_summary)}` : ""}`
+            : stripPrBlock(task.human_summary || "");
 
       const queueBtn = (label, tip, payload, extraClass = "btn-secondary") =>
         h(
@@ -1882,7 +1891,27 @@
         };
       };
     } else if (dim === "status") {
-      items = [...(data.by_status || [])];
+      const grouped = new Map();
+      for (const s of data.by_status || []) {
+        const key = STATUS_LABELS[s.status] || s.status || "-";
+        const acc = grouped.get(key) || {
+          status: key,
+          runs_count: 0,
+          tasks_count: 0,
+          cost_usd: 0,
+          duration_seconds: 0,
+          share_pct: 0,
+          duration_share_pct: 0,
+        };
+        acc.runs_count += Number(s.runs_count || 0);
+        acc.tasks_count += Number(s.tasks_count || 0);
+        acc.cost_usd += Number(s.cost_usd || 0);
+        acc.duration_seconds += Number(s.duration_seconds || 0);
+        acc.share_pct += Number(s.share_pct || 0);
+        acc.duration_share_pct += Number(s.duration_share_pct || 0);
+        grouped.set(key, acc);
+      }
+      items = [...grouped.values()];
       if (metric === "time") {
         items.sort((a, b) => Number(b.duration_seconds || 0) - Number(a.duration_seconds || 0) || Number(b.runs_count || 0) - Number(a.runs_count || 0));
       } else {
