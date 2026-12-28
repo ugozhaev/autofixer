@@ -76,6 +76,7 @@ class SupervisorEngine:
         is_run_active_fn: Callable[[dict[str, Any]], bool] | None = None,
         hosting_factory: Callable[[str], Any] | None = None,
         runtime_deploy_hook: Callable[[str, str], dict[str, Any]] | None = None,
+        auto_runtime_deploy_hook: Callable[[], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -90,6 +91,7 @@ class SupervisorEngine:
         self.is_run_active_fn = is_run_active_fn
         self.hosting_factory = hosting_factory
         self.runtime_deploy_hook = runtime_deploy_hook
+        self.auto_runtime_deploy_hook = auto_runtime_deploy_hook
 
     def _invoke_intake(
         self,
@@ -160,6 +162,30 @@ class SupervisorEngine:
         # 0. Replay queued outbound tracker ops once boards are reachable again.
         if apply and self.trackers_by_board:
             report["outbox"] = flush_tracker_outbox(self.store, self.trackers_by_board, journal=self.journal)
+
+        # 0b. Opt-in periodic remote branch auto-sync for clean runtime checkout.
+        auto_sync_result: dict[str, Any] | None = None
+        if apply and self.auto_runtime_deploy_hook is not None:
+            try:
+                raw_auto = self.auto_runtime_deploy_hook()
+                auto_res = dict(raw_auto) if isinstance(raw_auto, dict) else {"ok": bool(raw_auto)}
+            except Exception as exc:
+                auto_res = {"ok": False, "status": "failed", "error": redact_text(str(exc))[:300]}
+            auto_sync_result = auto_res
+            if auto_res.get("ok"):
+                if auto_res.get("status") in ("deployed", "scheduled_restart") or auto_res.get("synced_files"):
+                    report["runtime_deploy"].append({"project_id": "autofixer-self", "task_key": "auto_sync", **auto_res})
+            else:
+                report["runtime_deploy"].append({"project_id": "autofixer-self", "task_key": "auto_sync", **auto_res})
+                err_txt = str(auto_res.get("error") or auto_res.get("status") or "runtime auto-sync failed")
+                report["errors"].append(f"runtime_auto_sync: {redact_text(err_txt)[:240]}")
+                sha_key = str(auto_res.get("target_sha") or "head")[:12]
+                alert_msg = (
+                    f"[Autofixer] Автообновление runtime с удалённой ветки не удалось "
+                    f"(status={auto_res.get('status') or 'failed'}): {redact_text(err_txt)[:220]}."
+                )
+                if self._notify_once(f"supervisor:runtime_auto_sync_failed:{sha_key}", alert_msg, apply=apply):
+                    report["notifications"].append(alert_msg)
 
         # 1. Recover dead/abandoned running runs using real liveness (lease lock) + latest event activity.
         cutoff_stale = now - timedelta(minutes=stale_run_minutes)
@@ -350,6 +376,13 @@ class SupervisorEngine:
             pair = (sr_pid, sr_key)
             if pair in sr_deploy_results:
                 return sr_deploy_results[pair]
+            if auto_sync_result is not None and auto_sync_result.get("ok") and auto_sync_result.get("status") in (
+                "deployed",
+                "up_to_date",
+                "scheduled_restart",
+            ):
+                sr_deploy_results[pair] = auto_sync_result
+                return auto_sync_result
             if self.runtime_deploy_hook is None:
                 res = {"ok": True, "status": "disabled"}
                 sr_deploy_results[pair] = res

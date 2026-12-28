@@ -764,6 +764,58 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_supervisor_periodic_auto_sync_deploys_and_dedups_failure_alerts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                alerts: list[str] = []
+                calls: list[int] = []
+                next_result: list[dict] = [{"ok": True, "status": "up_to_date", "synced_files": []}]
+
+                def _auto_hook() -> dict:
+                    calls.append(1)
+                    return dict(next_result[0])
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[],
+                    trackers_by_board={},
+                    notify_fn=alerts.append,
+                    auto_runtime_deploy_hook=_auto_hook,
+                )
+
+                # Dry sweep (apply=False) does not invoke auto-sync
+                sup.sweep(apply=False)
+                self.assertEqual(calls, [])
+
+                # Up-to-date live sweep runs hook once and stays quiet in report
+                rep_up = sup.sweep(apply=True)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(rep_up["runtime_deploy"], [])
+
+                # Deployed live sweep records deploy entry in report
+                next_result[0] = {"ok": True, "status": "deployed", "target_sha": "abc123456789", "synced_files": ["/ext/main.js"]}
+                rep_dep = sup.sweep(apply=True)
+                self.assertEqual(len(rep_dep["runtime_deploy"]), 1)
+                self.assertEqual(rep_dep["runtime_deploy"][0]["task_key"], "auto_sync")
+                self.assertEqual(rep_dep["runtime_deploy"][0]["status"], "deployed")
+
+                # Failure alerts once per target_sha without crashing sweep
+                next_result[0] = {"ok": False, "status": "failed", "target_sha": "deadbeef1234", "error": "merge failed"}
+                rep_f1 = sup.sweep(apply=True)
+                rep_f2 = sup.sweep(apply=True)
+                self.assertEqual(len(rep_f1["errors"]), 1)
+                self.assertEqual(len(rep_f2["errors"]), 1)
+                self.assertEqual(len(alerts), 1)
+                self.assertIn("Автообновление runtime", alerts[0])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1625,6 +1625,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if deploy_cfg.enabled
                 else None,
+                auto_runtime_deploy_hook=(
+                    lambda: _runtime_deploy_call(
+                        dry_run=False,
+                        actor="supervisor",
+                        trigger="supervisor_auto_sync",
+                        caller_unit="",
+                    )
+                )
+                if (deploy_cfg.enabled and deploy_cfg.auto_sync_branch)
+                else None,
             )
             res = sup.sweep(
                 apply=bool(args.apply),

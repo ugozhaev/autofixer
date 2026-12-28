@@ -7,6 +7,23 @@ global_max_concurrency = 4
 global_daily_tokens = 5000000
 global_daily_cost_usd = 100.0
 
+# Optional dedicated clean runtime checkout auto-updater (opt-in; disabled by default)
+# [runtime.deploy]
+# enabled = false
+# auto_sync_branch = false     # When true, supervisor sweeps fast-forward tracked remote/branch automatically
+# runtime_dir = "~/.local/share/autofixer/runtime"
+# remote = "origin"
+# branch = "main"
+# services = ["autofixer-control.service", "autofixer-telegram.service"]
+# self_service = "autofixer-control.service"
+# health_url = "http://127.0.0.1:8420/openapi.json"
+# health_timeout_s = 25
+# restart_delay_s = 1
+# rollback_on_failure = true
+# sync_files = [
+#   { src = "clients/herdr-mod/main.js", dst = "~/.config/herdr-app/mods/autofixer-panel/main.js" },
+# ]
+
 [control]
 host = "127.0.0.1"
 port = 8420

@@ -5,6 +5,7 @@ import unittest
 
 from autofixer.core.runtime_deploy import (
     RuntimeDeployConfig,
+    SyncFileSpec,
     deploy_runtime_update,
     finish_deferred_restart,
     get_runtime_deploy_status,
@@ -58,12 +59,35 @@ class TestRuntimeDeploy(unittest.TestCase):
     def test_load_config_validation_and_disabled_default(self):
         cfg = load_runtime_deploy_config({})
         self.assertFalse(cfg.enabled)
+        self.assertFalse(cfg.auto_sync_branch)
+        self.assertEqual(cfg.sync_files, ())
         with self.assertRaises(ValueError):
             load_runtime_deploy_config({"runtime": {"deploy": {"services": ["bad;rm -rf /"]}}})
         with self.assertRaises(ValueError):
             load_runtime_deploy_config({"runtime": {"deploy": {"branch": "../main"}}})
         with self.assertRaises(ValueError):
             load_runtime_deploy_config({"runtime": {"deploy": {"health_url": "file:///etc/passwd"}}})
+        with self.assertRaises(ValueError):
+            load_runtime_deploy_config({"runtime": {"deploy": {"sync_files": [{"src": "../escape.js", "dst": "/tmp/x.js"}]}}})
+        with self.assertRaises(ValueError):
+            load_runtime_deploy_config({"runtime": {"deploy": {"sync_files": [{"src": "/abs/file.js", "dst": "/tmp/x.js"}]}}})
+        with self.assertRaises(ValueError):
+            load_runtime_deploy_config({"runtime": {"deploy": {"sync_files": [{"src": "clients/a.js", "dst": "/tmp/dir/"}]}}})
+
+        ok_cfg = load_runtime_deploy_config(
+            {
+                "runtime": {
+                    "deploy": {
+                        "enabled": True,
+                        "auto_sync_branch": True,
+                        "sync_files": [{"src": "clients/mod/main.js", "dst": "/tmp/mod/main.js"}],
+                    }
+                }
+            }
+        )
+        self.assertTrue(ok_cfg.auto_sync_branch)
+        self.assertEqual(len(ok_cfg.sync_files), 1)
+        self.assertEqual(ok_cfg.sync_files[0].src, "clients/mod/main.js")
 
     def test_dry_run_up_to_date_fast_forward_and_detached_self_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -249,6 +273,96 @@ class TestRuntimeDeploy(unittest.TestCase):
                 self.assertEqual(len(restarts), 2)  # initial restart + rollback restart
                 self.assertEqual(store.get_flag("runtime_deploy:last_status"), "rolled_back")
                 self.assertEqual(store.get_flag("runtime_deploy:last_sha"), sha1)
+            finally:
+                store.close()
+
+    def test_sync_files_atomic_copy_up_to_date_drift_rollback_and_safety_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, seed, runtime, _sha1 = _init_git_pair(root)
+            sha_v1 = _push_commit(seed, "clients/panel/main.js", "// v1\n", "add mod v1")
+            git_run(runtime, "pull", "--ff-only", "origin", "main")
+            self.assertEqual(git_run(runtime, "rev-parse", "HEAD").decode().strip(), sha_v1)
+
+            state_dir = root / "state"
+            store = StateStore(state_dir / "state.db")
+            ext_dst = root / "external-mods" / "main.js"
+            try:
+                journal = EventJournal(store, component="control")
+
+                def _fake_cmd(argv, *, cwd=None, env=None, timeout=30):
+                    if argv[0] == "systemctl":
+                        return subprocess.CompletedProcess(argv, 0, "active\n", "")
+                    return subprocess.run(argv, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, check=False, timeout=timeout)
+
+                # 1) dst inside runtime_dir is rejected before any mutation
+                bad_dst_cfg = RuntimeDeployConfig(
+                    enabled=True,
+                    runtime_dir=runtime,
+                    sync_files=(SyncFileSpec(src="clients/panel/main.js", dst=runtime / "copy.js"),),
+                )
+                r_bad = deploy_runtime_update(bad_dst_cfg, store=store, journal=journal, state_dir=state_dir, run_cmd=_fake_cmd)
+                self.assertFalse(r_bad.ok)
+                self.assertIn("outside runtime_dir", r_bad.error)
+
+                # 2) Valid sync_files repairs missing dst even on up_to_date, and second run is no-op
+                cfg = RuntimeDeployConfig(
+                    enabled=True,
+                    auto_sync_branch=True,
+                    runtime_dir=runtime,
+                    services=("autofixer-control.service",),
+                    health_url="http://127.0.0.1:8420/openapi.json",
+                    health_timeout_s=1,
+                    restart_delay_s=0.0,
+                    rollback_on_failure=True,
+                    sync_files=(SyncFileSpec(src="clients/panel/main.js", dst=ext_dst),),
+                )
+                r_up1 = deploy_runtime_update(cfg, store=store, journal=journal, state_dir=state_dir, run_cmd=_fake_cmd)
+                self.assertTrue(r_up1.ok)
+                self.assertEqual(r_up1.status, "up_to_date")
+                self.assertEqual(r_up1.synced_files, (str(ext_dst.resolve()),))
+                self.assertEqual(ext_dst.read_text(encoding="utf-8"), "// v1\n")
+
+                r_up2 = deploy_runtime_update(cfg, store=store, journal=journal, state_dir=state_dir, run_cmd=_fake_cmd)
+                self.assertTrue(r_up2.ok)
+                self.assertEqual(r_up2.synced_files, ())
+
+                # 3) Push v2 and deploy -> dst updates to v2
+                sha_v2 = _push_commit(seed, "clients/panel/main.js", "// v2\n", "update mod v2")
+                r_v2 = deploy_runtime_update(
+                    cfg,
+                    store=store,
+                    journal=journal,
+                    state_dir=state_dir,
+                    run_cmd=_fake_cmd,
+                    health_probe=lambda _url: True,
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(r_v2.ok)
+                self.assertEqual(r_v2.status, "deployed")
+                self.assertEqual(r_v2.target_sha, sha_v2)
+                self.assertEqual(r_v2.synced_files, (str(ext_dst.resolve()),))
+                self.assertEqual(ext_dst.read_text(encoding="utf-8"), "// v2\n")
+
+                # 4) Push v3 that fails health check -> rollback restores runtime AND ext_dst back to v2
+                _push_commit(seed, "clients/panel/main.js", "// v3-bad\n", "update mod v3")
+                r_rb = deploy_runtime_update(
+                    cfg,
+                    store=store,
+                    journal=journal,
+                    state_dir=state_dir,
+                    run_cmd=_fake_cmd,
+                    health_probe=lambda _url: False,
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertFalse(r_rb.ok)
+                self.assertEqual(r_rb.status, "rolled_back")
+                self.assertEqual(git_run(runtime, "rev-parse", "HEAD").decode().strip(), sha_v2)
+                self.assertEqual(ext_dst.read_text(encoding="utf-8"), "// v2\n")
+
+                st = get_runtime_deploy_status(cfg, store)
+                self.assertTrue(st["auto_sync_branch"])
+                self.assertEqual(st["sync_files_count"], 1)
             finally:
                 store.close()
 

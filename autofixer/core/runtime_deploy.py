@@ -31,6 +31,12 @@ _SMOKE_IMPORT_CODE = (
 
 
 @dataclass(frozen=True)
+class SyncFileSpec:
+    src: str
+    dst: Path
+
+
+@dataclass(frozen=True)
 class RuntimeDeployConfig:
     enabled: bool = False
     runtime_dir: Path | None = None
@@ -42,6 +48,8 @@ class RuntimeDeployConfig:
     health_timeout_s: int = 25
     restart_delay_s: float = 1.0
     rollback_on_failure: bool = True
+    auto_sync_branch: bool = False
+    sync_files: tuple[SyncFileSpec, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +63,7 @@ class DeployResult:
     rolled_back: bool = False
     restarted_services: tuple[str, ...] = ()
     deferred_services: tuple[str, ...] = ()
+    synced_files: tuple[str, ...] = ()
     error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,6 +78,7 @@ class DeployResult:
             "rolled_back": self.rolled_back,
             "restarted_services": list(self.restarted_services),
             "deferred_services": list(self.deferred_services),
+            "synced_files": list(self.synced_files),
             "error": self.error,
         }
 
@@ -121,6 +131,26 @@ def load_runtime_deploy_config(exec_cfg: dict[str, Any] | None) -> RuntimeDeploy
         raise ValueError("runtime.deploy.restart_delay_s must be in 0..30")
 
     rollback_on_failure = bool(raw.get("rollback_on_failure", True))
+    auto_sync_branch = bool(raw.get("auto_sync_branch", False))
+
+    raw_sync = raw.get("sync_files", [])
+    if not isinstance(raw_sync, list):
+        raise ValueError("runtime.deploy.sync_files must be a list of {src, dst} tables")
+    sync_files: list[SyncFileSpec] = []
+    for item in raw_sync:
+        if not isinstance(item, dict):
+            raise ValueError("each runtime.deploy.sync_files entry must be a {src, dst} mapping")
+        src = str(item.get("src", "") or "").strip()
+        dst_raw = str(item.get("dst", "") or "").strip()
+        if not src or "\x00" in src or src.startswith("~"):
+            raise ValueError(f"invalid runtime.deploy.sync_files src: {src!r}")
+        src_p = Path(src)
+        if src_p.is_absolute() or ".." in src_p.parts:
+            raise ValueError(f"runtime.deploy.sync_files src must be a safe relative path: {src!r}")
+        if not dst_raw or "\x00" in dst_raw or dst_raw.endswith(("/", "\\")):
+            raise ValueError(f"invalid runtime.deploy.sync_files dst: {dst_raw!r}")
+        sync_files.append(SyncFileSpec(src=src_p.as_posix(), dst=Path(dst_raw).expanduser()))
+
     return RuntimeDeployConfig(
         enabled=enabled,
         runtime_dir=runtime_dir,
@@ -132,6 +162,8 @@ def load_runtime_deploy_config(exec_cfg: dict[str, Any] | None) -> RuntimeDeploy
         health_timeout_s=health_timeout_s,
         restart_delay_s=restart_delay_s,
         rollback_on_failure=rollback_on_failure,
+        auto_sync_branch=auto_sync_branch,
+        sync_files=tuple(sync_files),
     )
 
 
@@ -267,6 +299,8 @@ def get_runtime_deploy_status(
             clean = not bool(st.stdout.strip())
     return {
         "enabled": cfg.enabled,
+        "auto_sync_branch": cfg.auto_sync_branch,
+        "sync_files_count": len(cfg.sync_files),
         "runtime_dir": str(cfg.runtime_dir) if cfg.runtime_dir is not None else "",
         "remote": cfg.remote,
         "branch": cfg.branch,
@@ -382,17 +416,100 @@ def _emit_deploy_event(
     )
 
 
+def _validate_sync_destinations(
+    root: Path,
+    sync_files: tuple[SyncFileSpec, ...],
+    *,
+    forbidden_roots: tuple[Path, ...] = (),
+) -> tuple[bool, str]:
+    for spec in sync_files:
+        dst_resolved = spec.dst.resolve()
+        if dst_resolved == root or dst_resolved.is_relative_to(root):
+            return False, f"sync_files dst {spec.dst} must lie outside runtime_dir {root}"
+        if dst_resolved.is_dir():
+            return False, f"sync_files dst {spec.dst} is a directory"
+        for raw_forb in forbidden_roots:
+            forb = raw_forb.resolve()
+            if dst_resolved == forb or dst_resolved.is_relative_to(forb):
+                return False, f"sync_files dst {spec.dst} overlaps forbidden root {forb}"
+    return True, ""
+
+
+def _sync_configured_files(
+    root: Path,
+    sync_files: tuple[SyncFileSpec, ...],
+    *,
+    forbidden_roots: tuple[Path, ...] = (),
+    best_effort: bool = False,
+) -> tuple[bool, tuple[str, ...], str]:
+    if not sync_files:
+        return True, (), ""
+    ok_dst, err_dst = _validate_sync_destinations(root, sync_files, forbidden_roots=forbidden_roots)
+    if not ok_dst:
+        return False, (), err_dst
+
+    planned: list[tuple[Path, Path]] = []
+    for spec in sync_files:
+        raw_src = root / spec.src
+        if raw_src.is_symlink():
+            if best_effort:
+                continue
+            return False, (), f"sync_files src must not be a symlink: {spec.src}"
+        src_resolved = raw_src.resolve()
+        if not src_resolved.is_relative_to(root):
+            if best_effort:
+                continue
+            return False, (), f"sync_files src escapes runtime_dir: {spec.src}"
+        if not src_resolved.is_file():
+            if best_effort:
+                continue
+            return False, (), f"sync_files src not found or not a regular file: {spec.src}"
+        planned.append((src_resolved, spec.dst.resolve()))
+
+    synced: list[str] = []
+    for src_resolved, dst_resolved in planned:
+        try:
+            payload = src_resolved.read_bytes()
+            if dst_resolved.is_file() and not dst_resolved.is_symlink():
+                try:
+                    if dst_resolved.read_bytes() == payload:
+                        continue
+                except OSError:
+                    pass
+            dst_resolved.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = dst_resolved.parent / f".autofixer-sync-{uuid4().hex[:8]}.tmp"
+            try:
+                tmp_path.write_bytes(payload)
+                os.replace(tmp_path, dst_resolved)
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+            synced.append(str(dst_resolved))
+        except OSError as exc:
+            if best_effort:
+                continue
+            return False, tuple(synced), redact_text(f"failed to sync {src_resolved.name} -> {dst_resolved}: {exc}")[:260]
+    return True, tuple(synced), ""
+
+
 def _rollback_checkout(
     runtime_dir: Path,
     previous_sha: str,
     *,
     services: tuple[str, ...] = (),
+    sync_files: tuple[SyncFileSpec, ...] = (),
+    forbidden_roots: tuple[Path, ...] = (),
     run_cmd: RunCmdFn = _default_run_cmd,
 ) -> tuple[bool, str]:
     rst = _git(runtime_dir, "reset", "--hard", previous_sha, run_cmd=run_cmd, timeout=30)
     if rst.returncode != 0:
         detail = redact_text((rst.stderr or rst.stdout or "").strip())[:240]
         return False, f"rollback git reset failed: {detail}"
+    if sync_files:
+        _sync_configured_files(runtime_dir, sync_files, forbidden_roots=forbidden_roots, best_effort=True)
     if services:
         ok_r, _, err_r = _restart_units(services, run_cmd=run_cmd)
         if not ok_r:
@@ -447,6 +564,14 @@ def deploy_runtime_update(
                     _persist_deploy_state(store, sha="", status="failed", error=err)
                     _emit_deploy_event(journal, state="failed", details={"trigger": trigger, "actor": actor, "error": err})
                     return DeployResult(ok=False, status="failed", error=err)
+
+            if cfg.sync_files:
+                ok_dst, err_dst = _validate_sync_destinations(root, cfg.sync_files, forbidden_roots=forbidden_roots)
+                if not ok_dst:
+                    if not dry_run:
+                        _persist_deploy_state(store, sha="", status="failed", error=err_dst)
+                        _emit_deploy_event(journal, state="failed", details={"trigger": trigger, "actor": actor, "error": err_dst})
+                    return DeployResult(ok=False, status="failed", error=err_dst)
 
             rev_head = _git(root, "rev-parse", "--verify", "HEAD", run_cmd=run_cmd, timeout=15)
             if rev_head.returncode != 0:
@@ -507,7 +632,39 @@ def deploy_runtime_update(
                 )
 
             if not update_available:
+                ok_sf, synced_files, err_sf = _sync_configured_files(
+                    root, cfg.sync_files, forbidden_roots=forbidden_roots
+                )
+                if not ok_sf:
+                    _persist_deploy_state(store, sha=previous_sha, status="failed", error=err_sf)
+                    _emit_deploy_event(
+                        journal,
+                        state="failed",
+                        details={"trigger": trigger, "actor": actor, "previous_sha": previous_sha, "error": err_sf},
+                    )
+                    return DeployResult(
+                        ok=False,
+                        status="failed",
+                        previous_sha=previous_sha,
+                        target_sha=target_sha,
+                        update_available=False,
+                        clean=True,
+                        synced_files=synced_files,
+                        error=err_sf,
+                    )
                 _persist_deploy_state(store, sha=previous_sha, status="up_to_date", error="")
+                if synced_files:
+                    _emit_deploy_event(
+                        journal,
+                        state="confirmed",
+                        details={
+                            "trigger": trigger,
+                            "actor": actor,
+                            "previous_sha": previous_sha,
+                            "target_sha": target_sha,
+                            "synced_files": list(synced_files),
+                        },
+                    )
                 return DeployResult(
                     ok=True,
                     status="up_to_date",
@@ -515,6 +672,7 @@ def deploy_runtime_update(
                     target_sha=target_sha,
                     update_available=False,
                     clean=True,
+                    synced_files=synced_files,
                 )
 
             merge = _git(root, "merge", "--ff-only", "FETCH_HEAD", run_cmd=run_cmd, timeout=30)
@@ -576,6 +734,50 @@ def deploy_runtime_update(
                     error=smoke_err,
                 )
 
+            ok_sf, synced_files, err_sf = _sync_configured_files(
+                root, cfg.sync_files, forbidden_roots=forbidden_roots
+            )
+            if not ok_sf:
+                rolled_back = False
+                final_sha = target_sha
+                if cfg.rollback_on_failure:
+                    rb_ok, rb_err = _rollback_checkout(
+                        root,
+                        previous_sha,
+                        sync_files=cfg.sync_files,
+                        forbidden_roots=forbidden_roots,
+                        run_cmd=run_cmd,
+                    )
+                    rolled_back = rb_ok
+                    if rb_ok:
+                        final_sha = previous_sha
+                    else:
+                        err_sf = f"{err_sf}; {rb_err}"
+                st_label = "rolled_back" if rolled_back else "failed"
+                _persist_deploy_state(store, sha=final_sha, status=st_label, error=err_sf)
+                _emit_deploy_event(
+                    journal,
+                    state="failed",
+                    details={
+                        "trigger": trigger,
+                        "actor": actor,
+                        "previous_sha": previous_sha,
+                        "target_sha": target_sha,
+                        "rolled_back": rolled_back,
+                        "error": err_sf,
+                    },
+                )
+                return DeployResult(
+                    ok=False,
+                    status=st_label,
+                    previous_sha=previous_sha,
+                    target_sha=target_sha,
+                    update_available=True,
+                    rolled_back=rolled_back,
+                    synced_files=synced_files,
+                    error=err_sf,
+                )
+
             deferred = tuple(s for s in cfg.services if caller_unit and s == caller_unit)
             immediate = tuple(s for s in cfg.services if s not in deferred)
 
@@ -584,7 +786,14 @@ def deploy_runtime_update(
                 rolled_back = False
                 final_sha = target_sha
                 if cfg.rollback_on_failure:
-                    rb_ok, rb_err = _rollback_checkout(root, previous_sha, services=restarted_imm, run_cmd=run_cmd)
+                    rb_ok, rb_err = _rollback_checkout(
+                        root,
+                        previous_sha,
+                        services=restarted_imm,
+                        sync_files=cfg.sync_files,
+                        forbidden_roots=forbidden_roots,
+                        run_cmd=run_cmd,
+                    )
                     rolled_back = rb_ok
                     if rb_ok:
                         final_sha = previous_sha
@@ -612,6 +821,7 @@ def deploy_runtime_update(
                     update_available=True,
                     rolled_back=rolled_back,
                     restarted_services=restarted_imm,
+                    synced_files=synced_files,
                     error=err_imm,
                 )
 
@@ -646,6 +856,7 @@ def deploy_runtime_update(
                         "target_sha": target_sha,
                         "restarted_services": list(restarted_imm),
                         "deferred_services": list(deferred),
+                        "synced_files": list(synced_files),
                     },
                 )
                 return DeployResult(
@@ -657,6 +868,7 @@ def deploy_runtime_update(
                     clean=True,
                     restarted_services=restarted_imm,
                     deferred_services=deferred,
+                    synced_files=synced_files,
                 )
 
             # Synchronous verification path (supervisor / CLI)
@@ -673,7 +885,14 @@ def deploy_runtime_update(
                     rolled_back = False
                     final_sha = target_sha
                     if cfg.rollback_on_failure:
-                        rb_ok, rb_err = _rollback_checkout(root, previous_sha, services=cfg.services, run_cmd=run_cmd)
+                        rb_ok, rb_err = _rollback_checkout(
+                            root,
+                            previous_sha,
+                            services=cfg.services,
+                            sync_files=cfg.sync_files,
+                            forbidden_roots=forbidden_roots,
+                            run_cmd=run_cmd,
+                        )
                         rolled_back = rb_ok
                         if rb_ok:
                             final_sha = previous_sha
@@ -701,6 +920,7 @@ def deploy_runtime_update(
                         update_available=True,
                         rolled_back=rolled_back,
                         restarted_services=restarted_imm,
+                        synced_files=synced_files,
                         error=health_err,
                     )
 
@@ -714,6 +934,7 @@ def deploy_runtime_update(
                     "previous_sha": previous_sha,
                     "target_sha": target_sha,
                     "restarted_services": list(restarted_imm),
+                    "synced_files": list(synced_files),
                 },
             )
             return DeployResult(
@@ -724,6 +945,7 @@ def deploy_runtime_update(
                 update_available=True,
                 clean=True,
                 restarted_services=restarted_imm,
+                synced_files=synced_files,
             )
         finally:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
@@ -795,7 +1017,13 @@ def finish_deferred_restart(
             rolled_back = False
             final_sha = target_sha
             if cfg.rollback_on_failure:
-                rb_ok, rb_err = _rollback_checkout(root, previous_sha, services=cfg.services, run_cmd=run_cmd)
+                rb_ok, rb_err = _rollback_checkout(
+                    root,
+                    previous_sha,
+                    services=cfg.services,
+                    sync_files=cfg.sync_files,
+                    run_cmd=run_cmd,
+                )
                 rolled_back = rb_ok
                 if rb_ok:
                     final_sha = previous_sha
