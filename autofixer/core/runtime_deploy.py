@@ -7,6 +7,7 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -162,6 +163,35 @@ def _default_health_probe(url: str) -> bool:
 
 
 def _default_spawn_detached(argv: list[str]) -> None:
+    systemd_run = shutil.which("systemd-run")
+    if systemd_run:
+        unit_name = f"autofixer-runtime-deploy-{uuid4().hex[:8]}"
+        env_args: list[str] = ["--setenv=PYTHONDONTWRITEBYTECODE=1"]
+        py_path = os.environ.get("PYTHONPATH", "").strip()
+        if py_path:
+            env_args.append(f"--setenv=PYTHONPATH={py_path}")
+        try:
+            res = subprocess.run(
+                [
+                    systemd_run,
+                    "--user",
+                    "--collect",
+                    "--quiet",
+                    f"--unit={unit_name}",
+                    *env_args,
+                    "--",
+                    *argv,
+                ],
+                env=_systemctl_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            if res.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
     subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
