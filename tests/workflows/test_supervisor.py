@@ -945,7 +945,6 @@ class TestSupervisor(unittest.TestCase):
 
     def test_supervisor_auto_revives_failed_blocker_releases_rejected_blocker_and_tracks_poll_flags(self):
         from autofixer.control.service import canonical_task_status
-        from autofixer.messengers.channels import ChannelMatcher, ChatChannelRule
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -995,11 +994,6 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual(canonical_task_status("published"), "review")
                 self.assertEqual(canonical_task_status("merged"), "done")
                 self.assertEqual(canonical_task_status("budget_exhausted"), "failed")
-
-                # Short conversational noise filter drops acknowledgments & brief replies
-                matcher = ChannelMatcher([ChatChannelRule(id="c1", chat_id="-1001", project_id="app", filter_mode="keywords", include_patterns=(".*",), min_length=2)])
-                self.assertFalse(matcher.match_chat("-1001", "проверьте").matched)
-                self.assertFalse(matcher.match_chat("-1001", "да, там так и было", context={"reply_to_text": "parent"}).matched)
             finally:
                 store.close()
 

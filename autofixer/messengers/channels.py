@@ -265,25 +265,6 @@ def _sanitize_chat_context(context: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-_SHORT_NOISE_RE = re.compile(
-    r"(?iu)^(?:ок|окей|да|нет|ага|угу|понял[аи]?|принял[аи]?|спасибо|спс|готово|проверьте|посмотрите|посмотри|гляньте|проверим|исправил[аи]?|выкатил[аи]?|\+1|👍|👌|🙏)[\s!.,?]*$"
-)
-
-
-def _is_short_conversational_noise(clean: str, context: dict[str, Any] | None) -> bool:
-    """Filter out brief conversational acknowledgments/notes that lack concrete defect info."""
-    if _SHORT_NOISE_RE.fullmatch(clean):
-        return True
-    if context and context.get("reply_to_text") and len(clean) < 25:
-        if not re.search(
-            r"https?://|\b[A-Z]{2,10}-\d+\b|error|exception|crash|hang|fail|broken|bug|ошибк|баг|сломал|падает|виснет|не\s+работ|500|502|504",
-            clean,
-            re.I,
-        ):
-            return True
-    return False
-
-
 class ChannelMatcher:
     """Evaluates chat messages against externally configured watch rules."""
 
@@ -329,8 +310,6 @@ class ChannelMatcher:
             return ChannelMatchResult(False, reason="rule_disabled")
         if len(clean) < rule.min_length:
             return ChannelMatchResult(False, reason="too_short")
-        if _is_short_conversational_noise(clean, context):
-            return ChannelMatchResult(False, reason="conversational_noise")
 
         for pat in self._exclude_re[rule.id]:
             if pat.search(clean):
@@ -363,8 +342,6 @@ class ChannelMatcher:
     ) -> ChannelMatchResult:
         """Evaluate rules keyword-first across the whole chat, then at most one LLM routing call."""
         clean = text.strip()
-        if _is_short_conversational_noise(clean, context):
-            return ChannelMatchResult(False, reason="conversational_noise")
         llm_candidates: list[ChatChannelRule] = []
         for rule in rules:
             if not rule.enabled or len(clean) < rule.min_length:
