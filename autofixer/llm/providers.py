@@ -3,9 +3,9 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import selectors
-import shlex
 import subprocess
 import tempfile
 import time
@@ -478,6 +478,8 @@ class AgyProvider:
         {
             "grep", "egrep", "fgrep", "rg", "find", "ls", "head", "tail", "wc", "sort", "cut", "cat",
             "echo", "printf", "pwd", "uniq", "stat", "basename", "dirname", "nl", "tr", "sed", "awk", "file",
+            "cd", "true", "false", "tree", "realpath", "readlink", "diff", "comm", "tac", "rev", "paste",
+            "fold", "strings", "du", "which",
         }
     )
     DENIED_COMMANDS = (
@@ -605,6 +607,10 @@ class AgyProvider:
             if first == "find" and any(w in forbidden_find_flags for w in cmd_words[1:]):
                 return False
         return True
+
+    @classmethod
+    def _check_readonly_command(cls, cmd_line: str) -> str | None:
+        return None if cls._is_safe_readonly_command(cmd_line) else "disallowed shell command"
 
     def __init__(
         self,
@@ -857,11 +863,19 @@ class AgyProvider:
                             tinfo = step.get("tool_info") or {}
                             tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
                             cmd_str = str(tparams.get("CommandLine") or "") if isinstance(tparams, dict) else ""
-                            if cmd_str and not self._is_safe_readonly_command(cmd_str):
-                                raise RejectedReply(
-                                    {"provider": self.name, "model_requested": self.model, "tool": tname, "cmd": cmd_str[:120]},
-                                    f"disallowed shell command from agy: {cmd_str[:120]}",
-                                )
+                            if cmd_str:
+                                block_reason = self._check_readonly_command(cmd_str)
+                                if block_reason is not None:
+                                    raise RejectedReply(
+                                        {
+                                            "provider": self.name,
+                                            "model_requested": self.model,
+                                            "tool": tname,
+                                            "cmd": cmd_str[:120],
+                                            "policy_reason": block_reason,
+                                        },
+                                        f"disallowed shell command from agy: {cmd_str[:120]} ({block_reason})",
+                                    )
                         if tname == "call_mcp_tool":
                             tinfo = step.get("tool_info") or {}
                             tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
