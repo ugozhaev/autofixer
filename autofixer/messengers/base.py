@@ -31,6 +31,7 @@ class IncomingMessage:
     sender_name: str = ""
     reply_to_text: str = ""
     reply_to_message_id: str = ""
+    reply_to_is_bot: bool = False
     forwarded: bool = False
 
 
@@ -211,6 +212,10 @@ class MessengerGateway:
                 reply_to_message_id=msg.reply_to_message_id,
             )
 
+        # Do not auto-create tickets from replies to bot messages (explicit /intake still works).
+        if msg.reply_to_is_bot:
+            return None
+
         # Do not spawn a duplicate bug ticket when someone replies with a resolution update inside a tracked thread.
         if linked_thread_task and hint:
             return None
@@ -220,14 +225,23 @@ class MessengerGateway:
         if not eligible:
             return None
 
-        matched_rule: ChatChannelRule | None = None
-        for rule in eligible:
-            res = self.channel_matcher.match_rule(rule, text)
-            if res.matched and res.rule is not None:
-                matched_rule = res.rule
-                break
-        if matched_rule is None:
+        recent_messages = self.service.store.list_recent_chat_messages(
+            platform=msg.platform,
+            chat_id=msg.chat_id,
+            exclude_message_id=msg.message_id,
+            limit=4,
+        )
+        msg_context = {
+            "author": msg.sender_name or msg.user_id,
+            "reply_to_text": msg.reply_to_text,
+            "reply_to_message_id": msg.reply_to_message_id,
+            "linked_thread_task": linked_thread_task,
+            "recent_messages": recent_messages,
+        }
+        res = self.channel_matcher.match_rules(eligible, text, context=msg_context)
+        if not res.matched or res.rule is None:
             return None
+        matched_rule = res.rule
 
         # Non-admins and watched channels strictly receive intake-only scope.
         auth = AuthContext(actor=f"{msg.platform}:{msg.user_id}", scope="intake")

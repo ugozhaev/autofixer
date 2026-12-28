@@ -157,6 +157,8 @@ class TelegramBotAdapter:
         reply_to = message.get("reply_to_message") or {}
         reply_text = str(reply_to.get("text") or reply_to.get("caption") or "") if isinstance(reply_to, dict) else ""
         reply_id = str(reply_to.get("message_id", "")) if isinstance(reply_to, dict) and reply_to.get("message_id") is not None else ""
+        reply_from = (reply_to.get("from") or {}) if isinstance(reply_to, dict) else {}
+        reply_is_bot = bool(reply_from.get("is_bot", False)) if isinstance(reply_from, dict) else False
         msg = IncomingMessage(
             platform="telegram",
             user_id=str(sender.get("id", "")),
@@ -167,6 +169,7 @@ class TelegramBotAdapter:
             sender_name=str(sender.get("username") or sender.get("first_name") or ""),
             reply_to_text=reply_text,
             reply_to_message_id=reply_id,
+            reply_to_is_bot=reply_is_bot,
             forwarded=bool(message.get("forward_origin") or message.get("forward_from") or message.get("forward_date")),
         )
         out = self.gateway.handle_reply(msg)

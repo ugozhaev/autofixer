@@ -12,7 +12,12 @@ from autofixer.llm.providers import FakeProvider
 from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
 from autofixer.messengers.backfill import extract_telegram_text, import_telegram_export, normalize_export_chat_id
 from autofixer.messengers.base import MessengerGateway
-from autofixer.messengers.channels import ChannelMatcher, load_channel_rules_file, load_channel_rules_from_dict
+from autofixer.messengers.channels import (
+    ChannelMatcher,
+    is_resolution_hint,
+    load_channel_rules_file,
+    load_channel_rules_from_dict,
+)
 from autofixer.messengers.telegram import TelegramBotAdapter
 from autofixer.observability.journal import EventJournal
 from autofixer.observability.store import StateStore
@@ -514,6 +519,145 @@ class TestChannelsAndBackfill(unittest.TestCase):
                 self.assertEqual(len(ctx2["recent_resolution_messages"]), 1)
                 self.assertEqual(ctx2["recent_resolution_messages"][0]["message_id"], "101")
                 self.assertNotIn("Very old resolved message", str(ctx2))
+            finally:
+                store.close()
+
+    def test_watched_channel_single_llm_route_chat_context_bot_reply_skip_and_passive_resolution(self):
+        # Passive resolution forms are detected unless negated
+        self.assertTrue(is_resolution_hint("исправлено"))
+        self.assertTrue(is_resolution_hint("По фильтрам профилей должно быть исправлено, но нужно проверить."))
+        self.assertFalse(is_resolution_hint("Баг всё ещё не исправлено в последнем релизе"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="messenger")
+                budgets = BudgetManager(store)
+                prof_a = _sample_profile(root, "service-a", "board-a")
+                prof_b = _sample_profile(root, "service-b", "board-b")
+                tr_a = InMemoryTracker(prof_a.tracker)
+                tr_b = InMemoryTracker(prof_b.tracker)
+                service = ControlService(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[prof_a, prof_b],
+                    intake_handler=make_intake_handler([prof_a, prof_b], {"board-a": tr_a, "board-b": tr_b}),
+                )
+
+                seen_payloads: list[dict] = []
+
+                def _route_handler(prompt: str, _schema: dict) -> dict:
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    seen_payloads.append(data)
+                    if "channels" in data:
+                        return {
+                            "context": data["context"],
+                            "channel_id": "llm-b" if "export" in data["message"].lower() else "",
+                            "confidence": 0.91,
+                            "reason": "routed",
+                        }
+                    return {"context": data["context"], "relevant": False, "confidence": 0.9, "reason": "noise"}
+
+                fake = FakeProvider(_route_handler, name="fake", model="fake-fast")
+                catalog = ModelCatalog(
+                    tiers={"fast-default": TierSpec(name="fast-default", provider="codex", model="m-fast")},
+                    network=NetworkConfig(mode="direct"),
+                )
+                router = ModelRouter(catalog, lambda _t: fake, budgets=budgets)
+                rules = load_channel_rules_from_dict(
+                    {
+                        "telegram": {
+                            "channels": [
+                                {
+                                    "id": "llm-a",
+                                    "chat_id": "-100777",
+                                    "allow_any_sender": True,
+                                    "project_id": "service-a",
+                                    "mode": "ticket",
+                                    "filter_mode": "llm",
+                                    "topic_description": "Collector issues",
+                                    "confidence_threshold": 0.75,
+                                    "reply_template": "A ({ref})",
+                                },
+                                {
+                                    "id": "llm-b",
+                                    "chat_id": "-100777",
+                                    "allow_any_sender": True,
+                                    "project_id": "service-b",
+                                    "mode": "ticket",
+                                    "filter_mode": "llm",
+                                    "topic_description": "Exporter issues",
+                                    "confidence_threshold": 0.75,
+                                    "reply_template": "B ({ref})",
+                                },
+                            ]
+                        }
+                    }
+                )
+                matcher = ChannelMatcher(rules, router=router, profiles={"service-a": prof_a, "service-b": prof_b})
+                gateway = MessengerGateway(service, allowed_user_ids={"1001"}, channel_matcher=matcher)
+                sent: list[tuple[str, dict]] = []
+                bot = TelegramBotAdapter(gateway, http_call=lambda m, p: (sent.append((m, p)) or {"ok": True}))
+
+                # 1) Prior message in chat is buffered (rejected by LLM in a single multi-channel call)
+                res_note = bot.process_update(
+                    {
+                        "message": {
+                            "message_id": 200,
+                            "from": {"id": 8888, "username": "dev1"},
+                            "chat": {"id": -100777},
+                            "text": "Примечание по проверке фильтра для user@example.com",
+                        }
+                    }
+                )
+                self.assertIsNone(res_note)
+                self.assertEqual(len(seen_payloads), 1)
+                self.assertIn("channels", seen_payloads[0])
+
+                # 2) Reply to a bot message is ignored without invoking LLM (and still recorded in chat_messages)
+                res_bot_rep = bot.process_update(
+                    {
+                        "message": {
+                            "message_id": 201,
+                            "from": {"id": 1001, "username": "admin1"},
+                            "chat": {"id": -100777},
+                            "text": "Ошибочная классификация репозитория, это баг",
+                            "reply_to_message": {
+                                "message_id": 199,
+                                "from": {"id": 5555, "is_bot": True},
+                                "text": "A (SERVICE_A-9)",
+                            },
+                        }
+                    }
+                )
+                self.assertIsNone(res_bot_rep)
+                self.assertEqual(len(seen_payloads), 1)
+
+                # 3) New message sees redacted recent_messages + reply_to_text and routes in a single LLM call
+                res_bug = bot.process_update(
+                    {
+                        "message": {
+                            "message_id": 202,
+                            "from": {"id": 8888, "username": "reporter2"},
+                            "chat": {"id": -100777},
+                            "text": "CSV export hangs after row 1000",
+                            "reply_to_message": {
+                                "message_id": 200,
+                                "from": {"id": 8888, "is_bot": False},
+                                "text": "Примечание по проверке фильтра для user@example.com",
+                            },
+                        }
+                    }
+                )
+                self.assertEqual(res_bug, "B (SERVICE_B-1)")
+                self.assertEqual(len(seen_payloads), 2)
+                chat_ctx = seen_payloads[1]["chat_context"]
+                self.assertIn("reply_to_text", chat_ctx)
+                self.assertNotIn("user@example.com", chat_ctx["reply_to_text"])
+                self.assertTrue(len(chat_ctx["recent_messages"]) >= 1)
+                self.assertNotIn("user@example.com", json.dumps(chat_ctx, ensure_ascii=False))
             finally:
                 store.close()
 

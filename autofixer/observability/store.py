@@ -2051,6 +2051,48 @@ class StateStore:
                 str(reply_to_message_id).strip(),
             )
 
+    def list_recent_chat_messages(
+        self,
+        *,
+        platform: str,
+        chat_id: str,
+        exclude_message_id: str = "",
+        limit: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Return recent messages from the same chat in chronological order for triage context."""
+        plat = platform.strip() or "telegram"
+        cid = str(chat_id).strip()
+        excl = str(exclude_message_id or "").strip()
+        cap = max(0, int(limit))
+        if not cid or cap == 0:
+            return []
+        with self._lock:
+            if excl:
+                rows = self._conn.execute(
+                    "SELECT message_id, reply_to_message_id, author, text, task_key, created_at "
+                    "FROM chat_messages WHERE platform = ? AND chat_id = ? AND message_id != ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (plat, cid, excl, cap),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT message_id, reply_to_message_id, author, text, task_key, created_at "
+                    "FROM chat_messages WHERE platform = ? AND chat_id = ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (plat, cid, cap),
+                ).fetchall()
+        return [
+            {
+                "message_id": str(r["message_id"] or ""),
+                "reply_to_message_id": str(r["reply_to_message_id"] or ""),
+                "author": str(r["author"] or ""),
+                "text": str(r["text"] or ""),
+                "task_key": str(r["task_key"] or ""),
+                "created_at": str(r["created_at"] or ""),
+            }
+            for r in reversed(rows)
+        ]
+
     def list_task_chat_context(
         self,
         project_id: str,
