@@ -738,6 +738,14 @@ pre.diff-pre {
   width: 100%;
   min-width: 0;
 }
+.stats-bar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
 .cost-row {
   display: flex;
   flex-direction: column;
@@ -748,8 +756,11 @@ pre.diff-pre {
   border: 1px solid var(--border);
   min-width: 0;
 }
+.cost-row.clickable { cursor: pointer; }
+.cost-row.clickable:hover { border-color: var(--accent); }
 .cost-row-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .cost-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; font-size: 12px; }
+.cost-row-metric { font-size: 10.5px; color: var(--muted); white-space: nowrap; flex: none; }
 .cost-row-sub { font-size: 10.5px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Reusable Modal Dialog */

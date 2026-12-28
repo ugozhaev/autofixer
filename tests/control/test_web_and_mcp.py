@@ -30,6 +30,8 @@ class TestWebAndMcp(unittest.TestCase):
                     self.assertIn('id="tasksTab"', html)
                     self.assertIn('id="projectsTab"', html)
                     self.assertIn('id="costsTab"', html)
+                    self.assertIn('id="costMetricChips"', html)
+                    self.assertIn("Статистика", html)
                     self.assertIn('id="modalBackdrop"', html)
                     self.assertIn('id="statusSummaryBar"', html)
                     self.assertIn('id="projectFilterChips"', html)
@@ -51,7 +53,9 @@ class TestWebAndMcp(unittest.TestCase):
                     self.assertIn("/api/v1/tasks", js)
                     self.assertIn("/api/v1/projects", js)
                     self.assertIn("/api/v1/sprints", js)
-                    self.assertIn("/api/v1/costs", js)
+                    self.assertIn("/api/v1/stats", js)
+                    self.assertIn("formatDuration", js)
+                    self.assertIn("STATS_METRICS", js)
                     self.assertIn("/api/v1/intake", js)
                     self.assertIn("/api/v1/panel/messages", js)
                     self.assertIn("auto_intent", js)
@@ -80,13 +84,22 @@ class TestWebAndMcp(unittest.TestCase):
                 tools = read_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
                 tool_names = {t["name"] for t in tools}
                 self.assertIn("autofixer_status", tool_names)
+                self.assertIn("autofixer_stats", tool_names)
                 self.assertIn("autofixer_submit_intake", tool_names)
                 self.assertIn("autofixer_pause", tool_names)
 
-                # Read scope can query status but cannot pause
+                # Read scope can query status and stats, but cannot pause
                 st_resp = read_mcp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "autofixer_status", "arguments": {}}})
                 self.assertFalse(st_resp["result"]["isError"])
                 self.assertTrue(st_resp["result"]["structuredContent"]["ok"])
+
+                stats_resp = read_mcp.handle_request({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "autofixer_stats", "arguments": {"period": "7d"}}})
+                self.assertFalse(stats_resp["result"]["isError"])
+                self.assertIn("totals", stats_resp["result"]["structuredContent"])
+                self.assertIn("by_status", stats_resp["result"]["structuredContent"])
+
+                bad_stats = read_mcp.handle_request({"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {"name": "autofixer_stats", "arguments": {"period": "invalid"}}})
+                self.assertTrue(bad_stats["result"]["isError"])
 
                 deny = read_mcp.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "autofixer_pause", "arguments": {}}})
                 self.assertTrue(deny["result"]["isError"])

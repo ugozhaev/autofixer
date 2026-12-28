@@ -185,7 +185,8 @@ def build_openapi_spec() -> dict[str, Any]:
             },
             "/api/v1/dialog-sessions/{session_id}/sync": {"post": {"summary": "Incrementally ingest local CLI usage deltas for a dialog session", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/dialog-sessions/{session_id}/close": {"post": {"summary": "Run final usage sync and close a dialog session", "responses": {"200": {"description": "OK"}}}},
-            "/api/v1/costs": {"get": {"summary": "Cost and token analytics broken down by model, task, project, and day", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/stats": {"get": {"summary": "Execution time, outcome, cost, and token statistics by project, task, model, day, status, and stage", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/costs": {"get": {"summary": "Backwards-compatible alias for /api/v1/stats (cost, time, and outcome analytics)", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/sprints": {"get": {"summary": "Get sprint status for configured projects", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/sprints/refill": {"post": {"summary": "Trigger active sprint refill", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs": {"get": {"summary": "List runs", "responses": {"200": {"description": "OK"}}}},
@@ -571,13 +572,14 @@ class ControlHttpServer:
                                 urllib.parse.unquote(raw_tk),
                             ),
                         )
-                    elif path == "/api/v1/costs":
+                    elif path in ("/api/v1/stats", "/api/v1/costs"):
                         self._send_json(
                             200,
-                            outer.service.get_cost_analytics(
+                            outer.service.get_statistics(
                                 auth,
                                 period=qs.get("period", ["7d"])[0],
                                 project_id=qs.get("project_id", [None])[0],
+                                include_zero_cost_runs=(path == "/api/v1/stats"),
                             ),
                         )
                     elif path == "/api/v1/sprints":

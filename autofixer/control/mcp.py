@@ -12,6 +12,18 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "autofixer_stats",
+        "description": "Get execution time, outcome, cost, and token statistics by project, task, model, day, status, and stage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "period": {"type": "string", "enum": ["today", "7d", "30d", "all"]},
+                "project_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "autofixer_list_projects",
         "description": "List configured multi-repo projects and their policies.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -245,6 +257,12 @@ class McpServer:
     def _call_tool(self, name: str, args: dict[str, Any]) -> Any:
         if name == "autofixer_status":
             return self.service.get_status(self.auth)
+        if name == "autofixer_stats":
+            return self.service.get_statistics(
+                self.auth,
+                period=str(args.get("period") or "7d"),
+                project_id=str(args["project_id"]) if args.get("project_id") else None,
+            )
         if name == "autofixer_list_projects":
             return {"projects": self.service.list_projects(self.auth)}
         if name == "autofixer_list_runs":

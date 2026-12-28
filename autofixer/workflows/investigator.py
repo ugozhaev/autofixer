@@ -160,6 +160,7 @@ class IncidentInvestigator:
             prompt=prompt,
             schema=INCIDENT_DIAGNOSIS_SCHEMA,
             allow_project_paused=True,
+            stage="investigate",
         )
         if res.reply.get("context") != ctx:
             raise ValueError("stale context hash from incident investigator")

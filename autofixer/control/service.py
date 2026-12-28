@@ -463,6 +463,7 @@ class ControlService:
     ) -> dict[str, Any]:
         self._require_scope(auth, "read")
         runs = self.store.list_all_runs_summary(project_id=project_id or None)
+        run_durations = self.store.resolve_run_durations(runs)
         all_approvals = self.list_approvals(auth, status=None)
         ap_by_run: dict[str, dict[str, Any]] = {}
         ap_by_task: dict[tuple[str, str], dict[str, Any]] = {}
@@ -483,6 +484,7 @@ class ControlService:
         active_run_ids: list[str] = []
         for r in runs:
             key = (str(r["project_id"]), str(r["task_key"]))
+            r_dur, _ = run_durations.get(str(r["run_id"]), (0.0, False))
             entry = grouped.get(key)
             if entry is None:
                 entry = {
@@ -490,6 +492,8 @@ class ControlService:
                     "attempts_count": 1,
                     "total_cost_usd": float(r.get("cost_usd") or 0.0),
                     "total_tokens": int(r.get("tokens_used") or 0),
+                    "total_duration_seconds": r_dur,
+                    "latest_duration_seconds": r_dur,
                     "task_title": str(r.get("task_title") or ""),
                     "ticket_url": str(r.get("ticket_url") or ""),
                     "sprint_id": str(r.get("sprint_id") or ""),
@@ -501,6 +505,7 @@ class ControlService:
                 entry["attempts_count"] += 1
                 entry["total_cost_usd"] += float(r.get("cost_usd") or 0.0)
                 entry["total_tokens"] += int(r.get("tokens_used") or 0)
+                entry["total_duration_seconds"] += r_dur
                 if not entry["task_title"] and r.get("task_title"):
                     entry["task_title"] = str(r["task_title"])
                 if not entry["ticket_url"] and r.get("ticket_url"):
@@ -638,6 +643,8 @@ class ControlService:
                     "attempts_count": int(entry["attempts_count"]),
                     "total_cost_usd": round(float(entry["total_cost_usd"]) + dlg_cost, 6),
                     "total_tokens": int(entry["total_tokens"]) + dlg_tok,
+                    "total_duration_seconds": round(float(entry["total_duration_seconds"]), 1),
+                    "latest_duration_seconds": round(float(entry["latest_duration_seconds"]), 1),
                     "dialog_cost_usd": round(dlg_cost, 6),
                     "dialog_tokens": dlg_tok,
                     "latest_cost_usd": round(float(latest.get("cost_usd") or 0.0), 6),
@@ -695,6 +702,8 @@ class ControlService:
                     "attempts_count": 0,
                     "total_cost_usd": round(dlg_cost, 6),
                     "total_tokens": dlg_tok,
+                    "total_duration_seconds": 0.0,
+                    "latest_duration_seconds": 0.0,
                     "dialog_cost_usd": round(dlg_cost, 6),
                     "dialog_tokens": dlg_tok,
                     "latest_cost_usd": 0.0,
@@ -896,6 +905,8 @@ class ControlService:
                     "attempts_count": 0,
                     "total_cost_usd": round(dlg_cost, 6),
                     "total_tokens": dlg_tok,
+                    "total_duration_seconds": 0.0,
+                    "latest_duration_seconds": 0.0,
                     "dialog_cost_usd": round(dlg_cost, 6),
                     "dialog_tokens": dlg_tok,
                     "latest_cost_usd": 0.0,
@@ -919,14 +930,20 @@ class ControlService:
                 "quarantined": False,
             }
 
+        run_durations = self.store.resolve_run_durations(runs)
         total_cost = 0.0
         total_tokens = 0
+        total_duration = 0.0
         title = ""
         ticket_url = ""
         for r in runs:
             r["human_summary"] = format_run_summary(r)
+            dur_s, is_est = run_durations.get(str(r["run_id"]), (0.0, False))
+            r["duration_seconds"] = dur_s
+            r["duration_estimated"] = is_est
             total_cost += float(r.get("cost_usd") or 0.0)
             total_tokens += int(r.get("tokens_used") or 0)
+            total_duration += dur_s
             if not title and r.get("task_title"):
                 title = str(r["task_title"])
             if not ticket_url and r.get("ticket_url"):
@@ -1021,6 +1038,8 @@ class ControlService:
                 "attempts_count": len(runs),
                 "total_cost_usd": round(total_cost + dlg_cost, 6),
                 "total_tokens": total_tokens + dlg_tok,
+                "total_duration_seconds": round(total_duration, 1),
+                "latest_duration_seconds": round(float(latest.get("duration_seconds") or 0.0), 1),
                 "dialog_cost_usd": round(dlg_cost, 6),
                 "dialog_tokens": dlg_tok,
                 "latest_cost_usd": round(float(latest.get("cost_usd") or 0.0), 6),
@@ -1293,12 +1312,13 @@ class ControlService:
 
         return self._run_idempotent(f"task_queue:{project_id}:{task_key}:{act}", idempotency_key, _do)
 
-    def get_cost_analytics(
+    def get_statistics(
         self,
         auth: AuthContext,
         *,
         period: str = "7d",
         project_id: str | None = None,
+        include_zero_cost_runs: bool = True,
     ) -> dict[str, Any]:
         self._require_scope(auth, "read")
         p_norm = (period or "7d").strip().lower()
@@ -1315,7 +1335,11 @@ class ControlService:
         else:
             raise ValueError("period must be one of: today, 7d, 30d, all")
 
-        data = self.store.get_cost_analytics(since_day=since_day, project_id=project_id or None)
+        data = self.store.get_statistics(
+            since_day=since_day,
+            project_id=project_id or None,
+            include_zero_cost_runs=include_zero_cost_runs,
+        )
         for row in data["by_project"]:
             prof = self.profiles.get(str(row["project_id"]))
             if prof is not None:
@@ -1325,6 +1349,15 @@ class ControlService:
         data["since_day"] = since_day or ""
         data["project_id"] = project_id or ""
         return data
+
+    def get_cost_analytics(
+        self,
+        auth: AuthContext,
+        *,
+        period: str = "7d",
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.get_statistics(auth, period=period, project_id=project_id, include_zero_cost_runs=False)
 
     def update_project_limits(
         self,

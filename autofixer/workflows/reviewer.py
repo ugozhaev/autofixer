@@ -169,6 +169,7 @@ class IndependentReviewer:
                             prompt=prompt,
                             schema=REVIEW_SCHEMA,
                             agentic=agentic,
+                            stage="review",
                         )
                 else:
                     res, cost = self.router.invoke(
@@ -178,6 +179,7 @@ class IndependentReviewer:
                         budget_policy=profile.budgets,
                         prompt=prompt,
                         schema=REVIEW_SCHEMA,
+                        stage="review",
                     )
                 if res.reply.get("context") != ctx:
                     raise ValueError("stale reviewer context hash")
@@ -277,6 +279,7 @@ class IndependentReviewer:
                     budget_policy=profile.budgets,
                     prompt=prompt,
                     schema=PLAN_REVIEW_SCHEMA,
+                    stage="plan_review",
                 )
                 if res.reply.get("context") != ctx:
                     raise ValueError("stale plan reviewer context hash")

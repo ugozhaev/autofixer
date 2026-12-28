@@ -244,6 +244,7 @@ class TicketAuditor:
             prompt=prompt,
             schema=AUDIT_SCHEMA,
             parse=parse,
+            stage="audit",
         )
 
     def audit_dry_run(

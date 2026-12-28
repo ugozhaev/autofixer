@@ -540,6 +540,55 @@ ds-custom = "{proj_key}"
             with self.assertRaises(OSError):
                 ContainerLLMProvider(executor, name="deepseek", model="deepseek-chat", effort="low", auth_file=sym_key).structured("hi", schema)
 
+    def test_router_records_duration_ms_and_default_triage_stage(self):
+        import time
+        from autofixer.core.budgets import BudgetManager
+        from autofixer.core.models import BudgetPolicy, ModelPolicy
+        from autofixer.llm.router import TierSpec
+        from autofixer.observability.store import StateStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                budgets = BudgetManager(store)
+                catalog = ModelCatalog(
+                    tiers={"fast": TierSpec("fast", "fake", "model-fast", cost_per_1k_input_usd=0.01, cost_per_1k_output_usd=0.02)},
+                    network=NetworkConfig(),
+                )
+
+                def slow_reply(prompt: str, schema: dict) -> dict:
+                    time.sleep(0.015)
+                    return {"ok": True}
+
+                router = ModelRouter(
+                    catalog,
+                    lambda tier: FakeProvider(slow_reply, model=tier.model),
+                    budgets=budgets,
+                )
+                schema = {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["ok"],
+                    "properties": {"ok": {"type": "boolean"}},
+                }
+                val = router.invoke_triage(
+                    policy=ModelPolicy(triage="fast", low="fast", medium="fast", high="fast", reviewer="fast"),
+                    project_id="proj-a",
+                    run_id="r-dur-1",
+                    budget_policy=BudgetPolicy(),
+                    prompt="check",
+                    schema=schema,
+                    parse=lambda res, cost: (True, res.reply["ok"]),
+                )
+                self.assertTrue(val)
+                row = store._conn.execute("SELECT stage, duration_ms, model FROM budget_usage WHERE run_id = 'r-dur-1'").fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row["stage"], "triage")
+                self.assertEqual(row["model"], "model-fast")
+                self.assertGreaterEqual(int(row["duration_ms"]), 10)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

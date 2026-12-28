@@ -2210,6 +2210,100 @@ class TestControlApi(unittest.TestCase):
                 server.stop()
                 store.close()
 
+    def test_stats_endpoint_parity_with_costs_and_task_duration_fields(self):
+        from autofixer.core.models import BudgetPolicy, ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            prof_a = ProjectProfile(
+                id="proj-a",
+                tracker=TrackerConfig(board_id="b-a", type="memory"),
+                repos={"app": RepoConfig(alias="app", path=Path(tmp) / "a", base="main")},
+                budgets=BudgetPolicy(daily_cost_usd=40.0),
+            )
+            prof_b = ProjectProfile(
+                id="proj-b",
+                tracker=TrackerConfig(board_id="b-b", type="memory"),
+                repos={"app": RepoConfig(alias="app", path=Path(tmp) / "b", base="main")},
+                budgets=BudgetPolicy(daily_cost_usd=20.0),
+            )
+            store.upsert_run(
+                run_id="r-st-1", project_id="proj-a", board_id="b-a", task_key="A-1", task_version=1,
+                work_type="bug", complexity="medium", status="merged", task_title="Fix timeout",
+                tokens_used=1200, cost_usd=1.25, duration_seconds_delta=150.0,
+            )
+            budgets.record_usage(
+                "proj-a", "r-st-1", 1200, 1.25,
+                model="model-strong", provider="prov", tier="high", stage="edit",
+                input_tokens=900, output_tokens=300, duration_ms=14500,
+            )
+            store.upsert_run(
+                run_id="r-st-2", project_id="proj-b", board_id="b-b", task_key="B-1", task_version=1,
+                work_type="chore", complexity="low", status="failed", task_title="Lint fix",
+                tokens_used=400, cost_usd=0.25, duration_seconds_delta=45.0,
+            )
+            budgets.record_usage(
+                "proj-b", "r-st-2", 400, 0.25,
+                model="model-fast", provider="prov", tier="low", stage="triage",
+                input_tokens=300, output_tokens=100, duration_ms=2500,
+            )
+
+            service = ControlService(store=store, journal=journal, budgets=budgets, profiles=[prof_a, prof_b])
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # OpenAPI exposes both /api/v1/stats and /api/v1/costs
+                st_oa, oa = self._req(f"{base}/openapi.json")
+                self.assertEqual(st_oa, 200)
+                self.assertIn("/api/v1/stats", oa["paths"])
+                self.assertIn("/api/v1/costs", oa["paths"])
+
+                # Auth required
+                st_unauth, _ = self._req(f"{base}/api/v1/stats?period=7d")
+                self.assertEqual(st_unauth, 401)
+
+                # Parity between /api/v1/stats and /api/v1/costs
+                st_s, stats = self._req(f"{base}/api/v1/stats?period=7d", token="t-read")
+                st_c, costs = self._req(f"{base}/api/v1/costs?period=7d", token="t-read")
+                self.assertEqual(st_s, 200)
+                self.assertEqual(st_c, 200)
+                self.assertEqual(stats, costs)
+
+                self.assertAlmostEqual(stats["totals"]["cost_usd"], 1.50, places=6)
+                self.assertAlmostEqual(stats["totals"]["duration_seconds"], 195.0, places=1)
+                self.assertAlmostEqual(stats["totals"]["avg_cost_per_task_usd"], 0.75, places=6)
+                self.assertAlmostEqual(stats["totals"]["avg_duration_per_task_seconds"], 97.5, places=1)
+                self.assertAlmostEqual(stats["totals"]["success_rate_pct"], 50.0, places=1)
+                self.assertEqual({s["status"] for s in stats["by_status"]}, {"merged", "failed"})
+                self.assertEqual({s["stage"] for s in stats["by_stage"]}, {"edit", "triage"})
+
+                # Project filter
+                st_pa, pa = self._req(f"{base}/api/v1/stats?period=7d&project_id=proj-a", token="t-read")
+                self.assertEqual(st_pa, 200)
+                self.assertEqual(pa["totals"]["tasks_count"], 1)
+                self.assertAlmostEqual(pa["totals"]["duration_seconds"], 150.0, places=1)
+                self.assertEqual(pa["by_project"][0]["daily_limit_usd"], 40.0)
+
+                # Invalid period rejected
+                st_bad, _ = self._req(f"{base}/api/v1/stats?period=999d", token="t-read")
+                self.assertEqual(st_bad, 400)
+
+                # Task feed and detail include duration_seconds
+                st_tl, tl = self._req(f"{base}/api/v1/tasks?include_archived=true", token="t-read")
+                self.assertEqual(st_tl, 200)
+                by_key = {t["task_key"]: t for t in tl["tasks"]}
+                self.assertAlmostEqual(by_key["A-1"]["total_duration_seconds"], 150.0, places=1)
+                st_td, td = self._req(f"{base}/api/v1/tasks/proj-a/A-1", token="t-read")
+                self.assertEqual(st_td, 200)
+                self.assertAlmostEqual(td["task"]["total_duration_seconds"], 150.0, places=1)
+                self.assertAlmostEqual(td["attempts"][0]["duration_seconds"], 150.0, places=1)
+            finally:
+                server.stop()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

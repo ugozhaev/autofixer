@@ -358,6 +358,183 @@ class TestLeaseAndBudgets(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_timing_columns_migration_and_statistics_analytics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy_stats.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE runs (run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, board_id TEXT NOT NULL, "
+                "task_key TEXT NOT NULL, task_version INTEGER NOT NULL, work_type TEXT NOT NULL, "
+                "complexity TEXT NOT NULL, status TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', "
+                "repos_json TEXT NOT NULL DEFAULT '{}', pr_urls_json TEXT NOT NULL DEFAULT '{}', "
+                "diff_text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', "
+                "tokens_used INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, updated_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE budget_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, "
+                "project_id TEXT NOT NULL, run_id TEXT NOT NULL, tokens INTEGER NOT NULL, "
+                "cost_usd REAL NOT NULL, recorded_at TEXT NOT NULL)"
+            )
+            conn.commit()
+            conn.close()
+
+            store = StateStore(db_path)
+            try:
+                day = "2026-12-28"
+                # 1. Exact timed run (merged) across two active segments (simulating approval pause excluded)
+                store.upsert_run(
+                    run_id="r-exact",
+                    project_id="proj-a",
+                    board_id="b1",
+                    task_key="TASK-1",
+                    task_version=1,
+                    work_type="bug",
+                    complexity="medium",
+                    status="awaiting_approval",
+                    task_title="Exact timed fix",
+                    started_at=f"{day}T08:00:00Z",
+                    duration_seconds_delta=30.0,
+                )
+                store.upsert_run(
+                    run_id="r-exact",
+                    project_id="proj-a",
+                    board_id="b1",
+                    task_key="TASK-1",
+                    task_version=1,
+                    work_type="bug",
+                    complexity="medium",
+                    status="merged",
+                    duration_seconds_delta=45.0,
+                )
+                store.add_budget_usage(
+                    day, "proj-a", "r-exact", 2000, 1.50,
+                    model="model-strong", provider="prov-a", tier="high", stage="edit",
+                    input_tokens=1500, output_tokens=500, duration_ms=12000,
+                )
+                store.finalize_run_metrics("r-exact", duration_seconds_delta=5.0, tokens_used=2000, cost_usd=1.50)
+                exact_row = store.get_run("r-exact")
+                assert exact_row is not None
+                self.assertEqual(exact_row["started_at"], f"{day}T08:00:00Z")
+                self.assertAlmostEqual(exact_row["duration_seconds"], 80.0, places=3)
+                self.assertTrue(bool(exact_row["finished_at"]))
+
+                # 2. Historical run (duration_seconds=0) with 120s exec events + pr_merged and dialog_chat 4h later
+                store.upsert_run(
+                    run_id="r-hist",
+                    project_id="proj-a",
+                    board_id="b1",
+                    task_key="TASK-2",
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="failed",
+                    task_title="Historical run",
+                    started_at=f"{day}T09:00:00Z",
+                )
+                for eid, stage, state, ts in (
+                    ("e-h1", "plan", "confirmed", f"{day}T09:00:00Z"),
+                    ("e-h2", "edit", "confirmed", f"{day}T09:01:30Z"),
+                    ("e-h3", "verify", "rejected", f"{day}T09:02:00Z"),
+                    ("e-h4", "pr_merged", "confirmed", f"{day}T13:02:00Z"),
+                    ("e-h5", "task_dialog", "confirmed", f"{day}T15:02:00Z"),
+                ):
+                    store.insert_event(
+                        {
+                            "event_id": eid,
+                            "schema_version": 1,
+                            "operation_id": "op-hist",
+                            "project_id": "proj-a",
+                            "run_id": "r-hist",
+                            "component": "worker",
+                            "stage": stage,
+                            "state": state,
+                            "task_key": "TASK-2",
+                            "task_version": 1,
+                            "attempt": 1,
+                            "occurred_at": ts,
+                            "details": {},
+                        }
+                    )
+                # Legacy usage row (empty model/stage) + dialog_chat row 4h later on same run_id
+                store._conn.execute(
+                    "INSERT INTO budget_usage(day, project_id, run_id, tokens, cost_usd, model, provider, tier, stage, input_tokens, output_tokens, duration_ms, recorded_at) "
+                    "VALUES(?, ?, ?, ?, ?, '', '', '', '', 0, 0, 0, ?)",
+                    (day, "proj-a", "r-hist", 1000, 0.50, f"{day}T09:01:00Z"),
+                )
+                store._conn.execute(
+                    "INSERT INTO budget_usage(day, project_id, run_id, tokens, cost_usd, model, provider, tier, stage, input_tokens, output_tokens, duration_ms, recorded_at) "
+                    "VALUES(?, ?, ?, ?, ?, 'model-fast', 'prov-b', 'triage', 'dialog_chat', 200, 100, 800, ?)",
+                    (day, "proj-a", "r-hist", 300, 0.10, f"{day}T13:30:00Z"),
+                )
+                store._conn.commit()
+
+                # 3. Zero-cost run on second project
+                store.upsert_run(
+                    run_id="r-zero",
+                    project_id="proj-b",
+                    board_id="b2",
+                    task_key="B-1",
+                    task_version=1,
+                    work_type="chore",
+                    complexity="low",
+                    status="skipped_type",
+                    started_at=f"{day}T10:00:00Z",
+                    duration_seconds_delta=2.0,
+                )
+
+                # 4. Interactive dialog session (30m open window) must be separated from autonomous run duration
+                store.create_dialog_session(
+                    session_id="dlg-s1",
+                    project_id="proj-a",
+                    task_key="TASK-1",
+                    agent_key="claude",
+                )
+                store._conn.execute(
+                    "UPDATE dialog_sessions SET started_at = ?, closed_at = ?, status = 'closed' WHERE session_id = 'dlg-s1'",
+                    (f"{day}T11:00:00Z", f"{day}T11:30:00Z"),
+                )
+                store._conn.commit()
+                store.add_budget_usage(
+                    day, "proj-a", "dialog:dlg-s1", 500, 0.40,
+                    model="claude-sonnet", provider="claude", tier="interactive", stage="interactive_dialog",
+                    input_tokens=400, output_tokens=100,
+                )
+
+                stats = store.get_statistics(since_day=day)
+                totals = stats["totals"]
+                self.assertAlmostEqual(totals["cost_usd"], 2.50, places=6)
+                self.assertEqual(totals["runs_count"], 3)
+                self.assertEqual(totals["tasks_count"], 3)
+                self.assertEqual(totals["completed_tasks_count"], 1)
+                self.assertEqual(totals["failed_runs_count"], 1)
+                self.assertAlmostEqual(totals["duration_seconds"], 202.0, places=1)  # 80 + 120 + 2
+                self.assertEqual(totals["duration_estimated_runs"], 1)
+                self.assertAlmostEqual(totals["dialog_cost_usd"], 0.50, places=6)  # 0.10 dialog_chat + 0.40 interactive
+                self.assertAlmostEqual(totals["dialog_duration_seconds"], 1800.0, places=1)
+                self.assertEqual(totals["dialog_sessions_count"], 1)
+
+                # Project scoping isolates proj-a cleanly
+                pa = store.get_statistics(since_day=day, project_id="proj-a")
+                self.assertEqual(pa["totals"]["runs_count"], 2)
+                self.assertEqual(pa["totals"]["tasks_count"], 2)
+                self.assertAlmostEqual(pa["totals"]["duration_seconds"], 200.0, places=1)
+                self.assertAlmostEqual(pa["totals"]["success_rate_pct"], 50.0, places=1)  # 1 merged / 2 terminal
+
+                task_map = {t["task_key"]: t for t in pa["by_task"]}
+                self.assertAlmostEqual(task_map["TASK-1"]["duration_seconds"], 80.0, places=1)
+                self.assertFalse(task_map["TASK-1"]["duration_estimated"])
+                self.assertAlmostEqual(task_map["TASK-2"]["duration_seconds"], 120.0, places=1)
+                self.assertTrue(task_map["TASK-2"]["duration_estimated"])
+
+                # Legacy model & stage buckets preserved transparently
+                self.assertTrue(any(m["legacy"] and m["model"] == "(legacy)" for m in pa["by_model"]))
+                self.assertTrue(any(s["legacy"] and s["stage"] == "(legacy)" for s in pa["by_stage"]))
+                self.assertIn("skipped_type", {s["status"] for s in stats["by_status"]})
+                # Alias returns identical structure
+                self.assertEqual(store.get_cost_analytics(since_day=day, project_id="proj-a"), pa)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

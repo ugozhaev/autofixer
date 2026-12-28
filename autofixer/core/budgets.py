@@ -271,6 +271,7 @@ class BudgetManager:
         stage: str = "",
         input_tokens: int = 0,
         output_tokens: int = 0,
+        duration_ms: int = 0,
     ) -> None:
         if tokens < 0 or cost_usd < 0:
             raise ValueError("usage metrics must be non-negative")
@@ -286,6 +287,7 @@ class BudgetManager:
             stage=stage,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            duration_ms=duration_ms,
         )
 
     def is_backlog_quota_available(self, project_id: str, policy: BacklogPolicy) -> bool:

@@ -48,7 +48,7 @@
           <span id="tabProjectsCount" class="count-pill">0</span>
         </button>
         <button id="tabCostsBtn" type="button" class="tab-btn" role="tab" aria-selected="false">
-          <span>Расходы</span>
+          <span>Статистика</span>
           <span id="tabCostsAmount" class="count-pill">$0.00</span>
         </button>
       </nav>
@@ -115,16 +115,19 @@
         </div>
       </section>
 
-      <!-- Tab 3: Cost Analytics (Herdr-style single column) -->
+      <!-- Tab 3: Statistics (cost, execution time, outcomes, averages) -->
       <section id="costsTab" class="tab-panel hidden">
         <div class="costs-filters">
           <div id="costPeriodChips" class="chip-group"></div>
           <div id="costProjectChips" class="chip-group"></div>
         </div>
         <div id="costKpiBar" class="kpi-grid"></div>
-        <div id="costDimChips" class="chip-group"></div>
+        <div class="stats-bar-row">
+          <div id="costDimChips" class="chip-group"></div>
+          <div id="costMetricChips" class="chip-group"></div>
+        </div>
         <div id="costContent" class="costs-grid">
-          <div class="empty-state">Загрузка статистики расходов...</div>
+          <div class="empty-state">Загрузка статистики...</div>
         </div>
       </section>
     </main>

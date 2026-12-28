@@ -36,9 +36,16 @@ const COST_PERIODS = [
 ];
 
 const COST_DIMS = [
-  { id: "model", label: "Модели" },
-  { id: "task", label: "Задачи" },
   { id: "project", label: "Проекты" },
+  { id: "task", label: "Задачи" },
+  { id: "model", label: "Модели" },
+  { id: "day", label: "Дни" },
+  { id: "status", label: "Статусы" },
+];
+
+const STATS_METRICS = [
+  { id: "cost", label: "Расход ($)" },
+  { id: "time", label: "Время" },
 ];
 
 const STATUS_LABELS = {
@@ -104,10 +111,11 @@ export default class AutofixerPanel extends View {
     this.projectDetail = null;
     this.sprintState = null;
 
-    // Costs tab state
+    // Statistics tab state
     this.costPeriod = "7d";
     this.costProject = "";
-    this.costDim = "model"; // "model" | "task" | "project"
+    this.costDim = "project"; // "project" | "task" | "model" | "day" | "status"
+    this.costMetric = "cost"; // "cost" | "time"
     this.costsData = null;
 
     // Inline analyzer-first ticket/idea intake view state
@@ -340,7 +348,7 @@ export default class AutofixerPanel extends View {
   buildCostsQuery() {
     const params = [`period=${encodeURIComponent(this.costPeriod || "7d")}`];
     if (this.costProject) params.push(`project_id=${encodeURIComponent(this.costProject)}`);
-    return `/api/v1/costs?${params.join("&")}`;
+    return `/api/v1/stats?${params.join("&")}`;
   }
 
   async refresh(cx) {
@@ -886,7 +894,7 @@ export default class AutofixerPanel extends View {
       lines.push(
         "",
         "Работа с Autofixer Control API и трекерами проектов (AUTOFIXER_URL выставлен; AUTOFIXER_PROJECT_ID и AUTOFIXER_TASK_KEY пусты намеренно):",
-        "- Статус/проекты/задачи/расходы/сервисы доступны через Control API ($AUTOFIXER_URL/api/v1/status, /api/v1/projects, /api/v1/tasks, /api/v1/costs, /api/v1/services)",
+        "- Статус/проекты/задачи/статистика/сервисы доступны через Control API ($AUTOFIXER_URL/api/v1/status, /api/v1/projects, /api/v1/tasks, /api/v1/stats, /api/v1/services)",
         "- Для работы с трекером конкретного проекта передавай --project <project_id> (и --task <task_key>): python3 -m autofixer.cli dialog-tracker list --project <id>"
       );
     } else {
@@ -1450,6 +1458,22 @@ export default class AutofixerPanel extends View {
     return String(val);
   }
 
+  formatDuration(sec) {
+    const val = Number(sec || 0);
+    if (!Number.isFinite(val) || val <= 0) return "—";
+    if (val < 1) return "<1с";
+    if (val < 60) return `${Math.round(val)}с`;
+    const totalSec = Math.round(val);
+    if (totalSec < 3600) {
+      const m = Math.floor(totalSec / 60);
+      const s = totalSec % 60;
+      return s > 0 ? `${m}м ${s}с` : `${m}м`;
+    }
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    return m > 0 ? `${h}ч ${m}м` : `${h}ч`;
+  }
+
   formatRelTime(iso) {
     if (!iso) return "";
     const ts = Date.parse(iso);
@@ -1817,7 +1841,7 @@ export default class AutofixerPanel extends View {
                 .border_color(t.border)
                 .text_size(9.5)
                 .text_color(t.muted)
-                .tooltip("Расход этой интерактивной сессии (записывается в вкладку «Расходы»)")
+                .tooltip("Расход этой интерактивной сессии (записывается во вкладку «Статистика»)")
                 .child(
                   `$${Number(this.sessionStats.cost_usd || 0).toFixed(3)} · ${this.formatTokens(this.sessionStats.total_tokens)}`
                 )
@@ -2353,7 +2377,7 @@ export default class AutofixerPanel extends View {
           .child(
             tabBtn(
               "af-tab-costs",
-              "Расходы",
+              "Статистика",
               `$${cost}`,
               this.activeTab === "costs",
               null,
@@ -2975,7 +2999,7 @@ export default class AutofixerPanel extends View {
                   .text_size(10.5)
                   .text_color(t.dim)
                   .child(
-                    `Доска: ${[this.formatBoardLabel(task), task.board_status].filter(Boolean).join(" · ") || "-"} · Посл. попытка: ${STATUS_LABELS[task.last_run_status] || task.last_run_status || "-"} · Попыток: ${task.attempts_count} · Всего: $${Number(task.total_cost_usd || 0).toFixed(3)} (${this.formatTokens(task.total_tokens)} tok)`
+                    `Доска: ${[this.formatBoardLabel(task), task.board_status].filter(Boolean).join(" · ") || "-"} · Посл. попытка: ${STATUS_LABELS[task.last_run_status] || task.last_run_status || "-"} · Попыток: ${task.attempts_count} · Всего: $${Number(task.total_cost_usd || 0).toFixed(3)} (${this.formatTokens(task.total_tokens)} tok)${Number(task.total_duration_seconds || 0) > 0 ? ` · Время: ${this.formatDuration(task.total_duration_seconds)}` : ""}`
                   )
               )
               .when(Boolean(activeRun?.branch), (b) =>
@@ -3469,6 +3493,9 @@ export default class AutofixerPanel extends View {
                       .child(div().size(6).rounded_full().flex_none().bg(aCol))
                       .child(div().flex_none().text_size(10.5).font_medium().child(`v${att.task_version}`))
                       .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(aCol).child(STATUS_LABELS[att.status] || att.status))
+                      .when(Number(att.duration_seconds || 0) > 0, (r) =>
+                        r.child(div().flex_none().text_size(10).text_color(t.muted).child(this.formatDuration(att.duration_seconds)))
+                      )
                       .child(div().flex_none().text_size(10).text_color(t.dim).child(`$${Number(att.cost_usd || 0).toFixed(2)}`))
                       .child(div().flex_none().text_size(10).text_color(t.dim).child(this.formatRelTime(att.updated_at)));
                   })
@@ -3922,13 +3949,63 @@ export default class AutofixerPanel extends View {
 
   renderCostsTab(t) {
     const data = this.costsData;
-    const totals = data?.totals || { cost_usd: 0, tokens: 0, input_tokens: 0, output_tokens: 0, calls: 0, tasks_count: 0 };
-    const rows =
-      this.costDim === "model"
-        ? data?.by_model || []
-        : this.costDim === "task"
-          ? data?.by_task || []
-          : data?.by_project || [];
+    const totals = data?.totals || {
+      cost_usd: 0,
+      tokens: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      calls: 0,
+      tasks_count: 0,
+      runs_count: 0,
+      completed_tasks_count: 0,
+      failed_runs_count: 0,
+      success_rate_pct: 0,
+      duration_seconds: 0,
+      avg_duration_per_task_seconds: 0,
+      avg_duration_per_run_seconds: 0,
+      avg_cost_per_task_usd: 0,
+      dialog_cost_usd: 0,
+      dialog_duration_seconds: 0,
+      duration_estimated_runs: 0,
+    };
+    const dim = this.costDim || "project";
+    const supportsTimeMetric = ["project", "task", "day", "status"].includes(dim);
+    const metric = supportsTimeMetric ? (this.costMetric || "cost") : "cost";
+
+    let rows = [];
+    if (dim === "project") {
+      rows = [...(data?.by_project || [])];
+      if (metric === "time") {
+        rows.sort((a, b) => Number(b.duration_seconds || 0) - Number(a.duration_seconds || 0) || Number(b.cost_usd || 0) - Number(a.cost_usd || 0));
+      }
+    } else if (dim === "task") {
+      rows = [...(data?.by_task || [])];
+      if (metric === "time") {
+        rows.sort((a, b) => Number(b.duration_seconds || 0) - Number(a.duration_seconds || 0) || Number(b.cost_usd || 0) - Number(a.cost_usd || 0));
+      }
+    } else if (dim === "model") {
+      rows = data?.by_model || [];
+    } else if (dim === "status") {
+      rows = [...(data?.by_status || [])];
+      if (metric === "time") {
+        rows.sort((a, b) => Number(b.duration_seconds || 0) - Number(a.duration_seconds || 0) || Number(b.runs_count || 0) - Number(a.runs_count || 0));
+      } else {
+        rows.sort((a, b) => Number(b.cost_usd || 0) - Number(a.cost_usd || 0) || Number(b.runs_count || 0) - Number(a.runs_count || 0));
+      }
+    } else {
+      rows = (data?.by_day || []).slice(0, 14);
+    }
+
+    const maxDayVal =
+      dim === "day"
+        ? Math.max(0.0001, ...rows.map((x) => Number(metric === "time" ? (x.duration_seconds || 0) : (x.cost_usd || 0))))
+        : 1;
+
+    const durPrefix = Number(totals.duration_estimated_runs || 0) > 0 && Number(totals.duration_seconds || 0) > 0 ? "~" : "";
+    const totalDurStr = Number(totals.duration_seconds || 0) > 0 ? `${durPrefix}${this.formatDuration(totals.duration_seconds)}` : "—";
+    const avgCostTask = totals.tasks_count > 0 ? `$${Number(totals.avg_cost_per_task_usd || 0).toFixed(2)}/зад.` : "—";
+    const avgDurTask = Number(totals.avg_duration_per_task_seconds || 0) > 0 ? `${this.formatDuration(totals.avg_duration_per_task_seconds)}/зад.` : "—";
+    const avgDurRun = Number(totals.avg_duration_per_run_seconds || 0) > 0 ? `${this.formatDuration(totals.avg_duration_per_run_seconds)}/прог.` : "—";
 
     const shareBar = (pct, col) => {
       const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
@@ -3986,12 +4063,12 @@ export default class AutofixerPanel extends View {
             )
         )
       )
-      // KPI summary card
+      // KPI summary card (Spend, Time, Outcomes, Tokens)
       .child(
         v_flex()
           .w_full()
           .min_w(0)
-          .gap(3)
+          .gap(4)
           .p(9)
           .rounded(6)
           .bg(t.raised)
@@ -4001,18 +4078,37 @@ export default class AutofixerPanel extends View {
             h_flex()
               .w_full()
               .items_center()
-              .gap(6)
+              .gap(8)
               .child(div().text_size(14).font_semibold().text_color(t.foreground).child(`$${Number(totals.cost_usd || 0).toFixed(2)}`))
+              .child(
+                div()
+                  .text_size(12.5)
+                  .font_semibold()
+                  .text_color(t.accent || t.working)
+                  .tooltip("Активное время работы агента (без учёта ожидания аппрувов и мерджа PR)")
+                  .child(totalDurStr)
+              )
               .child(div().flex_1())
               .child(div().text_size(10.5).text_color(t.muted).child(`${this.formatTokens(totals.tokens)} tok`))
           )
           .child(
             div()
               .w_full()
+              .whitespace_normal()
               .text_size(10)
               .text_color(t.dim)
               .child(
-                `Вызовов: ${totals.calls} · Задач: ${totals.tasks_count}${totals.input_tokens || totals.output_tokens ? ` · in/out: ${this.formatTokens(totals.input_tokens)}/${this.formatTokens(totals.output_tokens)}` : ""}`
+                `Ср.: ${avgCostTask} · ${avgDurTask} · ${avgDurRun}${Number(totals.dialog_cost_usd || 0) > 0 ? ` · диалоги $${Number(totals.dialog_cost_usd).toFixed(2)}` : ""}${Number(totals.dialog_duration_seconds || 0) > 0 ? ` (${this.formatDuration(totals.dialog_duration_seconds)})` : ""}`
+              )
+          )
+          .child(
+            div()
+              .w_full()
+              .whitespace_normal()
+              .text_size(10)
+              .text_color(t.dim)
+              .child(
+                `Задач: ${totals.tasks_count || 0} · Прогонов: ${totals.runs_count || 0} · Готово: ${totals.completed_tasks_count || 0}${totals.completed_tasks_count > 0 ? ` (${Number(totals.success_rate_pct || 0).toFixed(0)}%)` : ""} · Ошибок: ${totals.failed_runs_count || 0} · Вызовов: ${totals.calls || 0}`
               )
           )
       )
@@ -4021,47 +4117,129 @@ export default class AutofixerPanel extends View {
         h_flex()
           .w_full()
           .min_w(0)
+          .flex_wrap()
           .gap(4)
           .children(
             COST_DIMS.map((d) =>
-              this.renderChip(t, `af-cdim-${d.id}`, d.label, this.costDim === d.id, (_ev, cx) => {
+              this.renderChip(t, `af-cdim-${d.id}`, d.label, dim === d.id, (_ev, cx) => {
                 this.costDim = d.id;
                 cx.notify();
               })
             )
           )
       )
-      .when(!data, (el) => el.child(div().px(4).text_size(11).text_color(t.dim).child("Загрузка статистики расходов...")))
+      // Metric toggle (Cost vs Time)
+      .when(supportsTimeMetric, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .flex_wrap()
+            .gap(4)
+            .children(
+              STATS_METRICS.map((m) =>
+                this.renderChip(t, `af-cmet-${m.id}`, m.label, metric === m.id, (_ev, cx) => {
+                  this.costMetric = m.id;
+                  cx.notify();
+                })
+              )
+            )
+        )
+      )
+      .when(!data, (el) => el.child(div().px(4).text_size(11).text_color(t.dim).child("Загрузка статистики...")))
       .when(Boolean(data && rows.length === 0), (el) =>
-        el.child(div().px(4).text_size(11).text_color(t.dim).child("Нет расходов за выбранный период"))
+        el.child(div().px(4).text_size(11).text_color(t.dim).child("Нет данных за выбранный период"))
       )
       .children(
-        rows.slice(0, 30).map((row, idx) => {
-          const pct = Number(row.share_pct || 0);
-          const costStr = `$${Number(row.cost_usd || 0).toFixed(2)}`;
+        rows.slice(0, 35).map((row, idx) => {
           let title = "";
           let sub = "";
-          if (this.costDim === "model") {
-            title = row.legacy ? "(до учёта моделей)" : row.model;
-            sub = [row.provider, row.tier, `${this.formatTokens(row.tokens)} tok`, `${row.calls} выз.`].filter(Boolean).join(" · ");
-          } else if (this.costDim === "task") {
-            const pLabel = row.project_id === PANEL_SCOPE_ID ? "Панель" : row.project_id;
-            title = row.task_title ? `${row.task_key} — ${row.task_title}` : `${pLabel}/${row.task_key}`;
-            sub = [pLabel, `${this.formatTokens(row.tokens)} tok`, `${row.calls} выз.`].filter(Boolean).join(" · ");
-          } else {
+          let pct = Number(row.share_pct || 0);
+          let primary = `$${Number(row.cost_usd || 0).toFixed(2)}`;
+          let secondary = "";
+          let clickTask = null;
+
+          if (dim === "project") {
+            const dur = this.formatDuration(row.duration_seconds);
+            const avgC = row.tasks_count > 0 ? `$${Number(row.avg_cost_per_task_usd || 0).toFixed(2)}` : "—";
+            const avgD = Number(row.avg_duration_per_task_seconds || 0) > 0 ? this.formatDuration(row.avg_duration_per_task_seconds) : "—";
             title = row.project_id === PANEL_SCOPE_ID ? "Панель" : (row.project_id || "-");
             sub = [
-              `${this.formatTokens(row.tokens)} tok`,
-              `${row.calls} выз.`,
-              `${row.tasks_count} зад.`,
-              row.daily_limit_usd ? `лим./день: $${Number(row.daily_limit_usd).toFixed(0)}` : "",
+              `${row.tasks_count || 0} зад. (${row.runs_count || 0} прог.)`,
+              `ср. ${avgC} / ${avgD}`,
+              row.completed_tasks_count > 0 ? `готово ${row.completed_tasks_count} (${Number(row.success_rate_pct || 0).toFixed(0)}%)` : "",
+              row.daily_limit_usd ? `лим./день $${Number(row.daily_limit_usd).toFixed(0)}` : "",
             ]
               .filter(Boolean)
               .join(" · ");
+            pct = metric === "time" ? Number(row.duration_share_pct || 0) : Number(row.share_pct || 0);
+            primary = metric === "time" ? dur : `$${Number(row.cost_usd || 0).toFixed(2)}`;
+            secondary = metric === "time" ? `$${Number(row.cost_usd || 0).toFixed(2)}` : dur;
+          } else if (dim === "task") {
+            const pLabel = row.project_id === PANEL_SCOPE_ID ? "Панель" : row.project_id;
+            const isSynthetic = ["(system/other)", "(project dialog)", "(panel dialog)"].includes(row.task_key);
+            const rawDur = this.formatDuration(row.duration_seconds);
+            const dur = row.duration_estimated && rawDur !== "—" ? `~${rawDur}` : rawDur;
+            const stLbl = row.status ? (STATUS_LABELS[row.status] || row.status) : "";
+            title = row.task_title ? `${row.task_key} — ${row.task_title}` : `${pLabel}/${row.task_key}`;
+            sub = [
+              pLabel,
+              stLbl,
+              row.attempts_count > 0 ? `${row.attempts_count} поп.` : "",
+              `${this.formatTokens(row.tokens)} tok`,
+              Number(row.dialog_cost_usd || 0) > 0 && !isSynthetic ? `диалог $${Number(row.dialog_cost_usd).toFixed(2)}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            pct = metric === "time" ? Number(row.duration_share_pct || 0) : Number(row.share_pct || 0);
+            primary = metric === "time" ? dur : `$${Number(row.cost_usd || 0).toFixed(2)}`;
+            secondary = metric === "time" ? `$${Number(row.cost_usd || 0).toFixed(2)}` : dur;
+            if (!isSynthetic && row.project_id && row.project_id !== PANEL_SCOPE_ID) {
+              clickTask = { project_id: row.project_id, task_key: row.task_key };
+            }
+          } else if (dim === "model") {
+            title = row.legacy ? "(до учёта моделей)" : row.model;
+            const avgC = row.calls > 0 ? `ср. $${Number(row.avg_cost_per_call_usd || 0).toFixed(3)}` : "";
+            const avgD = Number(row.avg_call_duration_seconds || 0) > 0 ? `ср. ${this.formatDuration(row.avg_call_duration_seconds)}/выз.` : "";
+            sub = [row.provider, row.tier, `${this.formatTokens(row.tokens)} tok`, `${row.calls} выз.`, avgC, avgD]
+              .filter(Boolean)
+              .join(" · ");
+            pct = Number(row.share_pct || 0);
+            primary = `$${Number(row.cost_usd || 0).toFixed(2)}`;
+            secondary = Number(row.duration_seconds || 0) > 0 ? this.formatDuration(row.duration_seconds) : `${pct}%`;
+          } else if (dim === "status") {
+            const dur = this.formatDuration(row.duration_seconds);
+            title = STATUS_LABELS[row.status] || row.status;
+            sub = [
+              `${row.runs_count || 0} прог.`,
+              `${row.tasks_count || 0} зад.`,
+              `расход ${Number(row.share_pct || 0).toFixed(1)}%`,
+              Number(row.duration_share_pct || 0) > 0 ? `время ${Number(row.duration_share_pct).toFixed(1)}%` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            pct = metric === "time" ? Number(row.duration_share_pct || 0) : Number(row.share_pct || 0);
+            primary = metric === "time" ? dur : `$${Number(row.cost_usd || 0).toFixed(2)}`;
+            secondary = metric === "time" ? `$${Number(row.cost_usd || 0).toFixed(2)}` : dur;
+          } else {
+            const dur = this.formatDuration(row.duration_seconds);
+            const val = Number(metric === "time" ? (row.duration_seconds || 0) : (row.cost_usd || 0));
+            title = row.day;
+            sub = [
+              `${row.tasks_count || 0} зад.`,
+              `${row.runs_count || 0} прог.`,
+              row.completed_tasks_count > 0 ? `готово ${row.completed_tasks_count}` : "",
+              `${this.formatTokens(row.tokens)} tok`,
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            pct = Math.round((val / maxDayVal) * 100);
+            primary = metric === "time" ? dur : `$${Number(row.cost_usd || 0).toFixed(2)}`;
+            secondary = metric === "time" ? `$${Number(row.cost_usd || 0).toFixed(2)}` : dur;
           }
 
-          return v_flex()
-            .id(`af-crow-${this.costDim}-${idx}`)
+          let card = v_flex()
+            .id(`af-crow-${dim}-${idx}`)
             .w_full()
             .min_w(0)
             .gap(4)
@@ -4076,11 +4254,24 @@ export default class AutofixerPanel extends View {
                 .items_center()
                 .gap(6)
                 .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().tooltip(title).child(title))
-                .child(div().flex_none().text_size(10).text_color(t.dim).child(`${pct}%`))
-                .child(div().flex_none().text_size(11).font_semibold().text_color(t.foreground).child(costStr))
+                .when(Boolean(secondary && secondary !== "—"), (r) =>
+                  r.child(div().flex_none().text_size(10).text_color(t.dim).child(secondary))
+                )
+                .child(div().flex_none().text_size(11).font_semibold().text_color(t.foreground).child(primary))
             )
             .child(shareBar(pct, row.legacy ? t.muted : t.accent || t.working))
-            .child(div().w_full().min_w(0).truncate().text_size(10).text_color(t.dim).child(sub));
+            .child(div().w_full().min_w(0).truncate().text_size(10).text_color(t.dim).tooltip(sub).child(sub));
+
+          if (clickTask) {
+            card = card
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_ev, clickCx) => {
+                this.activeTab = "tasks";
+                this.openTaskDetail(clickCx, clickTask.project_id, clickTask.task_key);
+              });
+          }
+          return card;
         })
       );
   }

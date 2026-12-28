@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 import json
 import subprocess
+import time
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -121,6 +122,44 @@ class WorkflowEngine:
         base_run_id = str(uuid5(NAMESPACE_URL, f"autofixer/{profile.id}/{task.board_id}/{task.key}/{task.version}"))
         existing_run = self.store.get_run(base_run_id)
         run_id = str(uuid4()) if (existing_run is not None and approved_plan is None) else base_run_id
+        exec_t0 = time.monotonic()
+        try:
+            return self._execute_run(
+                run_id=run_id,
+                profile=profile,
+                task=task,
+                work_type=work_type,
+                complexity=complexity,
+                receipt_store=receipt_store,
+                can_publish=can_publish,
+                approved_plan=approved_plan,
+                is_backlog=is_backlog,
+                tracker=tracker,
+            )
+        finally:
+            elapsed = max(0.0, time.monotonic() - exec_t0)
+            ledger_tokens, ledger_cost = self.store.get_run_usage(run_id)
+            self.store.finalize_run_metrics(
+                run_id,
+                duration_seconds_delta=elapsed,
+                tokens_used=ledger_tokens,
+                cost_usd=ledger_cost,
+            )
+
+    def _execute_run(
+        self,
+        *,
+        run_id: str,
+        profile: ProjectProfile,
+        task: Task,
+        work_type: WorkType = "bug",
+        complexity: ComplexityTier = "low",
+        receipt_store: ReceiptStore | None = None,
+        can_publish: Callable[[], bool] | None = None,
+        approved_plan: dict[str, Any] | None = None,
+        is_backlog: bool = False,
+        tracker: Any | None = None,
+    ) -> WorkflowOutcome:
         self.store.upsert_run(
             run_id=run_id,
             project_id=profile.id,

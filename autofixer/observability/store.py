@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens_used INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0.0,
     is_backlog INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL DEFAULT '',
+    finished_at TEXT NOT NULL DEFAULT '',
+    duration_seconds REAL NOT NULL DEFAULT 0.0,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_project_status ON runs(project_id, status);
@@ -72,6 +75,7 @@ CREATE TABLE IF NOT EXISTS budget_usage (
     stage TEXT NOT NULL DEFAULT '',
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
     recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_budget_day_project ON budget_usage(day, project_id);
@@ -265,9 +269,59 @@ TERMINAL_BOARD_STATUSES = frozenset(
     {"done", "closed", "resolved", "completed", "merged", "готово", "выполнено", "закрыто"}
 )
 
+_NON_EXEC_EVENT_STAGES = frozenset(
+    {
+        "board_poll",
+        "pr_merged",
+        "pr_conflict",
+        "task_dialog",
+        "project_dialog",
+        "panel_dialog",
+        "approval_approved",
+        "approval_rejected",
+        "task_unblock",
+        "supervisor_unblock",
+        "supervisor_stale",
+        "supervisor_mcp",
+        "supervisor_self_repair",
+        "runtime_deploy",
+        "control_pause",
+        "control_resume",
+        "task_queue_updated",
+        "project_limits_update",
+        "tracker_outbox",
+        "tracker_comment",
+        "tracker_update",
+        "tracker_create",
+        "dialog_session_started",
+        "dialog_session_closed",
+    }
+)
+_DIALOG_BUDGET_STAGES = frozenset({"dialog_chat", "interactive_dialog"})
+_COMPLETED_RUN_STATUSES = frozenset({"merged", "already_done", "obsolete", "closed_externally"})
+_FAILED_RUN_STATUSES = frozenset({"failed", "error", "timed_out", "budget_exhausted"})
+_IN_FLIGHT_RUN_STATUSES = frozenset(
+    {"running", "queued", "held", "awaiting_approval", "published", "in_review", "pr_conflict", "approved", "paused"}
+)
+_HIST_GAP_CAP_SECONDS = 1800.0
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_iso_ts(raw: str) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 _CHAT_MSG_REF_RE = re.compile(
@@ -314,6 +368,12 @@ class StateStore:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN board_synced_at TEXT NOT NULL DEFAULT ''")
             if "sprint_id" not in cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN sprint_id TEXT NOT NULL DEFAULT ''")
+            if "started_at" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''")
+            if "finished_at" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN finished_at TEXT NOT NULL DEFAULT ''")
+            if "duration_seconds" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN duration_seconds REAL NOT NULL DEFAULT 0.0")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_runs_project_task_updated ON runs(project_id, task_key, updated_at DESC)"
             )
@@ -325,6 +385,7 @@ class StateStore:
                 ("stage", "TEXT NOT NULL DEFAULT ''"),
                 ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in bcols:
                     self._conn.execute(f"ALTER TABLE budget_usage ADD COLUMN {col_name} {col_def}")
@@ -463,18 +524,25 @@ class StateStore:
         tokens_used: int = 0,
         cost_usd: float = 0.0,
         is_backlog: bool | None = None,
+        started_at: str = "",
+        finished_at: str = "",
+        duration_seconds_delta: float = 0.0,
     ) -> None:
         bl_val = 1 if is_backlog else 0
         bl_set = 1 if is_backlog is not None else 0
         clean_title = self._sanitize_title(task_title)
         clean_url = self._sanitize_ticket_url(ticket_url)
         clean_sprint = str(sprint_id or "").strip()[:80]
+        now_iso = _now_iso()
+        start_val = str(started_at or "").strip() or now_iso
+        finish_val = str(finished_at or "").strip()
+        dur_delta = max(0.0, float(duration_seconds_delta or 0.0))
         with self._lock:
             self._conn.execute(
                 "INSERT INTO runs(run_id, project_id, board_id, task_key, task_version, work_type, complexity, "
                 "status, branch, repos_json, pr_urls_json, diff_text, summary, task_title, ticket_url, sprint_id, "
-                "tokens_used, cost_usd, is_backlog, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "tokens_used, cost_usd, is_backlog, started_at, finished_at, duration_seconds, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(run_id) DO UPDATE SET "
                 "work_type=excluded.work_type, complexity=excluded.complexity, status=excluded.status, "
                 "branch=CASE WHEN excluded.branch != '' THEN excluded.branch ELSE runs.branch END, "
@@ -488,6 +556,9 @@ class StateStore:
                 "tokens_used=MAX(runs.tokens_used, excluded.tokens_used), "
                 "cost_usd=MAX(runs.cost_usd, excluded.cost_usd), "
                 "is_backlog=CASE WHEN ? = 1 THEN excluded.is_backlog ELSE runs.is_backlog END, "
+                "started_at=CASE WHEN runs.started_at != '' THEN runs.started_at ELSE excluded.started_at END, "
+                "finished_at=CASE WHEN excluded.finished_at != '' THEN excluded.finished_at ELSE runs.finished_at END, "
+                "duration_seconds=runs.duration_seconds + excluded.duration_seconds, "
                 "updated_at=excluded.updated_at",
                 (
                     run_id,
@@ -509,9 +580,38 @@ class StateStore:
                     tokens_used,
                     cost_usd,
                     bl_val,
-                    _now_iso(),
+                    start_val,
+                    finish_val,
+                    dur_delta,
+                    now_iso,
                     bl_set,
                 ),
+            )
+            self._conn.commit()
+
+    def finalize_run_metrics(
+        self,
+        run_id: str,
+        *,
+        duration_seconds_delta: float = 0.0,
+        finished_at: str = "",
+        tokens_used: int = 0,
+        cost_usd: float = 0.0,
+    ) -> None:
+        """Accumulate active execution duration and flush authoritative spend without altering run status."""
+        dur_delta = max(0.0, float(duration_seconds_delta or 0.0))
+        fin = str(finished_at or "").strip() or _now_iso()
+        toks = max(0, int(tokens_used or 0))
+        cost = max(0.0, float(cost_usd or 0.0))
+        with self._lock:
+            self._conn.execute(
+                "UPDATE runs SET "
+                "duration_seconds = duration_seconds + ?, "
+                "finished_at = CASE WHEN ? != '' THEN ? ELSE finished_at END, "
+                "tokens_used = MAX(tokens_used, ?), "
+                "cost_usd = MAX(cost_usd, ?) "
+                "WHERE run_id = ?",
+                (dur_delta, fin, fin, toks, cost, run_id),
             )
             self._conn.commit()
 
@@ -545,7 +645,8 @@ class StateStore:
             rows = self._conn.execute(
                 "SELECT run_id, project_id, board_id, task_key, task_version, work_type, complexity, "
                 "status, branch, repos_json, pr_urls_json, summary, task_title, ticket_url, "
-                "board_status, board_synced_at, sprint_id, tokens_used, cost_usd, is_backlog, updated_at "
+                "board_status, board_synced_at, sprint_id, tokens_used, cost_usd, is_backlog, "
+                "started_at, finished_at, duration_seconds, updated_at "
                 "FROM runs WHERE project_id = ? AND task_key = ? "
                 "ORDER BY updated_at DESC, task_version DESC LIMIT ?",
                 (project_id, task_key, limit),
@@ -719,7 +820,8 @@ class StateStore:
             rows = self._conn.execute(
                 f"SELECT run_id, project_id, board_id, task_key, task_version, work_type, complexity, "
                 f"status, branch, repos_json, pr_urls_json, summary, task_title, ticket_url, "
-                f"board_status, board_synced_at, sprint_id, tokens_used, cost_usd, is_backlog, updated_at "
+                f"board_status, board_synced_at, sprint_id, tokens_used, cost_usd, is_backlog, "
+                f"started_at, finished_at, duration_seconds, updated_at "
                 f"FROM runs {where} ORDER BY updated_at DESC, task_version DESC",
                 params,
             ).fetchall()
@@ -794,12 +896,14 @@ class StateStore:
         stage: str = "",
         input_tokens: int = 0,
         output_tokens: int = 0,
+        duration_ms: int = 0,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO budget_usage("
-                "day, project_id, run_id, tokens, cost_usd, model, provider, tier, stage, input_tokens, output_tokens, recorded_at"
-                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "day, project_id, run_id, tokens, cost_usd, model, provider, tier, stage, "
+                "input_tokens, output_tokens, duration_ms, recorded_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     day,
                     project_id,
@@ -812,72 +916,291 @@ class StateStore:
                     str(stage or "")[:60],
                     int(input_tokens or 0),
                     int(output_tokens or 0),
+                    max(0, int(duration_ms or 0)),
                     _now_iso(),
                 ),
             )
             self._conn.commit()
 
-    def get_cost_analytics(
+    def resolve_run_durations(self, run_rows: list[dict[str, Any]]) -> dict[str, tuple[float, bool]]:
+        """Resolve (duration_seconds, is_estimated) for each run, using gap-segmented fallback when unrecorded."""
+        resolved: dict[str, tuple[float, bool]] = {}
+        missing_ids: list[str] = []
+        for r in run_rows:
+            rid = str(r.get("run_id") or "")
+            if not rid or rid in resolved:
+                continue
+            recorded = float(r.get("duration_seconds") or 0.0)
+            if recorded > 0.0:
+                resolved[rid] = (round(recorded, 1), False)
+            else:
+                missing_ids.append(rid)
+
+        if not missing_ids:
+            return resolved
+
+        pts_by_run: dict[str, list[datetime]] = {rid: [] for rid in missing_ids}
+        llm_ms_by_run: dict[str, int] = {rid: 0 for rid in missing_ids}
+        # Batch in chunks of 400 to stay comfortably under SQLite bind-parameter limits
+        with self._lock:
+            for start in range(0, len(missing_ids), 400):
+                chunk = missing_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                ev_rows = self._conn.execute(
+                    f"SELECT run_id, stage, occurred_at FROM events WHERE run_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for er in ev_rows:
+                    if str(er["stage"] or "") in _NON_EXEC_EVENT_STAGES:
+                        continue
+                    ts = _parse_iso_ts(str(er["occurred_at"] or ""))
+                    if ts is not None:
+                        pts_by_run[str(er["run_id"])].append(ts)
+
+                bu_rows = self._conn.execute(
+                    f"SELECT run_id, stage, recorded_at, duration_ms FROM budget_usage WHERE run_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for br in bu_rows:
+                    if str(br["stage"] or "") in _DIALOG_BUDGET_STAGES:
+                        continue
+                    rid = str(br["run_id"])
+                    ts = _parse_iso_ts(str(br["recorded_at"] or ""))
+                    if ts is not None:
+                        pts_by_run[rid].append(ts)
+                    llm_ms_by_run[rid] += max(0, int(br["duration_ms"] or 0))
+
+        for rid in missing_ids:
+            pts = sorted(pts_by_run[rid])
+            span = 0.0
+            for idx in range(1, len(pts)):
+                dt = (pts[idx] - pts[idx - 1]).total_seconds()
+                if 0.0 < dt <= _HIST_GAP_CAP_SECONDS:
+                    span += dt
+            if span <= 0.0 and llm_ms_by_run[rid] > 0:
+                span = llm_ms_by_run[rid] / 1000.0
+            resolved[rid] = (round(span, 1), span > 0.0)
+        return resolved
+
+    def get_statistics(
         self,
         *,
         since_day: str | None = None,
         project_id: str | None = None,
+        include_zero_cost_runs: bool = True,
     ) -> dict[str, Any]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        bu_clauses: list[str] = []
+        bu_params: list[Any] = []
         if since_day:
-            clauses.append("b.day >= ?")
-            params.append(since_day)
+            bu_clauses.append("b.day >= ?")
+            bu_params.append(since_day)
         if project_id:
-            clauses.append("b.project_id = ?")
-            params.append(project_id)
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            bu_clauses.append("b.project_id = ?")
+            bu_params.append(project_id)
+        bu_where = ("WHERE " + " AND ".join(bu_clauses)) if bu_clauses else ""
+
+        run_clauses: list[str] = []
+        run_params: list[Any] = []
+        if since_day:
+            run_clauses.append("substr(COALESCE(NULLIF(started_at, ''), updated_at), 1, 10) >= ?")
+            run_params.append(since_day)
+        if project_id:
+            run_clauses.append("project_id = ?")
+            run_params.append(project_id)
+        run_where = ("WHERE " + " AND ".join(run_clauses)) if run_clauses else ""
+
+        dlg_clauses: list[str] = []
+        dlg_params: list[Any] = []
+        if since_day:
+            dlg_clauses.append("substr(started_at, 1, 10) >= ?")
+            dlg_params.append(since_day)
+        if project_id:
+            dlg_clauses.append("project_id = ?")
+            dlg_params.append(project_id)
+        dlg_where = ("WHERE " + " AND ".join(dlg_clauses)) if dlg_clauses else ""
+
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT b.day, b.project_id, b.run_id, b.tokens, b.cost_usd, "
-                f"b.model, b.provider, b.tier, b.stage, b.input_tokens, b.output_tokens, "
-                f"r.task_key AS run_task_key, r.task_title, r.status, "
+                f"b.model, b.provider, b.tier, b.stage, b.input_tokens, b.output_tokens, b.duration_ms, "
+                f"r.task_key AS run_task_key, r.task_title, r.status, r.work_type, r.complexity, "
                 f"ds.session_id AS dlg_session_id, ds.task_key AS dlg_task_key "
                 f"FROM budget_usage b "
                 f"LEFT JOIN runs r ON r.run_id = b.run_id "
                 f"LEFT JOIN dialog_sessions ds ON ('dialog:' || ds.session_id) = b.run_id "
-                f"{where}",
-                params,
+                f"{bu_where}",
+                bu_params,
             ).fetchall()
+
+            if include_zero_cost_runs:
+                period_run_rows = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        f"SELECT run_id, project_id, task_key, task_title, work_type, complexity, "
+                        f"status, board_status, tokens_used, cost_usd, started_at, finished_at, "
+                        f"duration_seconds, updated_at FROM runs {run_where}",
+                        run_params,
+                    ).fetchall()
+                ]
+            else:
+                period_run_rows = []
+            run_map: dict[str, dict[str, Any]] = {str(r["run_id"]): r for r in period_run_rows}
+
+            # Ensure runs referenced by period budget_usage are also present in run_map
+            extra_run_ids = sorted(
+                {
+                    str(r["run_id"])
+                    for r in rows
+                    if r["run_task_key"] and str(r["run_id"]) not in run_map
+                }
+            )
+            if extra_run_ids:
+                for start in range(0, len(extra_run_ids), 400):
+                    chunk = extra_run_ids[start : start + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    extra_rows = self._conn.execute(
+                        f"SELECT run_id, project_id, task_key, task_title, work_type, complexity, "
+                        f"status, board_status, tokens_used, cost_usd, started_at, finished_at, "
+                        f"duration_seconds, updated_at FROM runs WHERE run_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for er in extra_rows:
+                        item = dict(er)
+                        run_map[str(item["run_id"])] = item
+                        period_run_rows.append(item)
+
+            dlg_sessions = [
+                dict(r)
+                for r in self._conn.execute(
+                    f"SELECT session_id, project_id, task_key, started_at, last_synced_at, closed_at, "
+                    f"cost_usd, total_tokens FROM dialog_sessions {dlg_where}",
+                    dlg_params,
+                ).fetchall()
+            ]
+
+        run_durations = self.resolve_run_durations(period_run_rows)
 
         total_cost = 0.0
         total_tokens = 0
         total_in = 0
         total_out = 0
         total_calls = len(rows)
+        total_llm_ms = 0
+        dialog_cost_total = 0.0
+        dialog_tokens_total = 0
         by_model: dict[tuple[str, str, str], dict[str, Any]] = {}
         by_task: dict[tuple[str, str], dict[str, Any]] = {}
         by_project: dict[str, dict[str, Any]] = {}
         by_day: dict[str, dict[str, Any]] = {}
+        by_stage: dict[str, dict[str, Any]] = {}
         proj_tasks: dict[str, set[str]] = {}
         all_tasks: set[tuple[str, str]] = set()
+        run_cost_in_period: dict[str, float] = {}
+
+        def _ensure_project(pid: str) -> dict[str, Any]:
+            p_entry = by_project.get(pid)
+            if p_entry is None:
+                p_entry = {
+                    "project_id": pid,
+                    "cost_usd": 0.0,
+                    "tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "calls": 0,
+                    "tasks_count": 0,
+                    "runs_count": 0,
+                    "completed_tasks_count": 0,
+                    "failed_runs_count": 0,
+                    "success_rate_pct": 0.0,
+                    "duration_seconds": 0.0,
+                    "duration_share_pct": 0.0,
+                    "avg_cost_per_task_usd": 0.0,
+                    "avg_duration_per_task_seconds": 0.0,
+                    "dialog_cost_usd": 0.0,
+                }
+                by_project[pid] = p_entry
+            return p_entry
+
+        def _ensure_task(pid: str, tk: str, *, title: str = "", st: str = "", wt: str = "", comp: str = "") -> dict[str, Any]:
+            tkey = (pid, tk)
+            t_entry = by_task.get(tkey)
+            if t_entry is None:
+                t_entry = {
+                    "project_id": pid,
+                    "task_key": tk,
+                    "task_title": title,
+                    "status": st,
+                    "work_type": wt,
+                    "complexity": comp,
+                    "attempts_count": 0,
+                    "cost_usd": 0.0,
+                    "tokens": 0,
+                    "calls": 0,
+                    "duration_seconds": 0.0,
+                    "duration_share_pct": 0.0,
+                    "avg_duration_per_attempt_seconds": 0.0,
+                    "llm_duration_seconds": 0.0,
+                    "dialog_cost_usd": 0.0,
+                    "dialog_tokens": 0,
+                    "duration_estimated": False,
+                }
+                by_task[tkey] = t_entry
+            else:
+                if not t_entry["task_title"] and title:
+                    t_entry["task_title"] = title
+                if not t_entry["status"] and st:
+                    t_entry["status"] = st
+                if not t_entry["work_type"] and wt:
+                    t_entry["work_type"] = wt
+                if not t_entry["complexity"] and comp:
+                    t_entry["complexity"] = comp
+            return t_entry
+
+        def _ensure_day(day: str) -> dict[str, Any]:
+            d_entry = by_day.get(day)
+            if d_entry is None:
+                d_entry = {
+                    "day": day,
+                    "cost_usd": 0.0,
+                    "tokens": 0,
+                    "calls": 0,
+                    "runs_count": 0,
+                    "tasks_count": 0,
+                    "completed_tasks_count": 0,
+                    "duration_seconds": 0.0,
+                }
+                by_day[day] = d_entry
+            return d_entry
 
         for r in rows:
             pid = str(r["project_id"] or "")
+            rid = str(r["run_id"] or "")
             run_tk = str(r["run_task_key"] or "").strip()
             dlg_tk = str(r["dlg_task_key"] or "").strip()
-            is_dlg = bool(r["dlg_session_id"])
+            is_dlg_session = bool(r["dlg_session_id"])
+            raw_stage = str(r["stage"] or "").strip()
+            is_dialog_usage = is_dlg_session or raw_stage in _DIALOG_BUDGET_STAGES or rid == "panel-chat"
+
             if run_tk:
                 tk = run_tk
             elif dlg_tk:
                 tk = dlg_tk
-            elif pid == "__panel__" and (is_dlg or str(r["run_id"] or "") == "panel-chat"):
+            elif pid == "__panel__" and is_dialog_usage:
                 tk = "(panel dialog)"
-            elif is_dlg:
+            elif is_dlg_session:
                 tk = "(project dialog)"
             else:
                 tk = "(system/other)"
+
             title = str(r["task_title"] or "")
             st = str(r["status"] or "")
+            wt = str(r["work_type"] or "")
+            comp = str(r["complexity"] or "")
             cost = float(r["cost_usd"] or 0.0)
             toks = int(r["tokens"] or 0)
             in_toks = int(r["input_tokens"] or 0)
             out_toks = int(r["output_tokens"] or 0)
+            dur_ms = max(0, int(r["duration_ms"] or 0))
             day = str(r["day"] or "")
             raw_model = str(r["model"] or "").strip()
             raw_prov = str(r["provider"] or "").strip()
@@ -887,6 +1210,13 @@ class StateStore:
             total_tokens += toks
             total_in += in_toks
             total_out += out_toks
+            total_llm_ms += dur_ms
+            if is_dialog_usage:
+                dialog_cost_total += cost
+                dialog_tokens_total += toks
+            if run_tk and rid:
+                run_cost_in_period[rid] = run_cost_in_period.get(rid, 0.0) + cost
+
             if tk not in ("(system/other)", "(project dialog)", "(panel dialog)"):
                 all_tasks.add((pid, tk))
                 proj_tasks.setdefault(pid, set()).add(tk)
@@ -904,6 +1234,7 @@ class StateStore:
                     "input_tokens": 0,
                     "output_tokens": 0,
                     "calls": 0,
+                    "duration_seconds": 0.0,
                 }
                 by_model[mkey] = m_entry
             m_entry["cost_usd"] += cost
@@ -911,70 +1242,224 @@ class StateStore:
             m_entry["input_tokens"] += in_toks
             m_entry["output_tokens"] += out_toks
             m_entry["calls"] += 1
+            m_entry["duration_seconds"] += dur_ms / 1000.0
 
-            tkey = (pid, tk)
-            t_entry = by_task.get(tkey)
-            if t_entry is None:
-                t_entry = {
-                    "project_id": pid,
-                    "task_key": tk,
-                    "task_title": title,
-                    "status": st,
+            st_key = raw_stage or "(legacy)"
+            st_entry = by_stage.get(st_key)
+            if st_entry is None:
+                st_entry = {
+                    "stage": st_key,
+                    "legacy": not bool(raw_stage),
                     "cost_usd": 0.0,
                     "tokens": 0,
                     "calls": 0,
+                    "duration_seconds": 0.0,
                 }
-                by_task[tkey] = t_entry
+                by_stage[st_key] = st_entry
+            st_entry["cost_usd"] += cost
+            st_entry["tokens"] += toks
+            st_entry["calls"] += 1
+            st_entry["duration_seconds"] += dur_ms / 1000.0
+
+            t_entry = _ensure_task(pid, tk, title=title, st=st, wt=wt, comp=comp)
             t_entry["cost_usd"] += cost
             t_entry["tokens"] += toks
             t_entry["calls"] += 1
-            if not t_entry["task_title"] and title:
-                t_entry["task_title"] = title
-            if not t_entry["status"] and st:
-                t_entry["status"] = st
+            t_entry["llm_duration_seconds"] += dur_ms / 1000.0
+            if is_dialog_usage:
+                t_entry["dialog_cost_usd"] += cost
+                t_entry["dialog_tokens"] += toks
 
-            p_entry = by_project.get(pid)
-            if p_entry is None:
-                p_entry = {
-                    "project_id": pid,
-                    "cost_usd": 0.0,
-                    "tokens": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "calls": 0,
-                    "tasks_count": 0,
-                }
-                by_project[pid] = p_entry
+            p_entry = _ensure_project(pid)
             p_entry["cost_usd"] += cost
             p_entry["tokens"] += toks
             p_entry["input_tokens"] += in_toks
             p_entry["output_tokens"] += out_toks
             p_entry["calls"] += 1
+            if is_dialog_usage:
+                p_entry["dialog_cost_usd"] += cost
 
-            d_entry = by_day.get(day)
-            if d_entry is None:
-                d_entry = {"day": day, "cost_usd": 0.0, "tokens": 0, "calls": 0}
-                by_day[day] = d_entry
-            d_entry["cost_usd"] += cost
-            d_entry["tokens"] += toks
-            d_entry["calls"] += 1
+            if day:
+                d_entry = _ensure_day(day)
+                d_entry["cost_usd"] += cost
+                d_entry["tokens"] += toks
+                d_entry["calls"] += 1
 
-        def _finalize(entries: list[dict[str, Any]], limit: int | None = None) -> list[dict[str, Any]]:
-            entries.sort(key=lambda x: (-float(x["cost_usd"]), -int(x["tokens"])))
+        # Aggregate run outcomes & active execution durations
+        total_duration = 0.0
+        duration_estimated_runs = 0
+        merged_runs_count = 0
+        published_runs_count = 0
+        failed_runs_count = 0
+        by_status: dict[str, dict[str, Any]] = {}
+        status_tasks: dict[str, set[tuple[str, str]]] = {}
+        day_tasks: dict[str, set[tuple[str, str]]] = {}
+        day_completed_tasks: dict[str, set[tuple[str, str]]] = {}
+        # Track latest run status per (project_id, task_key) for completion/success-rate stats
+        task_latest_run: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for r in period_run_rows:
+            rid = str(r["run_id"])
+            pid = str(r["project_id"] or "")
+            tk = str(r["task_key"] or "").strip()
+            st = str(r["status"] or "").strip().lower() or "unknown"
+            bs = str(r["board_status"] or "").strip().lower()
+            wt = str(r["work_type"] or "")
+            comp = str(r["complexity"] or "")
+            title = str(r["task_title"] or "")
+            dur_s, is_est = run_durations.get(rid, (0.0, False))
+            total_duration += dur_s
+            if is_est:
+                duration_estimated_runs += 1
+            if st == "merged":
+                merged_runs_count += 1
+            if st == "published":
+                published_runs_count += 1
+            if st in _FAILED_RUN_STATUSES:
+                failed_runs_count += 1
+
+            r_day = str(r.get("started_at") or r.get("updated_at") or "")[:10]
+            r_cost = run_cost_in_period.get(rid, 0.0)
+
+            p_entry = _ensure_project(pid)
+            p_entry["runs_count"] += 1
+            p_entry["duration_seconds"] += dur_s
+            if st in _FAILED_RUN_STATUSES:
+                p_entry["failed_runs_count"] += 1
+
+            if tk:
+                all_tasks.add((pid, tk))
+                proj_tasks.setdefault(pid, set()).add(tk)
+                t_entry = _ensure_task(pid, tk, title=title, st=st, wt=wt, comp=comp)
+                t_entry["attempts_count"] += 1
+                t_entry["duration_seconds"] += dur_s
+                if is_est:
+                    t_entry["duration_estimated"] = True
+
+                prev = task_latest_run.get((pid, tk))
+                if prev is None or str(r.get("updated_at") or "") >= str(prev.get("updated_at") or ""):
+                    task_latest_run[(pid, tk)] = r
+                    t_entry["status"] = st
+                    if title:
+                        t_entry["task_title"] = title
+
+            st_bucket = by_status.get(st)
+            if st_bucket is None:
+                st_bucket = {
+                    "status": st,
+                    "runs_count": 0,
+                    "tasks_count": 0,
+                    "cost_usd": 0.0,
+                    "duration_seconds": 0.0,
+                }
+                by_status[st] = st_bucket
+            st_bucket["runs_count"] += 1
+            st_bucket["cost_usd"] += r_cost
+            st_bucket["duration_seconds"] += dur_s
+            if tk:
+                status_tasks.setdefault(st, set()).add((pid, tk))
+
+            if r_day:
+                d_entry = _ensure_day(r_day)
+                d_entry["runs_count"] += 1
+                d_entry["duration_seconds"] += dur_s
+                if tk:
+                    day_tasks.setdefault(r_day, set()).add((pid, tk))
+                    if st in _COMPLETED_RUN_STATUSES or (bs and bs in TERMINAL_BOARD_STATUSES):
+                        day_completed_tasks.setdefault(r_day, set()).add((pid, tk))
+
+        # Task completion & success rate metrics
+        completed_tasks_total = 0
+        terminal_tasks_total = 0
+        proj_completed: dict[str, int] = {}
+        proj_terminal: dict[str, int] = {}
+        for (pid, _tk), latest_r in task_latest_run.items():
+            st = str(latest_r.get("status") or "").strip().lower()
+            bs = str(latest_r.get("board_status") or "").strip().lower()
+            is_completed = st in _COMPLETED_RUN_STATUSES or (bool(bs) and bs in TERMINAL_BOARD_STATUSES)
+            if is_completed:
+                completed_tasks_total += 1
+                terminal_tasks_total += 1
+                proj_completed[pid] = proj_completed.get(pid, 0) + 1
+                proj_terminal[pid] = proj_terminal.get(pid, 0) + 1
+            elif st not in _IN_FLIGHT_RUN_STATUSES:
+                terminal_tasks_total += 1
+                proj_terminal[pid] = proj_terminal.get(pid, 0) + 1
+
+        # Interactive dialog session duration (kept separate from autonomous run time)
+        dialog_duration_seconds = 0.0
+        for ds in dlg_sessions:
+            t0 = _parse_iso_ts(str(ds.get("started_at") or ""))
+            t1 = _parse_iso_ts(str(ds.get("closed_at") or ds.get("last_synced_at") or ""))
+            if t0 is not None and t1 is not None and t1 > t0:
+                dialog_duration_seconds += (t1 - t0).total_seconds()
+
+        def _finalize_list(entries: list[dict[str, Any]], *, limit: int | None = None, sort_by_runs: bool = False) -> list[dict[str, Any]]:
+            if sort_by_runs:
+                entries.sort(key=lambda x: (-int(x.get("runs_count", 0)), -float(x.get("cost_usd", 0.0)), -float(x.get("duration_seconds", 0.0))))
+            else:
+                entries.sort(key=lambda x: (-float(x.get("cost_usd", 0.0)), -float(x.get("duration_seconds", 0.0)), -int(x.get("tokens", 0))))
             if limit is not None:
                 entries = entries[:limit]
             for e in entries:
-                c = float(e["cost_usd"])
+                c = float(e.get("cost_usd", 0.0))
                 e["cost_usd"] = round(c, 6)
                 e["share_pct"] = round((c / total_cost * 100.0) if total_cost > 0 else 0.0, 1)
+                if "duration_seconds" in e:
+                    d = float(e["duration_seconds"])
+                    e["duration_seconds"] = round(d, 1)
+                    if "duration_share_pct" in e:
+                        e["duration_share_pct"] = round((d / total_duration * 100.0) if total_duration > 0 else 0.0, 1)
             return entries
 
         for pid, p_entry in by_project.items():
-            p_entry["tasks_count"] = len(proj_tasks.get(pid, set()))
+            t_cnt = len(proj_tasks.get(pid, set()))
+            p_entry["tasks_count"] = t_cnt
+            p_comp = proj_completed.get(pid, 0)
+            p_term = proj_terminal.get(pid, 0)
+            p_entry["completed_tasks_count"] = p_comp
+            p_entry["success_rate_pct"] = round((p_comp / p_term * 100.0) if p_term > 0 else 0.0, 1)
+            p_entry["avg_cost_per_task_usd"] = round((float(p_entry["cost_usd"]) / t_cnt) if t_cnt > 0 else 0.0, 6)
+            p_entry["avg_duration_per_task_seconds"] = round((float(p_entry["duration_seconds"]) / t_cnt) if t_cnt > 0 else 0.0, 1)
+            p_entry["dialog_cost_usd"] = round(float(p_entry["dialog_cost_usd"]), 6)
+
+        real_task_durations: list[float] = []
+        for (_pid, tk), t_entry in by_task.items():
+            att = int(t_entry["attempts_count"])
+            t_entry["avg_duration_per_attempt_seconds"] = round((float(t_entry["duration_seconds"]) / att) if att > 0 else 0.0, 1)
+            t_entry["llm_duration_seconds"] = round(float(t_entry["llm_duration_seconds"]), 1)
+            t_entry["dialog_cost_usd"] = round(float(t_entry["dialog_cost_usd"]), 6)
+            if tk not in ("(system/other)", "(project dialog)", "(panel dialog)") and float(t_entry["duration_seconds"]) > 0.0:
+                real_task_durations.append(float(t_entry["duration_seconds"]))
+
+        for m_entry in by_model.values():
+            calls_n = int(m_entry["calls"])
+            m_entry["avg_cost_per_call_usd"] = round((float(m_entry["cost_usd"]) / calls_n) if calls_n > 0 else 0.0, 6)
+            m_entry["avg_call_duration_seconds"] = round((float(m_entry["duration_seconds"]) / calls_n) if calls_n > 0 else 0.0, 2)
+
+        for st, st_bucket in by_status.items():
+            st_bucket["tasks_count"] = len(status_tasks.get(st, set()))
+            st_bucket["duration_share_pct"] = 0.0
 
         days_list = sorted(by_day.values(), key=lambda x: str(x["day"]), reverse=True)[:31]
         for d_entry in days_list:
+            d_key = str(d_entry["day"])
             d_entry["cost_usd"] = round(float(d_entry["cost_usd"]), 6)
+            d_entry["duration_seconds"] = round(float(d_entry["duration_seconds"]), 1)
+            d_entry["tasks_count"] = len(day_tasks.get(d_key, set()))
+            d_entry["completed_tasks_count"] = len(day_completed_tasks.get(d_key, set()))
+
+        tasks_cnt = len(all_tasks)
+        runs_cnt = len(period_run_rows)
+        real_task_durations.sort()
+        if real_task_durations:
+            mid = len(real_task_durations) // 2
+            if len(real_task_durations) % 2 == 1:
+                median_task_dur = real_task_durations[mid]
+            else:
+                median_task_dur = (real_task_durations[mid - 1] + real_task_durations[mid]) / 2.0
+        else:
+            median_task_dur = 0.0
 
         return {
             "totals": {
@@ -983,14 +1468,43 @@ class StateStore:
                 "input_tokens": total_in,
                 "output_tokens": total_out,
                 "calls": total_calls,
-                "tasks_count": len(all_tasks),
+                "tasks_count": tasks_cnt,
                 "projects_count": len(by_project),
+                "runs_count": runs_cnt,
+                "completed_tasks_count": completed_tasks_total,
+                "merged_runs_count": merged_runs_count,
+                "published_runs_count": published_runs_count,
+                "failed_runs_count": failed_runs_count,
+                "success_rate_pct": round((completed_tasks_total / terminal_tasks_total * 100.0) if terminal_tasks_total > 0 else 0.0, 1),
+                "duration_seconds": round(total_duration, 1),
+                "avg_duration_per_run_seconds": round((total_duration / runs_cnt) if runs_cnt > 0 else 0.0, 1),
+                "avg_duration_per_task_seconds": round((total_duration / tasks_cnt) if tasks_cnt > 0 else 0.0, 1),
+                "median_duration_per_task_seconds": round(median_task_dur, 1),
+                "llm_duration_seconds": round(total_llm_ms / 1000.0, 1),
+                "avg_cost_per_task_usd": round((total_cost / tasks_cnt) if tasks_cnt > 0 else 0.0, 6),
+                "avg_cost_per_run_usd": round((total_cost / runs_cnt) if runs_cnt > 0 else 0.0, 6),
+                "avg_cost_per_completed_task_usd": round((total_cost / completed_tasks_total) if completed_tasks_total > 0 else 0.0, 6),
+                "dialog_cost_usd": round(dialog_cost_total, 6),
+                "dialog_tokens": dialog_tokens_total,
+                "dialog_sessions_count": len(dlg_sessions),
+                "dialog_duration_seconds": round(dialog_duration_seconds, 1),
+                "duration_estimated_runs": duration_estimated_runs,
             },
-            "by_model": _finalize(list(by_model.values())),
-            "by_task": _finalize(list(by_task.values()), limit=50),
-            "by_project": _finalize(list(by_project.values())),
+            "by_model": _finalize_list(list(by_model.values())),
+            "by_task": _finalize_list(list(by_task.values()), limit=50),
+            "by_project": _finalize_list(list(by_project.values())),
             "by_day": days_list,
+            "by_status": _finalize_list(list(by_status.values()), sort_by_runs=True),
+            "by_stage": _finalize_list(list(by_stage.values())),
         }
+
+    def get_cost_analytics(
+        self,
+        *,
+        since_day: str | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.get_statistics(since_day=since_day, project_id=project_id, include_zero_cost_runs=False)
 
     def get_daily_usage(self, day: str, *, project_id: str | None = None) -> tuple[int, float]:
         with self._lock:

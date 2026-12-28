@@ -6,11 +6,11 @@
 
 ## Текущий этап
 
-**Реализованы, проверены и заархивированы 16 OpenSpec-изменений (включая `telegram-persistent-sessions`, `done-lifecycle-and-sprint-feed-cleanup`, `telegram-mini-app-and-web-dialogs` и `panel-ticket-intake-routing`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI / Telegram Mini App, Herdr-мод, ClickHouse, MCP) активен.**
+**Реализованы, проверены и заархивированы 17 OpenSpec-изменений (включая `statistics-tab-and-time-analytics`, `telegram-persistent-sessions`, `done-lifecycle-and-sprint-feed-cleanup`, `telegram-mini-app-and-web-dialogs` и `panel-ticket-intake-routing`); живой контур (`autofixer-control`, `autofixer-worker.timer`, `autofixer-supervisor.timer`, `autofixer-telegram`, Web UI / Telegram Mini App, Herdr-мод, ClickHouse, MCP) активен.**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `125/125 OK`, `herdr-app check`: `passed`, `node --check`: `OK`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
+- **Docker suite (`bash check.sh all`):** `128/128 OK`, `herdr-app check`: `passed`, `node --check`: `OK`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
 - **Пошаговое агентное выполнение + независимое ревью планов (`plan_review`):** read-only Фаза 1 на сильном планере (`models.planner`, таймаут `600s`) -> текстовое ревью плана независимым ревьюером (`approved` / 1 доработка `needs_revision` / пауза `plan_review_rejected` в `awaiting_approval` с авто-возобновлением) -> последовательный `apply` по подзадачам (`900s`/`1200s`) с переносом `seed_overlay` и офлайн-проверкой в `candidate` (`1024m` RAM, `network_mode: none`).
 - **Удалённые базовые ветки, draft PR и контроль конфликтов (`git merge-tree`):** работа от `origin/master` / `origin/main` без трогания рабочей копии, авторизация Bitbucket/Forgejo через `~/.netrc`, кликабельные и копируемые ссылки PR в Vibe/Telegram/Web UI/Herdr, проверка конфликтов `git merge-tree --write-tree` до открытия PR и фоновый контроль открытых PR в супервизоре (авто-пометка `merged` с разблокировкой зависимых задач и автовозврат конфликтующих задач в `TO DO`).
 - **Снижение ложных отказов без ослабления периметра:** многострочные read-only команды (`\\\n`) и `awk`/`sed` в `AgyProvider`, допуск синтетических тестовых строк в тестовых файлах при сохранении жёсткой блокировки реальных токенов/ключей, снятие `WIP:` в Forgejo и `draft=False` в GitHub для готовности PR к ручному мерджу из панели.
@@ -60,6 +60,10 @@
   - `autofixer/core/runtime_deploy.py` (заморожен в `SelfRepairGuard.FROZEN_SAFETY_PATTERNS`): опциональная секция `[runtime.deploy]` в `execution.toml`, лок в `state_dir/leases/runtime-deploy.lock`, проверка чистоты дерева и отсутствия пересечения с `self-repair-clone`, `git fetch` + `git merge --ff-only`, офлайн smoke-check импортов и `validate-profile`, синхронный и отложенный detached-рестарт systemd-юнитов с проверкой `/openapi.json` и автооткатом на `previous_sha` при сбое.
   - В `merge_post_hook` и `SupervisorEngine` разблокировка зависимых задач `self_repair_needed` теперь выполняется строго ПОСЛЕ успешной выкладки runtime (при сбое задачи остаются заблокированы, оператору уходит алерт); добавлены CLI `autofixer deploy-runtime`, поле `runtime_deploy` в `GET /api/v1/status` и `POST /api/v1/runtime/deploy`.
   - В `workflows/engine.py` ошибки открытия workspace (`open_multi_repo_workspace`) перехватываются без падения процесса воркера, а `resolve_target_branch_name` сохраняет слэши в целевых ветках PR.
+- **Вкладка «Статистика» и учёт времени выполнения (`statistics-tab-and-time-analytics`):**
+  - SQLite: аддитивная миграция `runs.started_at`/`finished_at`/`duration_seconds` и `budget_usage.duration_ms`; замер активного времени и сброс фактических трат из `budget_usage` в `BugfixEngine.execute` (`finally:`), `duration_ms` и этапы `stage` в `ModelRouter.invoke`, честная сегментированная оценка истории (без учёта `pr_merged`/`task_dialog`/диалогов и пауз >30 мин).
+  - Control API & MCP: `GET /api/v1/stats` (и обратно-совместимый алиас `GET /api/v1/costs`), read-only MCP `autofixer_stats`, `total_duration_seconds`/`duration_seconds` в `/api/v1/tasks*`; агрегаты по расходам, времени, средним на задачу/прогон, исходам, диалогам и разрезы `by_project`, `by_task`, `by_model`, `by_day`, `by_status`, `by_stage`.
+  - Web UI (Telegram Mini App) и Herdr-мод: вкладка переименована в **«Статистика»** (`?tab=stats`/`?tab=costs`), 4 KPI-метрики, 5 разрезов (`Проекты`, `Задачи`, `Модели`, `Дни`, `Статусы`), переключатель `По расходу ($)` / `По времени`, кликабельные задачи и отображение времени в карточке задачи и попытках.
 - **Не подключено (нет внешних endpoint/DSN на хосте):** OTLP Langfuse и Sentry DSN.
 
 ### Идеи / бэклог

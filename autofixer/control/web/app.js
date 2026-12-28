@@ -33,10 +33,16 @@
   ];
 
   const COST_DIMS = [
-    { id: "model", label: "Модели" },
-    { id: "task", label: "Задачи" },
     { id: "project", label: "Проекты" },
+    { id: "task", label: "Задачи" },
+    { id: "model", label: "Модели" },
     { id: "day", label: "Дни" },
+    { id: "status", label: "Статусы" },
+  ];
+
+  const STATS_METRICS = [
+    { id: "cost", label: "По расходу ($)" },
+    { id: "time", label: "По времени" },
   ];
 
   const STATUS_LABELS = {
@@ -95,7 +101,7 @@
     selectedProjectId: null,
     projectDetail: null,
     sprintCache: {},
-    costs: { period: "7d", projectId: "", dim: "model", data: null },
+    costs: { period: "7d", projectId: "", dim: "project", metric: "cost", data: null },
     modal: null, // { type: "limits"|"task"|"project", projectId, taskKey, title, messages, busy, error, notice, draft, createTicket }
   };
 
@@ -312,6 +318,22 @@
     return String(val);
   }
 
+  function formatDuration(sec) {
+    const val = Number(sec || 0);
+    if (!Number.isFinite(val) || val <= 0) return "—";
+    if (val < 1) return "<1с";
+    if (val < 60) return `${Math.round(val)}с`;
+    const totalSec = Math.round(val);
+    if (totalSec < 3600) {
+      const m = Math.floor(totalSec / 60);
+      const s = totalSec % 60;
+      return s > 0 ? `${m}м ${s}с` : `${m}м`;
+    }
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    return m > 0 ? `${h}ч ${m}м` : `${h}ч`;
+  }
+
   function formatRelTime(iso) {
     if (!iso) return "";
     const ts = Date.parse(iso);
@@ -434,7 +456,7 @@
     const p = new URLSearchParams();
     p.set("period", state.costs.period || "7d");
     if (state.costs.projectId) p.set("project_id", state.costs.projectId);
-    return `/api/v1/costs?${p.toString()}`;
+    return `/api/v1/stats?${p.toString()}`;
   }
 
   function h(tag, attrs = {}, ...children) {
@@ -883,6 +905,9 @@
           h("span", {}, `Посл. попытка: ${STATUS_LABELS[task.last_run_status] || task.last_run_status || "-"}`),
           h("span", {}, `Попыток: ${task.attempts_count}`),
           h("span", {}, `Всего: $${Number(task.total_cost_usd || 0).toFixed(3)} (${formatTokens(task.total_tokens)} tok)`),
+          Number(task.total_duration_seconds || 0) > 0
+            ? h("span", {}, `Время: ${formatDuration(task.total_duration_seconds)}`)
+            : null,
           activeRun?.branch ? h("span", {}, `Ветка: ${activeRun.branch}`) : null
         ),
         canUnblock
@@ -1151,6 +1176,9 @@
               h("span", { class: "pill" }, STATUS_LABELS[att.status] || att.status),
               att.branch ? h("span", { class: "card-meta" }, att.branch) : null,
               h("span", { class: "card-spacer" }),
+              Number(att.duration_seconds || 0) > 0
+                ? h("span", { class: "card-meta" }, formatDuration(att.duration_seconds))
+                : null,
               h("span", { class: "card-cost" }, `$${Number(att.cost_usd || 0).toFixed(3)}`),
               h("span", { class: "card-meta" }, formatRelTime(att.updated_at))
             )
@@ -1591,88 +1619,241 @@
       }
     }
 
+    const dim = state.costs.dim || "project";
+    const supportsTimeMetric = ["project", "task", "day", "status"].includes(dim);
+    const metric = supportsTimeMetric ? (state.costs.metric || "cost") : "cost";
+    const metricWrap = $("costMetricChips");
+    if (metricWrap) {
+      metricWrap.innerHTML = "";
+      if (supportsTimeMetric) {
+        for (const m of STATS_METRICS) {
+          metricWrap.append(
+            h(
+              "button",
+              {
+                type: "button",
+                class: "chip" + (metric === m.id ? " active" : ""),
+                onclick: () => {
+                  state.costs.metric = m.id;
+                  renderCostsTab();
+                },
+              },
+              m.label
+            )
+          );
+        }
+      }
+    }
+
     const kpi = $("costKpiBar");
     const content = $("costContent");
     kpi.innerHTML = "";
     content.innerHTML = "";
     const data = state.costs.data;
     if (!data) {
-      content.append(h("div", { class: "empty-state" }, "Загрузка статистики расходов..."));
+      content.append(h("div", { class: "empty-state" }, "Загрузка статистики..."));
       return;
     }
 
     const t = data.totals || {};
-    const avgPerTask = t.tasks_count > 0 ? `$${(Number(t.cost_usd || 0) / t.tasks_count).toFixed(2)}` : "—";
+    const avgCostTask = t.tasks_count > 0 ? `$${Number(t.avg_cost_per_task_usd || 0).toFixed(2)}/зад.` : "—";
+    const dlgSub = Number(t.dialog_cost_usd || 0) > 0 ? ` · диалоги $${Number(t.dialog_cost_usd).toFixed(2)}` : "";
+    const durPrefix = Number(t.duration_estimated_runs || 0) > 0 && Number(t.duration_seconds || 0) > 0 ? "~" : "";
+    const totalDurStr = Number(t.duration_seconds || 0) > 0 ? `${durPrefix}${formatDuration(t.duration_seconds)}` : "—";
+    const avgDurTask = Number(t.avg_duration_per_task_seconds || 0) > 0 ? `${formatDuration(t.avg_duration_per_task_seconds)}/зад.` : "—";
+    const avgDurRun = Number(t.avg_duration_per_run_seconds || 0) > 0 ? `${formatDuration(t.avg_duration_per_run_seconds)}/прог.` : "—";
+    const succStr = Number(t.completed_tasks_count || 0) > 0
+      ? `готово ${t.completed_tasks_count} (${Number(t.success_rate_pct || 0).toFixed(0)}%)`
+      : `готово ${t.completed_tasks_count || 0}`;
+
     kpi.append(
-      h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Расход"), h("span", { class: "kpi-value" }, `$${Number(t.cost_usd || 0).toFixed(2)}`), h("span", { class: "kpi-sub" }, `Вызовов: ${t.calls || 0} · Задач: ${t.tasks_count || 0}`)),
-      h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Токены / Средняя"), h("span", { class: "kpi-value" }, `${formatTokens(t.tokens)} · ${avgPerTask}`), h("span", { class: "kpi-sub" }, `in ${formatTokens(t.input_tokens)} / out ${formatTokens(t.output_tokens)}`))
+      h(
+        "div",
+        { class: "kpi-card" },
+        h("span", { class: "kpi-label" }, "Расход"),
+        h("span", { class: "kpi-value" }, `$${Number(t.cost_usd || 0).toFixed(2)}`),
+        h("span", { class: "kpi-sub", title: `Ср. на задачу: ${avgCostTask}${dlgSub}` }, `ср. ${avgCostTask}${dlgSub}`)
+      ),
+      h(
+        "div",
+        {
+          class: "kpi-card",
+          title: Number(t.duration_estimated_runs || 0) > 0
+            ? `Активное время работы агента (часть исторических прогонов оценена по событиям: ${t.duration_estimated_runs})`
+            : "Активное время работы агента без учёта ожидания аппрувов и мерджа PR",
+        },
+        h("span", { class: "kpi-label" }, "Время работы"),
+        h("span", { class: "kpi-value" }, totalDurStr),
+        h("span", { class: "kpi-sub" }, `ср. ${avgDurTask} · ${avgDurRun}`)
+      ),
+      h(
+        "div",
+        { class: "kpi-card" },
+        h("span", { class: "kpi-label" }, "Задачи и прогоны"),
+        h("span", { class: "kpi-value" }, `${t.tasks_count || 0} зад. · ${t.runs_count || 0} прог.`),
+        h("span", { class: "kpi-sub" }, `${succStr} · ошибок ${t.failed_runs_count || 0}`)
+      ),
+      h(
+        "div",
+        { class: "kpi-card" },
+        h("span", { class: "kpi-label" }, "Токены и вызовы"),
+        h("span", { class: "kpi-value" }, `${formatTokens(t.tokens)} · ${t.calls || 0} выз.`),
+        h(
+          "span",
+          { class: "kpi-sub" },
+          `in ${formatTokens(t.input_tokens)} / out ${formatTokens(t.output_tokens)}${Number(t.dialog_duration_seconds || 0) > 0 ? ` · диалоги ${formatDuration(t.dialog_duration_seconds)}` : ""}`
+        )
+      )
     );
 
-    const dim = state.costs.dim || "model";
     let items = [];
-    let fmt = (x) => ({ name: "", sub: "", pct: 0, cost: 0 });
-    if (dim === "model") {
-      items = data.by_model || [];
-      fmt = (m) => ({
-        name: m.legacy ? "(до учёта моделей)" : m.model,
-        sub: [m.provider, m.tier, `${formatTokens(m.tokens)} tok`, `${m.calls} выз.`].filter(Boolean).join(" · "),
-        pct: m.share_pct,
-        cost: m.cost_usd,
-      });
-    } else if (dim === "project") {
-      items = data.by_project || [];
-      fmt = (p) => ({
-        name: p.project_id === "__panel__" ? "Панель" : (p.project_id || "-"),
-        sub: [
-          `${formatTokens(p.tokens)} tok`,
-          `${p.calls} выз.`,
-          `${p.tasks_count} зад.`,
-          p.daily_limit_usd ? `лимит/день: $${Number(p.daily_limit_usd).toFixed(0)}` : "",
-        ].filter(Boolean).join(" · "),
-        pct: p.share_pct,
-        cost: p.cost_usd,
-      });
+    let fmt = () => ({ name: "", sub: "", pct: 0, primary: "", secondary: "", onclick: null });
+    if (dim === "project") {
+      items = [...(data.by_project || [])];
+      if (metric === "time") {
+        items.sort((a, b) => Number(b.duration_seconds || 0) - Number(a.duration_seconds || 0) || Number(b.cost_usd || 0) - Number(a.cost_usd || 0));
+      }
+      fmt = (p) => {
+        const dur = formatDuration(p.duration_seconds);
+        const avgC = p.tasks_count > 0 ? `$${Number(p.avg_cost_per_task_usd || 0).toFixed(2)}` : "—";
+        const avgD = Number(p.avg_duration_per_task_seconds || 0) > 0 ? formatDuration(p.avg_duration_per_task_seconds) : "—";
+        return {
+          name: p.project_id === "__panel__" ? "Панель" : (p.project_id || "-"),
+          sub: [
+            `${p.tasks_count || 0} зад. (${p.runs_count || 0} прог.)`,
+            `ср. ${avgC} / ${avgD}`,
+            p.completed_tasks_count > 0 ? `готово ${p.completed_tasks_count} (${Number(p.success_rate_pct || 0).toFixed(0)}%)` : "",
+            p.failed_runs_count > 0 ? `ошибок ${p.failed_runs_count}` : "",
+            p.daily_limit_usd ? `лим./день $${Number(p.daily_limit_usd).toFixed(0)}` : "",
+          ].filter(Boolean).join(" · "),
+          pct: metric === "time" ? Number(p.duration_share_pct || 0) : Number(p.share_pct || 0),
+          primary: metric === "time" ? dur : `$${Number(p.cost_usd || 0).toFixed(2)}`,
+          secondary: metric === "time" ? `$${Number(p.cost_usd || 0).toFixed(2)}` : dur,
+          onclick: null,
+        };
+      };
     } else if (dim === "task") {
-      items = (data.by_task || []).slice(0, 30);
+      items = [...(data.by_task || [])];
+      if (metric === "time") {
+        items.sort((a, b) => Number(b.duration_seconds || 0) - Number(a.duration_seconds || 0) || Number(b.cost_usd || 0) - Number(a.cost_usd || 0));
+      }
+      items = items.slice(0, 35);
       fmt = (tk) => {
         const pLabel = tk.project_id === "__panel__" ? "Панель" : tk.project_id;
+        const isSynthetic = ["(system/other)", "(project dialog)", "(panel dialog)"].includes(tk.task_key);
+        const dur = formatDuration(tk.duration_seconds);
+        const stLbl = tk.status ? (STATUS_LABELS[tk.status] || tk.status) : "";
         return {
           name: tk.task_title ? `${tk.task_key} — ${tk.task_title}` : `${pLabel}/${tk.task_key}`,
-          sub: [pLabel, `${formatTokens(tk.tokens)} tok`, `${tk.calls} выз.`].filter(Boolean).join(" · "),
-          pct: tk.share_pct,
-          cost: tk.cost_usd,
+          sub: [
+            pLabel,
+            stLbl,
+            tk.attempts_count > 0 ? `${tk.attempts_count} поп.` : "",
+            `${formatTokens(tk.tokens)} tok`,
+            tk.calls > 0 ? `${tk.calls} выз.` : "",
+            Number(tk.dialog_cost_usd || 0) > 0 && !isSynthetic ? `диалог $${Number(tk.dialog_cost_usd).toFixed(2)}` : "",
+          ].filter(Boolean).join(" · "),
+          pct: metric === "time" ? Number(tk.duration_share_pct || 0) : Number(tk.share_pct || 0),
+          primary: metric === "time" ? (tk.duration_estimated && dur !== "—" ? `~${dur}` : dur) : `$${Number(tk.cost_usd || 0).toFixed(2)}`,
+          secondary: metric === "time" ? `$${Number(tk.cost_usd || 0).toFixed(2)}` : (tk.duration_estimated && dur !== "—" ? `~${dur}` : dur),
+          onclick: !isSynthetic && tk.project_id && tk.project_id !== "__panel__"
+            ? () => {
+                state.activeTab = "tasks";
+                renderTabsVisibility();
+                openTaskDetail(tk.project_id, tk.task_key);
+              }
+            : null,
+        };
+      };
+    } else if (dim === "model") {
+      items = data.by_model || [];
+      fmt = (m) => {
+        const avgCallC = m.calls > 0 ? `ср. $${Number(m.avg_cost_per_call_usd || 0).toFixed(3)}` : "";
+        const avgCallD = Number(m.avg_call_duration_seconds || 0) > 0 ? formatDuration(m.avg_call_duration_seconds) : "";
+        return {
+          name: m.legacy ? "(до учёта моделей)" : m.model,
+          sub: [
+            m.provider,
+            m.tier,
+            `${formatTokens(m.tokens)} tok`,
+            `${m.calls} выз.`,
+            avgCallC,
+            avgCallD ? `ср. ${avgCallD}/выз.` : "",
+          ].filter(Boolean).join(" · "),
+          pct: Number(m.share_pct || 0),
+          primary: `$${Number(m.cost_usd || 0).toFixed(2)}`,
+          secondary: Number(m.duration_seconds || 0) > 0 ? formatDuration(m.duration_seconds) : `${m.share_pct || 0}%`,
+          onclick: null,
+        };
+      };
+    } else if (dim === "status") {
+      items = [...(data.by_status || [])];
+      if (metric === "time") {
+        items.sort((a, b) => Number(b.duration_seconds || 0) - Number(a.duration_seconds || 0) || Number(b.runs_count || 0) - Number(a.runs_count || 0));
+      } else {
+        items.sort((a, b) => Number(b.cost_usd || 0) - Number(a.cost_usd || 0) || Number(b.runs_count || 0) - Number(a.runs_count || 0));
+      }
+      fmt = (s) => {
+        const dur = formatDuration(s.duration_seconds);
+        return {
+          name: STATUS_LABELS[s.status] || s.status,
+          sub: [
+            `${s.runs_count || 0} прог.`,
+            `${s.tasks_count || 0} зад.`,
+            `доля расхода ${Number(s.share_pct || 0).toFixed(1)}%`,
+            Number(s.duration_share_pct || 0) > 0 ? `времени ${Number(s.duration_share_pct).toFixed(1)}%` : "",
+          ].filter(Boolean).join(" · "),
+          pct: metric === "time" ? Number(s.duration_share_pct || 0) : Number(s.share_pct || 0),
+          primary: metric === "time" ? dur : `$${Number(s.cost_usd || 0).toFixed(2)}`,
+          secondary: metric === "time" ? `$${Number(s.cost_usd || 0).toFixed(2)}` : dur,
+          onclick: null,
         };
       };
     } else {
       items = (data.by_day || []).slice(0, 14);
-      const maxDay = Math.max(0.0001, ...items.map((x) => Number(x.cost_usd || 0)));
-      fmt = (d) => ({
-        name: d.day,
-        sub: `${formatTokens(d.tokens)} tok · ${d.calls} выз.`,
-        pct: Math.round((Number(d.cost_usd || 0) / maxDay) * 100),
-        cost: d.cost_usd,
-      });
+      const maxVal = Math.max(
+        0.0001,
+        ...items.map((x) => Number(metric === "time" ? (x.duration_seconds || 0) : (x.cost_usd || 0)))
+      );
+      fmt = (d) => {
+        const dur = formatDuration(d.duration_seconds);
+        const val = Number(metric === "time" ? (d.duration_seconds || 0) : (d.cost_usd || 0));
+        return {
+          name: d.day,
+          sub: [
+            `${d.tasks_count || 0} зад.`,
+            `${d.runs_count || 0} прог.`,
+            d.completed_tasks_count > 0 ? `готово ${d.completed_tasks_count}` : "",
+            `${formatTokens(d.tokens)} tok`,
+            `${d.calls || 0} выз.`,
+          ].filter(Boolean).join(" · "),
+          pct: Math.round((val / maxVal) * 100),
+          primary: metric === "time" ? dur : `$${Number(d.cost_usd || 0).toFixed(2)}`,
+          secondary: metric === "time" ? `$${Number(d.cost_usd || 0).toFixed(2)}` : dur,
+          onclick: null,
+        };
+      };
     }
 
     if (!items.length) {
-      content.append(h("div", { class: "empty-state" }, "Нет расходов за выбранный период"));
+      content.append(h("div", { class: "empty-state" }, "Нет данных за выбранный период"));
       return;
     }
     for (const item of items) {
-      const { name, sub, pct, cost } = fmt(item);
+      const { name, sub, pct, primary, secondary, onclick } = fmt(item);
       content.append(
         h(
           "div",
-          { class: "cost-row" },
+          { class: "cost-row" + (onclick ? " clickable" : ""), onclick: onclick || undefined },
           h(
             "div",
             { class: "cost-row-head" },
             h("span", { class: "cost-row-name", title: name }, name),
-            h("span", { class: "card-cost" }, `${pct}%`),
-            h("strong", {}, `$${Number(cost || 0).toFixed(2)}`)
+            secondary && secondary !== "—" ? h("span", { class: "cost-row-metric" }, secondary) : null,
+            h("strong", {}, primary)
           ),
           h("div", { class: "meter-track" }, h("div", { class: "meter-fill", style: { width: `${Math.min(100, Number(pct || 0)).toFixed(1)}%` } })),
-          h("div", { class: "cost-row-sub" }, sub)
+          h("div", { class: "cost-row-sub", title: sub }, sub)
         )
       );
     }
@@ -2376,10 +2557,10 @@
     deepLinkApplied = true;
     const params = new URLSearchParams(window.location.search || "");
     const tab = (params.get("tab") || "").trim().toLowerCase();
-    if (["tasks", "projects", "costs"].includes(tab)) {
-      state.activeTab = tab;
+    if (["tasks", "projects", "costs", "stats"].includes(tab)) {
+      state.activeTab = tab === "stats" ? "costs" : tab;
       renderTabsVisibility();
-      if (tab === "costs") loadCostsOnly();
+      if (state.activeTab === "costs") loadCostsOnly();
     }
     const taskRef = (params.get("task") || "").trim();
     if (taskRef && taskRef.includes("/")) {

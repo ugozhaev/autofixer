@@ -1,6 +1,7 @@
 """Per-project model routing, complexity tier escalation, and independent stronger reviewer."""
 from dataclasses import dataclass, replace
 from pathlib import Path
+import time
 import tomllib
 from typing import Any, Callable
 
@@ -158,6 +159,7 @@ class ModelRouter:
         schema: dict[str, Any],
         parse: Callable[[ProviderResult, float], tuple[bool, Any]],
         allow_project_paused: bool = False,
+        stage: str = "triage",
     ) -> Any:
         """Run triage across `triage` + `triage_escalation`, escalating on failure or unaccepted result."""
         tiers = self.select_triage_tiers(policy)
@@ -174,6 +176,7 @@ class ModelRouter:
                     prompt=prompt,
                     schema=schema,
                     allow_project_paused=allow_project_paused,
+                    stage=stage,
                 )
                 accepted, value = parse(res, cost)
             except (RejectedReply, ValueError, OSError) as exc:
@@ -209,10 +212,12 @@ class ModelRouter:
                 allow_project_paused=allow_project_paused,
             )
         provider = self.provider_factory(tier)
+        t0 = time.monotonic()
         if agentic is not None and isinstance(provider, ContainerLLMProvider):
             result = provider.structured(prompt, schema, agentic=agentic)
         else:
             result = provider.structured(prompt, schema)
+        duration_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
         cost = tier.estimate_cost(result.input_tokens, result.output_tokens)
         if self.budgets is not None:
             self.budgets.record_usage(
@@ -226,5 +231,6 @@ class ModelRouter:
                 stage=stage,
                 input_tokens=result.input_tokens,
                 output_tokens=result.output_tokens,
+                duration_ms=duration_ms,
             )
         return result, cost

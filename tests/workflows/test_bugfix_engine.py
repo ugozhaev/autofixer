@@ -273,7 +273,7 @@ class TestBugfixEngine(unittest.TestCase):
             from autofixer.llm.router import ModelRouter
 
             class _AgenticTestRouter(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None, **_kw):
                     data = json.loads(prompt.split("\nDATA\n", 1)[1])
                     ctx = data["context"]
                     if "approved" in schema["properties"]:
@@ -370,7 +370,7 @@ class TestBugfixEngine(unittest.TestCase):
             seen_planner_models: list[str] = []
 
             class _StagedRouter(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None, **_kw):
                     from autofixer.llm.providers import ProviderResult
 
                     data = json.loads(prompt.split("\nDATA\n", 1)[1])
@@ -490,7 +490,7 @@ class TestBugfixEngine(unittest.TestCase):
             review_calls = [0]
 
             class _ResilientRouter(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None, **_kw):
                     from autofixer.llm.providers import ProviderResult
 
                     data = json.loads(prompt.split("\nDATA\n", 1)[1])
@@ -627,7 +627,7 @@ class TestBugfixEngine(unittest.TestCase):
             seen_notes: list[list[str]] = []
 
             class _PlanReviewRouter(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None, **_kw):
                     from autofixer.llm.providers import ProviderResult
 
                     data = json.loads(prompt.split("\nDATA\n", 1)[1])
@@ -819,7 +819,7 @@ class TestBugfixEngine(unittest.TestCase):
             seen_plan_review_tasks: list[list[dict]] = []
 
             class _DedupRouter(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None, **_kw):
                     from autofixer.llm.providers import ProviderResult
 
                     data = json.loads(prompt.split("\nDATA\n", 1)[1])
@@ -1034,7 +1034,7 @@ class TestBugfixEngine(unittest.TestCase):
                 seen_chat_updates: list[dict] = []
 
                 class _ChatRouter(ModelRouter):
-                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None):
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, agentic=None, **_kw):
                         from autofixer.llm.providers import ProviderResult
 
                         data = json.loads(prompt.split("\nDATA\n", 1)[1])
@@ -1686,6 +1686,9 @@ class TestBugfixEngine(unittest.TestCase):
                 assert run_row is not None
                 self.assertEqual(run_row["status"], "failed")
                 self.assertIn("Workspace setup failed", run_row["summary"])
+                self.assertTrue(bool(run_row["started_at"]))
+                self.assertTrue(bool(run_row["finished_at"]))
+                self.assertGreater(float(run_row["duration_seconds"]), 0.0)
             finally:
                 store.close()
 
