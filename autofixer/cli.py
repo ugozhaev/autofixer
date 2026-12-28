@@ -783,6 +783,11 @@ def main(argv: list[str] | None = None) -> int:
     p_dep.add_argument("--dry-run", action="store_true", help="Fetch and report update readiness without mutating runtime or restarting services")
     p_dep.add_argument("--finish-restart", action="store_true", help=argparse.SUPPRESS)
     p_dep.add_argument("--previous-sha", default="", help=argparse.SUPPRESS)
+
+    p_rev = sub.add_parser("revoke-sessions", help="Revoke persistent Telegram Mini App web sessions in SQLite")
+    p_rev.add_argument("--execution", type=Path)
+    p_rev.add_argument("--state-dir", type=Path)
+    p_rev.add_argument("--user-id", default="", help="Optional Telegram user ID to revoke (default: revoke all)")
     p_dep.add_argument("--target-sha", default="", help=argparse.SUPPRESS)
 
     p_dt = sub.add_parser("dialog-tracker", help="Read/update the project tracker via Autofixer Control API from an interactive dialog")
@@ -877,6 +882,27 @@ def main(argv: list[str] | None = None) -> int:
     exec_cfg: dict[str, Any] = {}
     if getattr(args, "execution", None) and args.execution.is_file():
         exec_cfg = tomllib.loads(args.execution.read_text(encoding="utf-8"))
+
+    if args.command == "revoke-sessions":
+        sdir = _state_dir(args, exec_cfg)
+        store = StateStore(sdir / "state.db")
+        try:
+            target_uid = str(getattr(args, "user_id", "") or "").strip() or None
+            revoked_count = store.revoke_web_sessions(user_id=target_uid, now_ts=time.time())
+        finally:
+            store.close()
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "revoked_count": revoked_count,
+                    "user_id": target_uid or "",
+                    "state_db": str(sdir / "state.db"),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     profiles = _load_profiles(args)
     sdir = _state_dir(args, exec_cfg)
@@ -1342,6 +1368,8 @@ def main(argv: list[str] | None = None) -> int:
             }
             tg_auth_max_age_raw = os.environ.get("AUTOFIXER_TELEGRAM_AUTH_MAX_AGE", "").strip()
             tg_auth_max_age = int(tg_auth_max_age_raw) if tg_auth_max_age_raw.isdigit() else 86400
+            tg_session_ttl_raw = os.environ.get("AUTOFIXER_TELEGRAM_SESSION_TTL", "").strip()
+            tg_session_ttl = int(tg_session_ttl_raw) if tg_session_ttl_raw.isdigit() else 2592000
             server = ControlHttpServer(
                 service,
                 tokens=tokens,
@@ -1349,6 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
                 port=port,
                 telegram_bot_token=os.environ.get("AUTOFIXER_TELEGRAM_BOT_TOKEN", "").strip(),
                 telegram_allowed_users=tg_allowed,
+                telegram_session_ttl=tg_session_ttl,
                 telegram_auth_max_age=tg_auth_max_age,
             )
             server.serve_forever()

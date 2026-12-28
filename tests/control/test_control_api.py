@@ -1429,6 +1429,313 @@ class TestControlApi(unittest.TestCase):
                 server.stop()
                 store.close()
 
+    def test_persistent_telegram_sessions_cookies_csrf_restart_and_revocation(self):
+        import hashlib
+        import http.client
+        import hmac
+        import io
+        from contextlib import redirect_stdout
+        from autofixer import cli as autofixer_cli
+
+        def _sign_init_data(bot_token: str, user_id: int, auth_date: int) -> str:
+            pairs = {
+                "auth_date": str(auth_date),
+                "query_id": "AAHdF6IQAAAAAN0XohDhrOrc",
+                "user": json.dumps({"id": user_id, "first_name": "Op", "username": "op"}, separators=(",", ":")),
+            }
+            check_str = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+            secret = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+            sig = hmac.new(secret, check_str.encode("utf-8"), hashlib.sha256).hexdigest()
+            pairs["hash"] = sig
+            return urllib.parse.urlencode(pairs)
+
+        def _raw_http(host: str, port: int, method: str, path: str, *, headers: dict[str, str] | None = None, body: bytes | None = None):
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            hdrs = dict(resp.getheaders())
+            set_cookies = resp.headers.get_all("Set-Cookie") or []
+            status = resp.status
+            conn.close()
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed = {"raw": raw}
+            return status, parsed, hdrs, set_cookies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "state.db"
+            store = StateStore(db_path)
+            bot_tok = "123456:PERSISTENT_SESSION_TEST_TOKEN"
+
+            # 1) Store-level sliding TTL throttle and pruning verification
+            t0 = 1_700_000_000.0
+            store.create_web_session(
+                token_hash="expired_hash",
+                user_id="4242",
+                actor="tgapp:4242",
+                scope="control",
+                now_ts=t0 - 200,
+                expires_at=t0 - 10,
+            )
+            store.create_web_session(
+                token_hash="active_hash",
+                user_id="4242",
+                actor="tgapp:4242",
+                scope="control",
+                now_ts=t0,
+                expires_at=t0 + 3600,
+            )
+            self.assertIsNone(store.get_active_web_session("expired_hash", now_ts=t0))
+            self.assertFalse(store.touch_web_session("active_hash", now_ts=t0 + 60, expires_at=t0 + 3660))
+            self.assertTrue(store.touch_web_session("active_hash", now_ts=t0 + 305, expires_at=t0 + 3905))
+            touched = store.get_active_web_session("active_hash", now_ts=t0 + 305)
+            self.assertIsNotNone(touched)
+            self.assertEqual(int(touched["expires_at"]), int(t0 + 3905))
+            store.revoke_web_session("active_hash", now_ts=t0 + 310)
+            self.assertIsNone(store.get_active_web_session("active_hash", now_ts=t0 + 310))
+
+            # 2) Server #1 issues persistent session + HttpOnly/Secure cookie under X-Forwarded-Proto: https
+            service1 = ControlService(store=store, journal=EventJournal(store, component="control"), budgets=BudgetManager(store))
+            srv1 = ControlHttpServer(
+                service1,
+                tokens={"t-read": "read", "t-ctrl": "control"},
+                host="127.0.0.1",
+                port=0,
+                telegram_bot_token=bot_tok,
+                telegram_allowed_users={"4242", "5555"},
+            )
+            h1, p1 = srv1.start_background()
+            try:
+                st_oas, oas = self._req(f"http://{h1}:{p1}/openapi.json")
+                self.assertEqual(st_oas, 200)
+                self.assertIn("/api/v1/auth/session", oas["paths"])
+                self.assertIn("/api/v1/auth/logout", oas["paths"])
+                self.assertIn("/api/v1/auth/sessions/revoke", oas["paths"])
+
+                now_i = int(time.time())
+                init1 = _sign_init_data(bot_tok, 4242, now_i)
+                st_auth, auth_body, _, cookies = _raw_http(
+                    h1,
+                    p1,
+                    "POST",
+                    "/api/v1/auth/telegram",
+                    headers={"Content-Type": "application/json", "X-Forwarded-Proto": "https"},
+                    body=json.dumps({"init_data": init1}).encode("utf-8"),
+                )
+                self.assertEqual(st_auth, 200)
+                raw_tok = auth_body["token"]
+                self.assertEqual(len(cookies), 1)
+                self.assertIn(f"autofixer_tg_session={raw_tok}", cookies[0])
+                self.assertIn("HttpOnly", cookies[0])
+                self.assertIn("SameSite=Lax", cookies[0])
+                self.assertIn("Secure", cookies[0])
+                self.assertIn("Max-Age=2592000", cookies[0])
+
+                # Raw token MUST NOT be stored in plaintext in SQLite
+                rows = store._conn.execute("SELECT token_hash, user_id FROM web_sessions WHERE revoked_at IS NULL").fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertNotEqual(rows[0]["token_hash"], raw_tok)
+                self.assertEqual(rows[0]["token_hash"], hashlib.sha256(raw_tok.encode("utf-8")).hexdigest())
+
+                # Issue second user session for later revocation tests
+                init2 = _sign_init_data(bot_tok, 5555, now_i)
+                st_auth2, auth_body2, _, _ = _raw_http(
+                    h1,
+                    p1,
+                    "POST",
+                    "/api/v1/auth/telegram",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"init_data": init2}).encode("utf-8"),
+                )
+                self.assertEqual(st_auth2, 200)
+                raw_tok2 = auth_body2["token"]
+            finally:
+                srv1.stop()
+                store.close()
+
+            # 3) Server #2 restarts from the SAME state.db -> cookie & Bearer survive restart!
+            store2 = StateStore(db_path)
+            service2 = ControlService(store=store2, journal=EventJournal(store2, component="control"), budgets=BudgetManager(store2))
+            srv2 = ControlHttpServer(
+                service2,
+                tokens={"t-read": "read", "t-ctrl": "control"},
+                host="127.0.0.1",
+                port=0,
+                telegram_bot_token=bot_tok,
+                telegram_allowed_users={"4242", "5555"},
+            )
+            h2, p2 = srv2.start_background()
+            try:
+                cookie_hdr = f"autofixer_tg_session={raw_tok}"
+                st_sess, sess_body, _, sess_cookies = _raw_http(
+                    h2,
+                    p2,
+                    "GET",
+                    "/api/v1/auth/session",
+                    headers={"Cookie": cookie_hdr},
+                )
+                self.assertEqual(st_sess, 200)
+                self.assertTrue(sess_body["authenticated"])
+                self.assertEqual(sess_body["user_id"], "4242")
+                self.assertEqual(len(sess_cookies), 1)
+
+                # Cookie works for normal GET and SSE
+                st_st, _ = self._req(f"http://{h2}:{p2}/api/v1/status", token=raw_tok)
+                self.assertEqual(st_st, 200)
+                st_ck_get, _, _, _ = _raw_http(h2, p2, "GET", "/api/v1/status", headers={"Cookie": cookie_hdr})
+                self.assertEqual(st_ck_get, 200)
+
+                # Cross-site cookie-only POST rejected with 403 (mismatched Origin or non-JSON Content-Type)
+                st_csrf1, _, _, _ = _raw_http(
+                    h2,
+                    p2,
+                    "POST",
+                    "/api/v1/control/pause",
+                    headers={
+                        "Cookie": cookie_hdr,
+                        "Origin": "https://evil.example",
+                        "Content-Type": "application/json",
+                    },
+                    body=b"{}",
+                )
+                self.assertEqual(st_csrf1, 403)
+                st_csrf2, _, _, _ = _raw_http(
+                    h2,
+                    p2,
+                    "POST",
+                    "/api/v1/control/pause",
+                    headers={
+                        "Cookie": cookie_hdr,
+                        "Content-Type": "text/plain",
+                    },
+                    body=b"pause",
+                )
+                self.assertEqual(st_csrf2, 403)
+
+                # Same-origin JSON cookie-only POST succeeds
+                st_ok_post, _, _, _ = _raw_http(
+                    h2,
+                    p2,
+                    "POST",
+                    "/api/v1/control/pause",
+                    headers={
+                        "Cookie": cookie_hdr,
+                        "Host": f"{h2}:{p2}",
+                        "Origin": f"http://{h2}:{p2}",
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"reason": "cookie-test"}).encode("utf-8"),
+                )
+                self.assertEqual(st_ok_post, 200)
+
+                # Read token cannot call /api/v1/auth/sessions/revoke
+                st_rev_ro, _ = self._req(
+                    f"http://{h2}:{p2}/api/v1/auth/sessions/revoke",
+                    method="POST",
+                    token="t-read",
+                    body={},
+                )
+                self.assertEqual(st_rev_ro, 403)
+
+                # Control token can revoke all sessions for a specific user
+                init_tmp = _sign_init_data(bot_tok, 4242, int(time.time()))
+                st_tmp, tmp_body, _, _ = _raw_http(
+                    h2,
+                    p2,
+                    "POST",
+                    "/api/v1/auth/telegram",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"init_data": init_tmp}).encode("utf-8"),
+                )
+                self.assertEqual(st_tmp, 200)
+                tmp_tok = tmp_body["token"]
+                st_rev_ok, rev_body = self._req(
+                    f"http://{h2}:{p2}/api/v1/auth/sessions/revoke",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"user_id": "4242"},
+                )
+                self.assertEqual(st_rev_ok, 200)
+                self.assertEqual(rev_body["revoked_count"], 2)
+                st_tmp_after, _ = self._req(f"http://{h2}:{p2}/api/v1/auth/session", token=tmp_tok)
+                self.assertEqual(st_tmp_after, 401)
+                # Re-issue user 4242 session for logout test below
+                st_re, re_body, _, _ = _raw_http(
+                    h2,
+                    p2,
+                    "POST",
+                    "/api/v1/auth/telegram",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"init_data": init_tmp}).encode("utf-8"),
+                )
+                self.assertEqual(st_re, 200)
+                cookie_hdr = f"autofixer_tg_session={re_body['token']}"
+
+                # Logout revokes current session and clears cookie
+                st_out, out_body, _, out_cookies = _raw_http(
+                    h2,
+                    p2,
+                    "POST",
+                    "/api/v1/auth/logout",
+                    headers={"Cookie": cookie_hdr, "Host": f"{h2}:{p2}", "Origin": f"http://{h2}:{p2}"},
+                    body=b"",
+                )
+                self.assertEqual(st_out, 200)
+                self.assertTrue(out_body["revoked"])
+                self.assertIn("Max-Age=0", out_cookies[0])
+
+                # Revoked cookie/token immediately returns 401
+                st_after_out, _, _, _ = _raw_http(h2, p2, "GET", "/api/v1/auth/session", headers={"Cookie": cookie_hdr})
+                self.assertEqual(st_after_out, 401)
+                # User 5555 session is still active
+                st_u2, _ = self._req(f"http://{h2}:{p2}/api/v1/auth/session", token=raw_tok2)
+                self.assertEqual(st_u2, 200)
+            finally:
+                srv2.stop()
+                store2.close()
+
+            # 4) Live allowlist removal immediately invalidates active session for user 5555
+            store3 = StateStore(db_path)
+            service3 = ControlService(store=store3, journal=EventJournal(store3, component="control"), budgets=BudgetManager(store3))
+            srv3 = ControlHttpServer(
+                service3,
+                tokens={"t-ctrl": "control"},
+                host="127.0.0.1",
+                port=0,
+                telegram_bot_token=bot_tok,
+                telegram_allowed_users={"4242"},  # 5555 removed
+            )
+            h3, p3 = srv3.start_background()
+            try:
+                st_removed, _ = self._req(f"http://{h3}:{p3}/api/v1/auth/session", token=raw_tok2)
+                self.assertEqual(st_removed, 401)
+            finally:
+                srv3.stop()
+                store3.close()
+
+            # 5) Offline CLI `autofixer revoke-sessions` revokes remaining active session in SQLite
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = autofixer_cli.main(["revoke-sessions", "--state-dir", str(root), "--user-id", "5555"])
+            self.assertEqual(rc, 0)
+            cli_out = json.loads(buf.getvalue())
+            self.assertTrue(cli_out["ok"])
+            self.assertEqual(cli_out["revoked_count"], 1)
+
+            store4 = StateStore(db_path)
+            try:
+                self.assertIsNone(
+                    store4.get_active_web_session(
+                        hashlib.sha256(raw_tok2.encode("utf-8")).hexdigest(),
+                        now_ts=time.time(),
+                    )
+                )
+            finally:
+                store4.close()
+
     def test_analyzer_first_intake_routing_dry_run_and_approval_override(self):
         from autofixer.cli import make_intake_handler
         from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig

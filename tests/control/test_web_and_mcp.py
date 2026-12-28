@@ -42,6 +42,10 @@ class TestWebAndMcp(unittest.TestCase):
                 with urllib.request.urlopen(f"http://{host}:{port}/app.js", timeout=5) as resp:
                     js = resp.read().decode("utf-8")
                     self.assertIn("/api/v1/auth/telegram", js)
+                    self.assertIn("/api/v1/auth/session", js)
+                    self.assertIn('credentials: "same-origin"', js)
+                    self.assertIn("checkExistingSession", js)
+                    self.assertIn("tgWebApp.close", js)
                     self.assertIn("/api/v1/status", js)
                     self.assertIn("/api/v1/services/check", js)
                     self.assertIn("/api/v1/tasks", js)

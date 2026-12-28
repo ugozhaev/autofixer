@@ -246,6 +246,19 @@ CREATE TABLE IF NOT EXISTS board_queue_items (
     PRIMARY KEY (board_id, task_key)
 );
 CREATE INDEX IF NOT EXISTS idx_board_queue_board ON board_queue_items(board_id, board_position);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_exp ON web_sessions(expires_at);
 """
 
 TERMINAL_BOARD_STATUSES = frozenset(
@@ -2185,3 +2198,102 @@ class StateStore:
                 (board_id, task_key),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def create_web_session(
+        self,
+        *,
+        token_hash: str,
+        user_id: str,
+        actor: str,
+        scope: str,
+        now_ts: float,
+        expires_at: float,
+    ) -> dict[str, Any]:
+        """Persist a hashed web session token and prune expired/old-revoked rows."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM web_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)",
+                (float(now_ts), float(now_ts) - 86400.0),
+            )
+            self._conn.execute(
+                "INSERT INTO web_sessions("
+                "token_hash, user_id, actor, scope, created_at, last_seen_at, expires_at, revoked_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, NULL)",
+                (
+                    str(token_hash),
+                    str(user_id),
+                    str(actor),
+                    str(scope),
+                    float(now_ts),
+                    float(now_ts),
+                    float(expires_at),
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM web_sessions WHERE token_hash = ?",
+                (str(token_hash),),
+            ).fetchone()
+        return dict(row) if row is not None else {}
+
+    def get_active_web_session(self, token_hash: str, *, now_ts: float) -> dict[str, Any] | None:
+        """Return active (unrevoked, unexpired) web session row by SHA-256 token hash."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM web_sessions WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+                (str(token_hash), float(now_ts)),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def touch_web_session(
+        self,
+        token_hash: str,
+        *,
+        now_ts: float,
+        expires_at: float,
+        min_interval_seconds: float = 300.0,
+    ) -> bool:
+        """Extend sliding expiry when enough time elapsed since last_seen_at; return True if updated."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE web_sessions SET last_seen_at = ?, expires_at = ? "
+                "WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND (? - last_seen_at) >= ?",
+                (
+                    float(now_ts),
+                    float(expires_at),
+                    str(token_hash),
+                    float(now_ts),
+                    float(now_ts),
+                    float(min_interval_seconds),
+                ),
+            )
+            updated = cur.rowcount > 0
+            if updated:
+                self._conn.commit()
+        return updated
+
+    def revoke_web_session(self, token_hash: str, *, now_ts: float) -> int:
+        """Mark a single persistent web session revoked."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE web_sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+                (float(now_ts), str(token_hash)),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    def revoke_web_sessions(self, *, user_id: str | None = None, now_ts: float) -> int:
+        """Revoke all active web sessions, or only those belonging to user_id."""
+        with self._lock:
+            if user_id:
+                cur = self._conn.execute(
+                    "UPDATE web_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                    (float(now_ts), str(user_id).strip()),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE web_sessions SET revoked_at = ? WHERE revoked_at IS NULL",
+                    (float(now_ts),),
+                )
+            self._conn.commit()
+            return int(cur.rowcount)

@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -18,7 +19,63 @@ from ..trackers.base import ConflictError
 from .service import AuthContext, ControlService, ForbiddenError, NotFoundError, TokenScope
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+TG_SESSION_COOKIE = "autofixer_tg_session"
+DEFAULT_TELEGRAM_SESSION_TTL = 2592000  # 30 days
 logger = logging.getLogger("autofixer.control.http")
+
+
+def _hash_session_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _extract_cookie(cookie_header: str | None, name: str) -> str:
+    raw = str(cookie_header or "").strip()
+    if not raw:
+        return ""
+    jar = SimpleCookie()
+    try:
+        jar.load(raw)
+    except Exception:
+        return ""
+    morsel = jar.get(name)
+    return str(morsel.value).strip() if morsel is not None else ""
+
+
+def _is_secure_request(headers: Any) -> bool:
+    xfp = str(headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+    if xfp == "https":
+        return True
+    fwd = str(headers.get("Forwarded") or "").lower()
+    return "proto=https" in fwd
+
+
+def _build_session_cookie(raw_token: str, *, max_age: int, secure: bool) -> str:
+    attrs = [
+        f"{TG_SESSION_COOKIE}={raw_token}",
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Lax",
+        f"Max-Age={max(0, int(max_age))}",
+    ]
+    if secure:
+        attrs.append("Secure")
+    return "; ".join(attrs)
+
+
+def _check_cookie_csrf(headers: Any, *, allow_empty_content_type: bool = False) -> bool:
+    origin = str(headers.get("Origin") or "").strip()
+    host = str(headers.get("Host") or "").strip().lower()
+    if origin:
+        parsed = urllib.parse.urlparse(origin)
+        if not parsed.netloc or (host and parsed.netloc.lower() != host):
+            return False
+    ctype = str(headers.get("Content-Type") or "").strip().lower()
+    if ctype:
+        if not ctype.startswith("application/json"):
+            return False
+    elif not allow_empty_content_type:
+        return False
+    return True
 
 
 def verify_telegram_init_data(
@@ -89,7 +146,10 @@ def build_openapi_spec() -> dict[str, Any]:
         "security": [{"bearerAuth": []}],
         "paths": {
             "/api/v1/health": {"get": {"summary": "Health check", "responses": {"200": {"description": "OK"}}}},
-            "/api/v1/auth/telegram": {"post": {"summary": "Verify Telegram Mini App initData and issue short-lived session token", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/auth/telegram": {"post": {"summary": "Verify Telegram Mini App initData and issue persistent session token and HttpOnly cookie", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/auth/session": {"get": {"summary": "Validate active Bearer or HttpOnly cookie session", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/auth/logout": {"post": {"summary": "Revoke current persistent session and clear cookie", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/auth/sessions/revoke": {"post": {"summary": "Revoke all or user-scoped persistent Telegram sessions (control scope)", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/status": {"get": {"summary": "System status, budgets, and shared service health", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/panel/messages": {
                 "get": {"summary": "List panel-wide dialog messages", "responses": {"200": {"description": "OK"}}},
@@ -160,7 +220,7 @@ class ControlHttpServer:
         port: int = 8420,
         telegram_bot_token: str = "",
         telegram_allowed_users: set[str] | None = None,
-        telegram_session_ttl: int = 43200,
+        telegram_session_ttl: int = DEFAULT_TELEGRAM_SESSION_TTL,
         telegram_auth_max_age: int = 86400,
     ):
         self.service = service
@@ -171,8 +231,6 @@ class ControlHttpServer:
         self.telegram_allowed_users = {str(u).strip() for u in (telegram_allowed_users or set()) if str(u).strip()}
         self.telegram_session_ttl = max(60, int(telegram_session_ttl))
         self.telegram_auth_max_age = max(60, int(telegram_auth_max_age))
-        self._session_lock = threading.Lock()
-        self._sessions: dict[str, tuple[AuthContext, float]] = {}
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -180,31 +238,79 @@ class ControlHttpServer:
         tok = secrets.token_urlsafe(32)
         now_ts = time.time()
         expires_at = now_ts + self.telegram_session_ttl
-        ctx = AuthContext(actor=f"tgapp:{user_id}", scope="control")
-        with self._session_lock:
-            expired = [k for k, (_, exp) in self._sessions.items() if exp <= now_ts]
-            for k in expired:
-                self._sessions.pop(k, None)
-            self._sessions[tok] = (ctx, expires_at)
+        self.service.store.create_web_session(
+            token_hash=_hash_session_token(tok),
+            user_id=str(user_id).strip(),
+            actor=f"tgapp:{str(user_id).strip()}",
+            scope="control",
+            now_ts=now_ts,
+            expires_at=expires_at,
+        )
         return tok, expires_at
 
+    def _validate_persisted_telegram_token(
+        self,
+        raw_token: str,
+        *,
+        from_cookie: bool,
+        now_ts: float | None = None,
+    ) -> tuple[AuthContext | None, dict[str, Any] | None]:
+        if not raw_token or not self.telegram_bot_token or not self.telegram_allowed_users:
+            return None, None
+        cur_ts = float(time.time() if now_ts is None else now_ts)
+        tok_hash = _hash_session_token(raw_token)
+        row = self.service.store.get_active_web_session(tok_hash, now_ts=cur_ts)
+        if row is None:
+            return None, None
+        user_id = str(row.get("user_id") or "").strip()
+        if user_id not in self.telegram_allowed_users:
+            return None, None
+        new_exp = cur_ts + self.telegram_session_ttl
+        refreshed = self.service.store.touch_web_session(tok_hash, now_ts=cur_ts, expires_at=new_exp)
+        effective_exp = new_exp if refreshed else float(row.get("expires_at") or new_exp)
+        scope = str(row.get("scope") or "control")
+        if scope not in ("read", "intake", "control"):
+            return None, None
+        ctx = AuthContext(actor=str(row.get("actor") or f"tgapp:{user_id}"), scope=scope)  # type: ignore[arg-type]
+        meta = {
+            "token_hash": tok_hash,
+            "raw_token": raw_token,
+            "user_id": user_id,
+            "expires_at": effective_exp,
+            "from_cookie": from_cookie,
+            "refreshed": refreshed,
+        }
+        return ctx, meta
+
+    def _authenticate_request(
+        self,
+        headers: Any,
+        *,
+        is_mutation: bool = False,
+        allow_empty_content_type: bool = False,
+    ) -> tuple[AuthContext | None, dict[str, Any] | None, bool]:
+        auth_header = str(headers.get("Authorization") or "").strip()
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:].strip()
+            scope = self.tokens.get(token)
+            if scope is not None:
+                return AuthContext(actor=f"http:{scope}", scope=scope), None, False
+            ctx, meta = self._validate_persisted_telegram_token(token, from_cookie=False)
+            return ctx, meta, False
+
+        cookie_tok = _extract_cookie(headers.get("Cookie"), TG_SESSION_COOKIE)
+        if not cookie_tok:
+            return None, None, False
+        ctx, meta = self._validate_persisted_telegram_token(cookie_tok, from_cookie=True)
+        if ctx is None:
+            return None, None, False
+        if is_mutation and not _check_cookie_csrf(headers, allow_empty_content_type=allow_empty_content_type):
+            return None, None, True
+        return ctx, meta, False
+
     def _authenticate(self, auth_header: str | None) -> AuthContext | None:
-        if not auth_header or not auth_header.startswith("Bearer "):
-            return None
-        token = auth_header[7:].strip()
-        scope = self.tokens.get(token)
-        if scope is not None:
-            return AuthContext(actor=f"http:{scope}", scope=scope)
-        now_ts = time.time()
-        with self._session_lock:
-            entry = self._sessions.get(token)
-            if entry is None:
-                return None
-            ctx, exp = entry
-            if exp <= now_ts:
-                self._sessions.pop(token, None)
-                return None
-            return ctx
+        ctx, _, _ = self._authenticate_request({"Authorization": auth_header or ""}, is_mutation=False)
+        return ctx
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         outer = self
@@ -215,13 +321,36 @@ class ControlHttpServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-            def _send_json(self, status: int, payload: Any) -> None:
+            def _send_json(
+                self,
+                status: int,
+                payload: Any,
+                *,
+                extra_headers: list[tuple[str, str]] | None = None,
+            ) -> None:
                 body = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                for k, v in extra_headers or ():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(body)
+
+            def _sliding_cookie_headers(self, session_meta: dict[str, Any] | None, *, force: bool = False) -> list[tuple[str, str]]:
+                if not session_meta or not session_meta.get("from_cookie"):
+                    return []
+                if not force and not session_meta.get("refreshed"):
+                    return []
+                raw_tok = str(session_meta.get("raw_token") or "")
+                if not raw_tok:
+                    return []
+                cookie_val = _build_session_cookie(
+                    raw_tok,
+                    max_age=outer.telegram_session_ttl,
+                    secure=_is_secure_request(self.headers),
+                )
+                return [("Set-Cookie", cookie_val)]
 
             def _read_chunked_body(self, max_bytes: int = 262144) -> bytes:
                 chunks: list[bytes] = []
@@ -308,13 +437,29 @@ class ControlHttpServer:
                     self._send_json(404, {"error": "not_found"})
                     return
 
-                auth = outer._authenticate(self.headers.get("Authorization"))
+                auth, session_meta, _ = outer._authenticate_request(self.headers, is_mutation=False)
                 if auth is None:
                     self._send_json(401, {"error": "unauthorized"})
                     return
+                if path == "/api/v1/auth/session":
+                    payload: dict[str, Any] = {
+                        "authenticated": True,
+                        "actor": auth.actor,
+                        "scope": auth.scope,
+                    }
+                    if session_meta is not None:
+                        payload["user_id"] = session_meta["user_id"]
+                        payload["expires_at"] = int(session_meta["expires_at"])
+                    self._send_json(
+                        200,
+                        payload,
+                        extra_headers=self._sliding_cookie_headers(session_meta, force=True),
+                    )
+                    return
+                cookie_hdrs = self._sliding_cookie_headers(session_meta)
                 try:
                     if path == "/api/v1/status":
-                        self._send_json(200, outer.service.get_status(auth))
+                        self._send_json(200, outer.service.get_status(auth), extra_headers=cookie_hdrs)
                     elif path == "/api/v1/services":
                         self._send_json(200, outer.service.get_services(auth))
                     elif path == "/api/v1/projects":
@@ -535,6 +680,11 @@ class ControlHttpServer:
                             max_age_seconds=outer.telegram_auth_max_age,
                         )
                         tok, exp = outer._issue_telegram_session(user["id"])
+                        cookie_val = _build_session_cookie(
+                            tok,
+                            max_age=outer.telegram_session_ttl,
+                            secure=_is_secure_request(self.headers),
+                        )
                         self._send_json(
                             200,
                             {
@@ -544,6 +694,7 @@ class ControlHttpServer:
                                 "expires_at": int(exp),
                                 "user": user,
                             },
+                            extra_headers=[("Set-Cookie", cookie_val)],
                         )
                     except ForbiddenError as exc:
                         logger.warning("Telegram WebApp auth forbidden (403): %s", redact_text(str(exc))[:200])
@@ -555,9 +706,77 @@ class ControlHttpServer:
                         logger.warning("Telegram WebApp auth error (500): %s", type(exc).__name__)
                         self._send_json(500, {"error": "internal_error", "detail": redact_text(str(exc))[:300]})
                     return
-                auth = outer._authenticate(self.headers.get("Authorization"))
+                if path == "/api/v1/auth/logout":
+                    auth, session_meta, csrf_failed = outer._authenticate_request(
+                        self.headers,
+                        is_mutation=True,
+                        allow_empty_content_type=True,
+                    )
+                    if csrf_failed:
+                        self.close_connection = True
+                        self._send_json(
+                            403,
+                            {"error": "forbidden", "detail": "cross-site cookie mutation rejected"},
+                            extra_headers=[("Connection", "close")],
+                        )
+                        return
+                    if auth is None:
+                        self.close_connection = True
+                        self._send_json(401, {"error": "unauthorized"}, extra_headers=[("Connection", "close")])
+                        return
+                    revoked = 0
+                    if session_meta is not None:
+                        revoked = outer.service.store.revoke_web_session(
+                            str(session_meta["token_hash"]),
+                            now_ts=time.time(),
+                        )
+                    clear_cookie = _build_session_cookie(
+                        "",
+                        max_age=0,
+                        secure=_is_secure_request(self.headers),
+                    )
+                    self._send_json(
+                        200,
+                        {"ok": True, "revoked": revoked > 0},
+                        extra_headers=[("Set-Cookie", clear_cookie)],
+                    )
+                    return
+                auth, session_meta, csrf_failed = outer._authenticate_request(self.headers, is_mutation=True)
+                if csrf_failed:
+                    self.close_connection = True
+                    self._send_json(
+                        403,
+                        {"error": "forbidden", "detail": "cross-site cookie mutation rejected"},
+                        extra_headers=[("Connection", "close")],
+                    )
+                    return
                 if auth is None:
-                    self._send_json(401, {"error": "unauthorized"})
+                    self.close_connection = True
+                    self._send_json(401, {"error": "unauthorized"}, extra_headers=[("Connection", "close")])
+                    return
+                if path == "/api/v1/auth/sessions/revoke":
+                    try:
+                        outer.service._require_scope(auth, "control")
+                        body = self._read_json_body()
+                        target_uid = str(body.get("user_id") or "").strip() or None
+                        revoked_count = outer.service.store.revoke_web_sessions(
+                            user_id=target_uid,
+                            now_ts=time.time(),
+                        )
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "revoked_count": revoked_count,
+                                "user_id": target_uid or "",
+                            },
+                        )
+                    except ForbiddenError as exc:
+                        self._send_json(403, {"error": "forbidden", "detail": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": "bad_request", "detail": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"error": "internal_error", "detail": redact_text(str(exc))[:300]})
                     return
                 idem = self.headers.get("Idempotency-Key")
                 try:

@@ -2,9 +2,12 @@
   const $ = (id) => document.getElementById(id);
   const STORAGE_KEY = "autofixer_bearer_token";
   let sessionToken = "";
+  let cookieAuthenticated = false;
   let tgWebApp = null;
   let tgAuthPromise = null;
+  let sseReconnectTimer = null;
   const token = () => sessionToken || ($("token") ? $("token").value.trim() : "");
+  const hasAuth = () => Boolean(token() || cookieAuthenticated);
 
   const STATUS_BUCKETS = [
     { id: "all", label: "Все", dot: "dot-muted" },
@@ -118,14 +121,26 @@
     if (saved) $("token").value = saved;
   }
 
-  function showError(msg) {
+  function showError(msg, { allowTgClose = false } = {}) {
     const el = $("errorBanner");
     if (!msg) {
       el.classList.add("hidden");
-      el.textContent = "";
+      el.innerHTML = "";
     } else {
       el.classList.remove("hidden");
-      el.textContent = String(msg);
+      el.innerHTML = "";
+      el.appendChild(document.createTextNode(String(msg)));
+      if (allowTgClose && tgWebApp && typeof tgWebApp.close === "function") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-sm btn-secondary";
+        btn.style.marginLeft = "8px";
+        btn.textContent = "Закрыть панель";
+        btn.onclick = () => {
+          try { tgWebApp.close(); } catch (_) {}
+        };
+        el.appendChild(btn);
+      }
     }
   }
 
@@ -216,6 +231,22 @@
     return `Ошибка входа через Telegram: ${msg}`;
   }
 
+  async function checkExistingSession() {
+    try {
+      const resp = await fetch("/api/v1/auth/session", {
+        method: "GET",
+        credentials: "same-origin",
+      });
+      if (!resp.ok) return false;
+      const data = await resp.json();
+      if (data && data.authenticated) {
+        cookieAuthenticated = true;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   async function authenticateTelegram() {
     if (!tgWebApp || !tgWebApp.initData) {
       throw new Error("Отсутствуют данные Telegram WebApp");
@@ -224,6 +255,7 @@
     tgAuthPromise = (async () => {
       const resp = await fetch("/api/v1/auth/telegram", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ init_data: tgWebApp.initData }),
       });
@@ -232,6 +264,7 @@
       const nextTok = String(data.token || "");
       if (!nextTok) throw new Error("Сервер не вернул токен сессии");
       sessionToken = nextTok;
+      cookieAuthenticated = true;
       return sessionToken;
     })();
     try {
@@ -243,15 +276,24 @@
 
   async function api(path, method = "GET", body = null, _retried = false) {
     const t = token();
-    if (!t) throw new Error("Введите Bearer token и нажмите Connect");
-    const headers = { Authorization: "Bearer " + t };
-    if (body !== null) headers["Content-Type"] = "application/json";
-    if (method === "POST") {
+    if (!hasAuth()) throw new Error("Введите Bearer token и нажмите Connect");
+    const headers = {};
+    if (t) headers.Authorization = "Bearer " + t;
+    const isPost = method === "POST";
+    if (body !== null || isPost) headers["Content-Type"] = "application/json";
+    if (isPost) {
       headers["Idempotency-Key"] = "web-" + Date.now() + "-" + Math.random().toString(36).slice(2);
     }
-    const resp = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
+    const payload = isPost ? JSON.stringify(body === null ? {} : body) : (body ? JSON.stringify(body) : null);
+    const resp = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers,
+      body: payload,
+    });
     if (resp.status === 401 && !_retried && tgWebApp && tgWebApp.initData) {
       sessionToken = "";
+      cookieAuthenticated = false;
       try {
         await authenticateTelegram();
       } catch (err) {
@@ -2255,19 +2297,50 @@
   function startAutoRefresh() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(() => {
-      if (token()) refreshAll().catch(() => {});
+      if (hasAuth()) refreshAll().catch(() => {});
     }, 8000);
   }
 
+  function scheduleSseReconnect() {
+    if (sseReconnectTimer) return;
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null;
+      if (!hasAuth()) return;
+      refreshAll().catch(() => {});
+      startSse();
+    }, 3000);
+  }
+
   async function startSse() {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
     if (sseAbort) sseAbort.abort();
-    sseAbort = new AbortController();
+    const ctrl = new AbortController();
+    sseAbort = ctrl;
     try {
+      const headers = {};
+      const t = token();
+      if (t) headers.Authorization = "Bearer " + t;
       const resp = await fetch("/api/v1/events", {
-        headers: { Authorization: "Bearer " + token() },
-        signal: sseAbort.signal,
+        credentials: "same-origin",
+        headers,
+        signal: ctrl.signal,
       });
-      if (!resp.ok || !resp.body) return;
+      if (resp.status === 401 && tgWebApp && tgWebApp.initData) {
+        sessionToken = "";
+        cookieAuthenticated = false;
+        try {
+          await authenticateTelegram();
+          if (!ctrl.signal.aborted) scheduleSseReconnect();
+        } catch (_) {}
+        return;
+      }
+      if (!resp.ok || !resp.body) {
+        if (!ctrl.signal.aborted) scheduleSseReconnect();
+        return;
+      }
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
@@ -2281,7 +2354,10 @@
           if (parts.some((chunk) => chunk.includes("data:"))) refreshAll().catch(() => {});
         }
       }
-    } catch (_) {}
+      if (!ctrl.signal.aborted) scheduleSseReconnect();
+    } catch (_) {
+      if (!ctrl.signal.aborted) scheduleSseReconnect();
+    }
   }
 
   function connect() {
@@ -2332,10 +2408,14 @@
       } catch (_) {}
       renderAll();
       try {
-        await authenticateTelegram();
+        const resumed = await checkExistingSession();
+        if (!resumed) {
+          await authenticateTelegram();
+        }
         connect();
       } catch (err) {
-        showError(formatTelegramAuthError(err));
+        const msg = formatTelegramAuthError(err);
+        showError(msg, { allowTgClose: String(err && err.message || err || "").includes("expired initData auth_date") });
       }
       return;
     }
