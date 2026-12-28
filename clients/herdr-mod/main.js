@@ -1267,7 +1267,7 @@ export default class AutofixerPanel extends View {
       .border_color(danger ? t.blocked : active ? t.accent || t.foreground : t.border)
       .text_size(compact ? 10.5 : 11.5)
       .font_medium()
-      .text_color(t.foreground)
+      .text_color(opts.dimText ? t.dim : t.foreground)
       .hover((s) => s.bg(danger ? t.blocked : t.hover))
       .cursor_pointer()
       .on_mouse_down("left", (_ev, downCx) => {
@@ -1899,11 +1899,11 @@ export default class AutofixerPanel extends View {
           .gap(6)
           .items_center()
           .child(
-            this.renderBtn(t, "af-refresh", this.loading ? "..." : "Refresh", (_ev, clickCx) => {
+            this.renderBtn(t, "af-refresh", "Refresh", (_ev, clickCx) => {
               this._actionTask = clickCx.spawn(async (taskCx) => {
                 await this.refresh(taskCx);
               });
-            }, { compact: true, tooltip: "Обновить данные панели из Control API" })
+            }, { compact: true, dimText: this.loading, tooltip: "Обновить данные панели из Control API" })
           )
           .child(
             this.renderBtn(

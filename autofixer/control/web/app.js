@@ -97,6 +97,8 @@
   let sseAbort = null;
   let pollTimer = null;
   let searchTimer = null;
+  let lastServicesSig = "";
+  let lastProjectsSig = "";
 
   function loadInitialToken() {
     const hash = window.location.hash || "";
@@ -384,9 +386,12 @@
     $("globalMetrics").textContent = state.status ? `${slotsText} · ${costText}` : "Не подключено";
 
     const svcWrap = $("serviceBadges");
-    if (svcWrap) {
+    const svcs = state.status?.services || [];
+    const svcSig = JSON.stringify(svcs.map((s) => [s.name, s.status, s.detail, s.latency_ms]));
+    if (svcWrap && svcSig !== lastServicesSig) {
+      lastServicesSig = svcSig;
       svcWrap.innerHTML = "";
-      for (const svc of state.status?.services || []) {
+      for (const svc of svcs) {
         const bad = ["auth_error", "unreachable", "error"].includes(svc.status);
         svcWrap.append(
           h(
@@ -416,11 +421,15 @@
     $("tabProjectsDot").classList.toggle("hidden", !state.projects.some((p) => p.paused));
 
     const sel = $("ideaProject");
-    const curVal = sel.value;
-    sel.innerHTML = "";
-    sel.append(h("option", { value: "" }, "Проект (авто)"));
-    for (const p of state.projects) sel.append(h("option", { value: p.id }, p.id));
-    sel.value = curVal;
+    const projSig = state.projects.map((p) => p.id).join(",");
+    if (sel && projSig !== lastProjectsSig) {
+      lastProjectsSig = projSig;
+      const curVal = sel.value;
+      sel.innerHTML = "";
+      sel.append(h("option", { value: "" }, "Проект (авто)"));
+      for (const p of state.projects) sel.append(h("option", { value: p.id }, p.id));
+      sel.value = curVal;
+    }
   }
 
   function renderTabsVisibility() {
