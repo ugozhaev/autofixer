@@ -70,6 +70,7 @@ def import_telegram_export(
     limit: int = 0,
     apply: bool = False,
     reply: bool = False,
+    index_only: bool = False,
     skip_resolved_threads: bool = True,
     bot_adapter: TelegramBotAdapter | None = None,
 ) -> dict[str, Any]:
@@ -112,7 +113,7 @@ def import_telegram_export(
         rep_id = str(entry.get("reply_to_message_id", "")).strip()
         if rep_id:
             parent_by_id[mid] = rep_id
-        if apply and txt:
+        if (apply or index_only) and txt:
             msg_date_raw = str(entry.get("date", "")).strip()
             msg_dt = _parse_iso_ts(msg_date_raw) if msg_date_raw else None
             if since_dt is None or msg_dt is None or msg_dt >= since_dt:
@@ -129,6 +130,21 @@ def import_telegram_export(
                     created_at=created_iso,
                     prune=False,
                 )
+
+    if index_only:
+        return {
+            "chat_id": chat_id,
+            "index_only": True,
+            "indexed": len(text_by_id),
+            "scanned": 0,
+            "matched": 0,
+            "created": 0,
+            "skipped": 0,
+            "skipped_resolved": 0,
+            "already_imported": 0,
+            "items": [],
+            "reply_errors": [],
+        }
 
     replies_by_root: dict[str, list[str]] = {}
     for mid, rep_id in parent_by_id.items():
@@ -184,7 +200,7 @@ def import_telegram_export(
 
         full_text = text
         if thread_replies:
-            joined = "\n".join(f"- {r_txt[:300]}" for r_txt in thread_replies[:5])
+            joined = "\n".join(f"- {r_txt}" for r_txt in thread_replies)
             full_text = f"{text}\n\n[Thread replies]\n{joined}"
 
         scanned += 1

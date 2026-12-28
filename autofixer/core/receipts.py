@@ -14,9 +14,16 @@ RECEIPT_SCHEMA_VERSION = 2
 SAFE_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
+def _ensure_parent_dir(path: Path) -> None:
+    parent = path.parent
+    if parent.exists() and not parent.is_dir():
+        raise OSError(f"parent directory path is occupied by a non-directory file: {parent}")
+    parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+
+
 @contextmanager
 def exclusive(path: Path) -> Iterator[None]:
-    path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    _ensure_parent_dir(path)
     with path.with_suffix(path.suffix + ".lock").open("a", encoding="utf-8") as lock:
         flock(lock, LOCK_EX | LOCK_NB)
         yield
@@ -25,7 +32,7 @@ def exclusive(path: Path) -> Iterator[None]:
 def save_json(path: Path | None, payload: dict[str, Any]) -> None:
     if path is None:
         return
-    path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    _ensure_parent_dir(path)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
         json.dump(payload, tmp, ensure_ascii=False, sort_keys=True, indent=2)
         tmp.write("\n")

@@ -1,11 +1,16 @@
 // Native Herdr Desktop (gpui-kit) three-tab panel & modal dialogs consuming Autofixer Control API (/api/v1/*).
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { agents, checking, closeOverlay, exec, hc, knownAgents, openOverlay, props, run, setShared, shared, spaces, terminals, theme } from "herdr";
+import { agents, checking, closeOverlay, exec, hc, knownAgents, layout, openOverlay, props, run, setShared, shared, spaces, terminals, theme } from "herdr";
 
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const DEFAULT_URL = "http://127.0.0.1:8420";
+const PANEL_SCOPE_ID = "__panel__";
+const INLINE_DIALOG_NODE_ID = "af-panel-inline-dialog";
+const INLINE_ORIG_SHARED_KEY = "autofixer.inline_panel_orig";
+const VIEW_STATE_SHARED_KEY = "autofixer.view_state";
+const SHIPPED_LAYOUTS = new Set(["main", "terminals", "win98"]);
 
 const STATUS_BUCKETS = [
   { id: "all", label: "Все" },
@@ -41,6 +46,7 @@ const STATUS_LABELS = {
   queued: "в очереди",
   awaiting_approval: "аппрув",
   published: "PR готов",
+  pr_conflict: "конфликт PR",
   in_review: "на ревью",
   approved: "одобрено",
   merged: "смёржено",
@@ -195,13 +201,15 @@ export default class AutofixerPanel extends View {
       return;
     }
 
-    if (this.dialogMode === "notes" || this.dialogMode === "task" || this.dialogMode === "project") {
+    if (this.dialogMode === "notes" || this.dialogMode === "task" || this.dialogMode === "project" || this.dialogMode === "panel") {
       this.handle = cx.focus_handle();
-      const scopeType = String(p.scope_type || (this.dialogMode === "project" ? "project" : "task"));
+      const scopeType = String(p.scope_type || (this.dialogMode === "panel" ? "panel" : this.dialogMode === "project" ? "project" : "task"));
       const ph =
         scopeType === "task"
           ? "Уточнение для задачи или вопрос AI (Enter — перенос строки)..."
-          : "Заметка, идея для проекта или вопрос AI (Enter — перенос строки)...";
+          : scopeType === "panel"
+            ? "Вопрос по всей панели, общая заметка или идея/тикет (Enter — перенос строки)..."
+            : "Заметка, идея для проекта или вопрос AI (Enter — перенос строки)...";
       this.msgInput = TextareaState.new({ value: "", placeholder: ph, rows: 3 });
       this.msgInput.set_auto_grow(2, 6);
       this.msgInput.set_soft_wrap(true);
@@ -220,7 +228,30 @@ export default class AutofixerPanel extends View {
       return;
     }
 
-    this.searchInput = InputState.new({ value: "", placeholder: "Поиск по ключу, названию, итогу..." });
+    if (!checking()) {
+      const savedView = shared(VIEW_STATE_SHARED_KEY);
+      if (savedView && typeof savedView === "object") {
+        if (savedView.activeTab) this.activeTab = String(savedView.activeTab);
+        if (savedView.filterStatusGroup) this.filterStatusGroup = String(savedView.filterStatusGroup);
+        if (savedView.filterProject !== undefined) this.filterProject = String(savedView.filterProject || "");
+        if (savedView.filterQuery !== undefined) this.filterQuery = String(savedView.filterQuery || "");
+        if (savedView.includeArchived !== undefined) this.includeArchived = Boolean(savedView.includeArchived);
+        if (savedView.sortBy) this.sortBy = String(savedView.sortBy);
+        if (savedView.selectedTaskRef && savedView.selectedTaskRef.project_id && savedView.selectedTaskRef.task_key) {
+          this.selectedTaskRef = {
+            project_id: String(savedView.selectedTaskRef.project_id),
+            task_key: String(savedView.selectedTaskRef.task_key),
+          };
+          this.detailLoading = true;
+        }
+        if (savedView.selectedProjectId) {
+          this.selectedProjectId = String(savedView.selectedProjectId);
+        }
+        setShared(VIEW_STATE_SHARED_KEY, null);
+      }
+    }
+
+    this.searchInput = InputState.new({ value: this.filterQuery || "", placeholder: "Поиск по ключу, названию, итогу..." });
     this.searchInput.on("change", (_ev, c) => {
       this.filterQuery = String(this.searchInput.value() || "");
       const seq = ++this._searchSeq;
@@ -560,11 +591,178 @@ export default class AutofixerPanel extends View {
   }
 
   dialogScopeKey(scopeType, projectId, taskKey = "") {
+    if (scopeType === "panel") return "panel";
     return scopeType === "task" ? `task:${projectId}/${taskKey}` : `project:${projectId}`;
   }
 
   dialogWinKey(scopeKey) {
     return `af-dlg-${String(scopeKey).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  }
+
+  findLayoutSlot(node) {
+    if (!node || !Array.isArray(node.children)) return null;
+    for (let i = 0; i < node.children.length; i++) {
+      const child = node.children[i];
+      if (!child) continue;
+      if (
+        child.id === INLINE_DIALOG_NODE_ID ||
+        (child.type === "block" && child.content && child.content.mod === "autofixer-panel")
+      ) {
+        return { parent: node, index: i, node: child };
+      }
+      const nested = this.findLayoutSlot(child);
+      if (nested) return nested;
+    }
+    return null;
+  }
+
+  canUseInlinePanelLayout() {
+    if (checking()) return false;
+    const layName = String(shared("layout") || "");
+    if (!layName || SHIPPED_LAYOUTS.has(layName)) return false;
+    const tree = layout();
+    return Boolean(tree && this.findLayoutSlot(tree));
+  }
+
+  savePanelViewState() {
+    if (this.dialogMode) return;
+    setShared(VIEW_STATE_SHARED_KEY, {
+      activeTab: this.activeTab,
+      filterStatusGroup: this.filterStatusGroup,
+      filterProject: this.filterProject,
+      filterQuery: this.filterQuery,
+      includeArchived: this.includeArchived,
+      sortBy: this.sortBy,
+      selectedTaskRef: this.selectedTaskRef,
+      selectedProjectId: this.selectedProjectId,
+    });
+  }
+
+  openDialogInline({ scopeType, projectId, taskKey = "", title = "", scopeKey, winKey, viewMode = "terminal", terminal = "", agentKey = "", folder = "", sessionId = "" }) {
+    if (!this.canUseInlinePanelLayout()) return false;
+    const current = layout();
+    if (!current) return false;
+    const next = JSON.parse(JSON.stringify(current));
+    const slot = this.findLayoutSlot(next);
+    if (!slot) return false;
+
+    const { parent, index, node } = slot;
+    if (node.id !== INLINE_DIALOG_NODE_ID) {
+      setShared(INLINE_ORIG_SHARED_KEY, {
+        id: node.id || "autofixer-panel",
+        props: node.content?.props || undefined,
+        min: node.min,
+        max: node.max,
+      });
+      this.savePanelViewState();
+    }
+
+    const showNotes = viewMode === "notes" || !terminal;
+    const bodyBlock = showNotes
+      ? {
+          id: "af-panel-dlg-body",
+          type: "block",
+          content: {
+            mod: "autofixer-panel",
+            props: {
+              dialog: "notes",
+              inline: true,
+              scope_type: scopeType,
+              project_id: projectId,
+              task_key: taskKey,
+              title,
+              url: this.baseUrl(),
+              win_key: winKey,
+              scope_key: scopeKey,
+            },
+          },
+        }
+      : {
+          id: "af-panel-dlg-body",
+          type: "block",
+          content: { terminal },
+        };
+
+    const replacement = {
+      id: INLINE_DIALOG_NODE_ID,
+      type: "column",
+      divider: { width: 1, color: "border" },
+      resizable: false,
+      children: [
+        {
+          id: "af-panel-dlg-head",
+          type: "block",
+          size: { px: 96 },
+          content: {
+            mod: "autofixer-panel",
+            props: {
+              dialog: "term-header",
+              inline: true,
+              scope_type: scopeType,
+              project_id: projectId,
+              task_key: taskKey,
+              title,
+              url: this.baseUrl(),
+              win_key: winKey,
+              scope_key: scopeKey,
+              view_mode: showNotes ? "notes" : "terminal",
+              terminal,
+              agent_key: agentKey,
+              folder,
+              session_id: sessionId,
+            },
+          },
+        },
+        bodyBlock,
+      ],
+    };
+    if (node.size !== undefined) replacement.size = node.size;
+    if (node.min !== undefined) replacement.min = node.min;
+    if (node.max !== undefined) replacement.max = node.max;
+    parent.children[index] = replacement;
+    run("layout.set", { layout: next });
+    if (!showNotes && terminal) {
+      run("pane.focus", { terminal });
+    }
+    return true;
+  }
+
+  closeInlineDialog() {
+    const current = layout();
+    if (!current) return false;
+    const next = JSON.parse(JSON.stringify(current));
+    const slot = this.findLayoutSlot(next);
+    if (!slot || slot.node.id !== INLINE_DIALOG_NODE_ID) return false;
+
+    const orig = shared(INLINE_ORIG_SHARED_KEY) || {};
+    const restoredContent = orig.props
+      ? { mod: "autofixer-panel", props: orig.props }
+      : { mod: "autofixer-panel" };
+    const restored = {
+      id: orig.id || "autofixer-panel",
+      type: "block",
+      content: restoredContent,
+    };
+    if (slot.node.size !== undefined) restored.size = slot.node.size;
+    else restored.size = { px: 320 };
+    if (orig.min !== undefined) restored.min = orig.min;
+    else if (slot.node.min !== undefined) restored.min = slot.node.min;
+    if (orig.max !== undefined) restored.max = orig.max;
+    else if (slot.node.max !== undefined) restored.max = slot.node.max;
+
+    slot.parent.children[slot.index] = restored;
+    setShared(INLINE_ORIG_SHARED_KEY, null);
+    run("layout.set", { layout: next });
+    return true;
+  }
+
+  closeDialogView(p) {
+    if (p && p.inline) {
+      if (this.closeInlineDialog()) return;
+    }
+    if (p && p.overlay) {
+      closeOverlay(p.overlay);
+    }
   }
 
   findDialogTerminal(scopeKey, agentKey = "") {
@@ -577,11 +775,64 @@ export default class AutofixerPanel extends View {
     return live[0] || null;
   }
 
-  buildAgentPrompt(scopeType, projectId, taskKey, ctx, messages = [], isSystemPrompt = false, marker = "") {
+  buildAgentPrompt(scopeType, projectId, taskKey, ctx, messages = [], isSystemPrompt = false, marker = "", afRoot = "") {
     const lines = [];
     if (marker) lines.push(marker);
 
-    if (scopeType === "task" && ctx?.task) {
+    if (scopeType === "panel") {
+      lines.push("Контекст панели Autofixer (общий обзор, без привязки к частному проекту или задаче)");
+      const status = ctx?.status || {};
+      const budgets = status.budgets || {};
+      const paused = Boolean(budgets.global_paused);
+      const cost = Number(budgets.global_daily_cost_usd ?? 0).toFixed(2);
+      const limCost = Number(budgets.global_limits?.daily_cost_usd ?? 0).toFixed(0);
+      const slots = Number(budgets.active_global ?? 0);
+      const maxSlots = Number(budgets.global_limits?.max_concurrency ?? 0);
+      lines.push(`Глобальный статус: ${paused ? "PAUSED" : "ACTIVE"} | Слоты: ${slots}/${maxSlots} | Бюджет сегодня: $${cost}/$${limCost}`);
+      if (afRoot) lines.push(`Рабочий каталог панели (Autofixer): ${afRoot}`);
+
+      const svcs = Array.isArray(status.services) ? status.services : [];
+      if (svcs.length) {
+        lines.push("Сервисы:");
+        for (const s of svcs.slice(0, 15)) {
+          lines.push(`- ${s.name}: ${s.status}${s.detail ? ` (${s.detail})` : ""}`);
+        }
+      }
+
+      const sc = ctx?.status_counts || {};
+      lines.push(
+        `Сводка задач: всего ${sc.all ?? 0} (в работе ${sc.active ?? 0}, очередь ${sc.queued ?? 0}, внимание ${sc.attention ?? 0}, проблемы ${sc.problem ?? 0}, готово ${sc.done ?? 0})`
+      );
+
+      const projs = Array.isArray(ctx?.projects) ? ctx.projects : [];
+      if (projs.length) {
+        lines.push("Проекты:");
+        for (const pr of projs.slice(0, 20)) {
+          const u = pr.usage || {};
+          const b = pr.budgets || {};
+          const lp = pr.last_poll ? `, очередь=${pr.last_poll.pending ?? 0}` : "";
+          lines.push(
+            `- ${pr.id} (${pr.mode}, ${pr.paused ? "paused" : "active"}): $${Number(u.daily_cost_usd || 0).toFixed(2)}/$${Number(b.daily_cost_usd || 0).toFixed(0)}, слоты=${u.active_runs ?? 0}/${pr.max_concurrency ?? 1}${lp}`
+          );
+        }
+      }
+
+      const tasks = Array.isArray(ctx?.tasks) ? ctx.tasks : [];
+      if (tasks.length) {
+        lines.push("Приоритетные задачи (внимание/проблемы/в работе):");
+        for (const tk of tasks.slice(0, 12)) {
+          lines.push(`- ${tk.project_id}/${tk.task_key} [${tk.effective_status || tk.status}]: ${tk.task_title || ""}`);
+        }
+      }
+
+      const aps = Array.isArray(ctx?.approvals) ? ctx.approvals : [];
+      if (aps.length) {
+        lines.push("Ожидающие аппрувы:");
+        for (const ap of aps.slice(0, 8)) {
+          lines.push(`- ${ap.project_id}/${ap.task_key || "-"} (${ap.kind}): ${ap.human_summary || ""}`);
+        }
+      }
+    } else if (scopeType === "task" && ctx?.task) {
       const t = ctx.task;
       lines.push(`Контекст задачи Autofixer: ${t.project_id}/${t.task_key}`);
       if (t.task_title) lines.push(`Название: ${t.task_title}`);
@@ -631,14 +882,23 @@ export default class AutofixerPanel extends View {
       }
     }
 
-    lines.push(
-      "",
-      "Работа с трекером проекта (Vibe / доска) через Autofixer (переменные AUTOFIXER_* уже выставлены в окружении):",
-      "- Показать тикет и комментарии: python3 -m autofixer.cli dialog-tracker show",
-      "- Добавить комментарий / найденную инфу: python3 -m autofixer.cli dialog-tracker comment --text \"...\"",
-      "- Дополнить описание / вернуть в очередь: python3 -m autofixer.cli dialog-tracker update --append-description \"...\" --requeue",
-      "- Список задач / создать задачу: python3 -m autofixer.cli dialog-tracker list | python3 -m autofixer.cli dialog-tracker create --title \"...\" --description \"...\""
-    );
+    if (scopeType === "panel") {
+      lines.push(
+        "",
+        "Работа с Autofixer Control API и трекерами проектов (AUTOFIXER_URL выставлен; AUTOFIXER_PROJECT_ID и AUTOFIXER_TASK_KEY пусты намеренно):",
+        "- Статус/проекты/задачи/расходы/сервисы доступны через Control API ($AUTOFIXER_URL/api/v1/status, /api/v1/projects, /api/v1/tasks, /api/v1/costs, /api/v1/services)",
+        "- Для работы с трекером конкретного проекта передавай --project <project_id> (и --task <task_key>): python3 -m autofixer.cli dialog-tracker list --project <id>"
+      );
+    } else {
+      lines.push(
+        "",
+        "Работа с трекером проекта (Vibe / доска) через Autofixer (переменные AUTOFIXER_* уже выставлены в окружении):",
+        "- Показать тикет и комментарии: python3 -m autofixer.cli dialog-tracker show",
+        "- Добавить комментарий / найденную инфу: python3 -m autofixer.cli dialog-tracker comment --text \"...\"",
+        "- Дополнить описание / вернуть в очередь: python3 -m autofixer.cli dialog-tracker update --append-description \"...\" --requeue",
+        "- Список задач / создать задачу: python3 -m autofixer.cli dialog-tracker list | python3 -m autofixer.cli dialog-tracker create --title \"...\" --description \"...\""
+      );
+    }
 
     if (!isSystemPrompt) {
       lines.push(
@@ -668,6 +928,25 @@ export default class AutofixerPanel extends View {
   }
 
   async fetchDialogContext(scopeType, projectId, taskKey = "") {
+    if (scopeType === "panel") {
+      const [statusRes, projRes, tasksRes, apRes, msgRes] = await Promise.all([
+        this.api("/api/v1/status").catch(() => null),
+        this.api("/api/v1/projects").catch(() => ({ projects: [] })),
+        this.api("/api/v1/tasks?limit=15&sort=attention").catch(() => ({ tasks: [], status_counts: {} })),
+        this.api("/api/v1/approvals?status=pending").catch(() => ({ approvals: [] })),
+        this.api("/api/v1/panel/messages").catch(() => ({ messages: [] })),
+      ]);
+      return {
+        ctx: {
+          status: statusRes || {},
+          projects: projRes?.projects || [],
+          tasks: tasksRes?.tasks || [],
+          status_counts: tasksRes?.status_counts || {},
+          approvals: apRes?.approvals || [],
+        },
+        messages: msgRes?.messages || [],
+      };
+    }
     const ctxPath =
       scopeType === "task"
         ? `/api/v1/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(taskKey)}`
@@ -685,10 +964,12 @@ export default class AutofixerPanel extends View {
 
   async spawnDialogTerminal({ scopeType, projectId, taskKey, scopeKey, agent }) {
     const agentKey = agent?.key || "shell";
+    const isPanel = scopeType === "panel";
     const [{ ctx, messages }, reg] = await Promise.all([
       this.fetchDialogContext(scopeType, projectId, taskKey),
       this.api("/api/v1/dialog-sessions", "POST", {
-        project_id: projectId,
+        scope: scopeType,
+        project_id: isPanel ? PANEL_SCOPE_ID : projectId,
         task_key: scopeType === "task" ? taskKey : "",
         agent_key: agentKey,
       }).catch(() => null),
@@ -696,12 +977,13 @@ export default class AutofixerPanel extends View {
     const sessionId = String(reg?.session?.session_id || "");
     const marker = String(reg?.marker || (sessionId ? `[autofixer-session:${sessionId}]` : ""));
     const afRoot = String(reg?.autofixer_root || "");
-    const folder =
-      scopeType === "task"
+    const folder = isPanel
+      ? afRoot || String(reg?.session?.workspace_root || "")
+      : scopeType === "task"
         ? ctx?.task?.workspace_root || ""
         : ctx?.workspace_root || "";
     const isSystemPrompt = agentKey === "claude" || String(agent?.run?.[0] || "").split("/").pop() === "claude";
-    const promptText = this.buildAgentPrompt(scopeType, projectId, taskKey, ctx, messages, isSystemPrompt, marker);
+    const promptText = this.buildAgentPrompt(scopeType, projectId, taskKey, ctx, messages, isSystemPrompt, marker, afRoot);
     const agentArgv = this.buildAgentArgv(agent, promptText, sessionId);
     const hcArgs = [
       "run",
@@ -720,7 +1002,7 @@ export default class AutofixerPanel extends View {
     const envPrefix = [
       "env",
       `AUTOFIXER_URL=${this.baseUrl()}`,
-      `AUTOFIXER_PROJECT_ID=${projectId}`,
+      `AUTOFIXER_PROJECT_ID=${isPanel ? "" : projectId}`,
       `AUTOFIXER_TASK_KEY=${scopeType === "task" ? taskKey : ""}`,
       `AUTOFIXER_SESSION_ID=${sessionId}`,
     ];
@@ -758,7 +1040,10 @@ export default class AutofixerPanel extends View {
     return { address, folder, agentKey, sessionId };
   }
 
-  openDialogWindow({ scopeType, projectId, taskKey = "", title = "", scopeKey, winKey, viewMode = "terminal", terminal = "", agentKey = "", folder = "", sessionId = "" }) {
+  openDialogWindow(opts) {
+    if (this.openDialogInline(opts)) return;
+
+    const { scopeType, projectId, taskKey = "", title = "", scopeKey, winKey, viewMode = "terminal", terminal = "", agentKey = "", folder = "", sessionId = "" } = opts;
     const showNotes = viewMode === "notes" || !terminal;
     const bodyBlock = showNotes
       ? {
@@ -896,6 +1181,10 @@ export default class AutofixerPanel extends View {
 
   openProjectDialogModal(cx, projectId) {
     this.openEmbeddedDialog(cx, { scopeType: "project", projectId, taskKey: "", title: "" });
+  }
+
+  openPanelDialogModal(cx) {
+    this.openEmbeddedDialog(cx, { scopeType: "panel", projectId: PANEL_SCOPE_ID, taskKey: "", title: "" });
   }
 
   switchDialogAgent(cx, agentObj, forceRestart = false) {
@@ -1067,17 +1356,21 @@ export default class AutofixerPanel extends View {
 
   async loadDialogMessages(cx) {
     const p = props() || {};
-    const scopeType = String(p.scope_type || (this.dialogMode === "project" ? "project" : "task"));
+    const scopeType = String(p.scope_type || (this.dialogMode === "panel" ? "panel" : this.dialogMode === "project" ? "project" : "task"));
     const pid = String(p.project_id || "");
     const tk = String(p.task_key || "");
     const msgPath =
       scopeType === "task"
         ? `/api/v1/tasks/${encodeURIComponent(pid)}/${encodeURIComponent(tk)}/messages`
-        : `/api/v1/projects/${encodeURIComponent(pid)}/messages`;
+        : scopeType === "panel"
+          ? "/api/v1/panel/messages"
+          : `/api/v1/projects/${encodeURIComponent(pid)}/messages`;
     const ctxPath =
       scopeType === "task"
         ? `/api/v1/tasks/${encodeURIComponent(pid)}/${encodeURIComponent(tk)}`
-        : `/api/v1/projects/${encodeURIComponent(pid)}`;
+        : scopeType === "panel"
+          ? "/api/v1/status"
+          : `/api/v1/projects/${encodeURIComponent(pid)}`;
     this.dialogBusy = true;
     cx.notify();
     try {
@@ -1095,7 +1388,7 @@ export default class AutofixerPanel extends View {
 
   sendDialogMessage(cx, mode) {
     const p = props() || {};
-    const scopeType = String(p.scope_type || (this.dialogMode === "project" ? "project" : "task"));
+    const scopeType = String(p.scope_type || (this.dialogMode === "panel" ? "panel" : this.dialogMode === "project" ? "project" : "task"));
     const pid = String(p.project_id || "");
     const tk = String(p.task_key || "");
     const text = String(this.msgText || "").trim();
@@ -1103,7 +1396,10 @@ export default class AutofixerPanel extends View {
     const path =
       scopeType === "task"
         ? `/api/v1/tasks/${encodeURIComponent(pid)}/${encodeURIComponent(tk)}/messages`
-        : `/api/v1/projects/${encodeURIComponent(pid)}/messages`;
+        : scopeType === "panel"
+          ? "/api/v1/panel/messages"
+          : `/api/v1/projects/${encodeURIComponent(pid)}/messages`;
+    const payload = scopeType === "panel" && mode === "intake" ? { mode, text, create_ticket: true } : { mode, text };
     const timeoutMs = mode === "chat" ? 55000 : 15000;
     this.dialogBusy = true;
     this.error = null;
@@ -1111,7 +1407,7 @@ export default class AutofixerPanel extends View {
     cx.notify();
     this._actionTask = cx.spawn(async (taskCx) => {
       try {
-        const res = await this.api(path, "POST", { mode, text }, timeoutMs);
+        const res = await this.api(path, "POST", payload, timeoutMs);
         this.dialogMessages = res.messages || this.dialogMessages;
         this.msgText = "";
         if (this.msgInput) this.msgInput.set_value("");
@@ -1119,7 +1415,13 @@ export default class AutofixerPanel extends View {
           mode === "note_and_requeue"
             ? "Информация добавлена, задача возвращена в очередь"
             : mode === "intake"
-              ? "Идея записана в проект"
+              ? res.intake?.ticket_key
+                ? `Создан тикет ${res.intake.ticket_key}`
+                : res.intake?.action === "needs_clarification"
+                  ? "Создан аппрув для уточнения проекта"
+                  : scopeType === "panel"
+                    ? "Идея записана в инбокс"
+                    : "Идея записана в проект"
               : mode === "note"
                 ? "Сохранено"
                 : "";
@@ -1171,6 +1473,7 @@ export default class AutofixerPanel extends View {
   statusColor(t, status, group = "") {
     const s = String(status || "").toLowerCase();
     if (s === "held") return t.dim;
+    if (s === "pr_conflict") return t.accent || t.working;
     if (group) return this.bucketColor(t, group);
     if (["running", "working", "in_progress"].includes(s)) return t.working;
     if (["queued", "pending"].includes(s)) return t.muted;
@@ -1416,6 +1719,8 @@ export default class AutofixerPanel extends View {
     const p = props() || {};
     const scopeType = String(p.scope_type || "project");
     const isTask = scopeType === "task";
+    const isPanel = scopeType === "panel";
+    const isInline = Boolean(p.inline);
     const pid = String(p.project_id || "");
     const tk = String(p.task_key || "");
     const scopeKey = String(p.scope_key || this.dialogScopeKey(scopeType, pid, tk));
@@ -1429,8 +1734,8 @@ export default class AutofixerPanel extends View {
       ? agents().find((a) => a.address === curTerminal)?.status ?? liveTerm?.status ?? null
       : null;
     const glyph = agentState === "working" ? SPIN[0] : agentState === "idle" ? "○" : agentState ? "●" : "·";
-    const titleMain = isTask ? `${pid} / ${tk}` : `Проект: ${pid}`;
-    const titleSub = p.title ? String(p.title) : folder;
+    const titleMain = isPanel ? "Панель Autofixer" : isTask ? `${pid} / ${tk}` : `Проект: ${pid}`;
+    const titleSub = p.title ? String(p.title) : isPanel ? "Общий контекст" : folder;
 
     const liveByAgent = new Set(
       (terminals() || [])
@@ -1448,19 +1753,39 @@ export default class AutofixerPanel extends View {
     return v_flex()
       .id("af-term-header")
       .size_full()
-      .px(10)
-      .py(6)
+      .px(8)
+      .py(5)
       .gap(5)
       .justify_center()
       .bg(t.surface || t.raised)
       .text_color(t.foreground)
-      // Row 1: draggable title bar + terminal/window actions
+      // Row 1: back button / title + terminal actions
       .child(
         h_flex()
           .w_full()
           .min_w(0)
           .items_center()
-          .gap(7)
+          .gap(5)
+          .when(isInline, (el) =>
+            el.child(
+              this.renderBtn(
+                t,
+                "af-th-back",
+                "← Назад",
+                () => {
+                  if (p.session_id) {
+                    this.api(`/api/v1/dialog-sessions/${encodeURIComponent(String(p.session_id))}/sync`, "POST", {}).catch(() => {});
+                  }
+                  this.closeDialogView(p);
+                },
+                {
+                  compact: true,
+                  stopProp: true,
+                  tooltip: "Вернуться в панель Autofixer (агент продолжит работу в фоне; вернётесь через «Диалог»)",
+                }
+              )
+            )
+          )
           .child(
             div()
               .w(12)
@@ -1470,45 +1795,41 @@ export default class AutofixerPanel extends View {
               .when(agentState === "working", (el) => el.frames(SPIN, 90))
               .child(glyph)
           )
-          .child(div().flex_none().text_size(12.5).font_semibold().child(titleMain))
-          .when(Boolean(titleSub), (el) =>
-            el.child(
-              div()
-                .flex_1()
-                .min_w(0)
-                .truncate()
-                .text_size(11)
-                .text_color(t.dim)
-                .tooltip(folder ? `${titleSub}\n${folder}` : titleSub)
-                .child(titleSub)
-            )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(12)
+              .font_semibold()
+              .tooltip(titleSub ? `${titleMain} — ${titleSub}${folder ? `\n${folder}` : ""}` : titleMain)
+              .child(titleMain)
           )
-          .when(!titleSub, (el) => el.child(div().flex_1().min_w(0)))
           .when(Boolean(this.sessionStats && (this.sessionStats.total_tokens > 0 || this.sessionStats.cost_usd > 0)), (el) =>
             el.child(
               div()
                 .flex_none()
-                .px(6)
+                .px(5)
                 .py(1)
                 .rounded(4)
                 .bg(t.background)
                 .border_1()
                 .border_color(t.border)
-                .text_size(10)
+                .text_size(9.5)
                 .text_color(t.muted)
-                .tooltip("Расход этой интерактивной сессии (записывается в задачу и вкладку «Расходы»)")
+                .tooltip("Расход этой интерактивной сессии (записывается в вкладку «Расходы»)")
                 .child(
-                  `$${Number(this.sessionStats.cost_usd || 0).toFixed(3)} · ${this.formatTokens(this.sessionStats.total_tokens)} tok`
+                  `$${Number(this.sessionStats.cost_usd || 0).toFixed(3)} · ${this.formatTokens(this.sessionStats.total_tokens)}`
                 )
             )
           )
           .when(Boolean(this.dialogBusy), (el) =>
-            el.child(div().flex_none().text_size(10.5).text_color(t.working).child("запуск..."))
+            el.child(div().flex_none().text_size(10).text_color(t.working).child("запуск..."))
           )
           .when(Boolean(this.error), (el) =>
             el.child(
               div()
-                .max_w(200)
+                .max_w(140)
                 .truncate()
                 .text_size(10)
                 .text_color(t.blocked)
@@ -1522,10 +1843,10 @@ export default class AutofixerPanel extends View {
                 this.renderBtn(
                   t,
                   "af-th-keep",
-                  "В таб ↗",
+                  isInline ? "↗" : "В таб ↗",
                   () => {
                     run("terminal.keep", { terminal: curTerminal });
-                    closeOverlay(p.overlay);
+                    this.closeDialogView(p);
                   },
                   { compact: true, stopProp: true, tooltip: "Вынести этот терминал в обычную вкладку активного Space" }
                 )
@@ -1549,39 +1870,41 @@ export default class AutofixerPanel extends View {
                       this.api(`/api/v1/dialog-sessions/${encodeURIComponent(String(p.session_id))}/close`, "POST", {}).catch(() => {});
                     }
                     run("terminal.kill", { terminal: curTerminal });
-                    closeOverlay(p.overlay);
+                    this.closeDialogView(p);
                   },
-                  { danger: true, compact: true, stopProp: true, tooltip: "Завершить процесс агента и закрыть окно" }
+                  { danger: true, compact: true, stopProp: true, tooltip: "Завершить процесс агента и вернуться в панель" }
                 )
               )
           )
-          .child(
-            this.renderBtn(
-              t,
-              "af-th-close",
-              "✕",
-              () => {
-                if (p.session_id) {
-                  this.api(`/api/v1/dialog-sessions/${encodeURIComponent(String(p.session_id))}/sync`, "POST", {}).catch(() => {});
+          .when(!isInline, (el) =>
+            el.child(
+              this.renderBtn(
+                t,
+                "af-th-close",
+                "✕",
+                () => {
+                  if (p.session_id) {
+                    this.api(`/api/v1/dialog-sessions/${encodeURIComponent(String(p.session_id))}/sync`, "POST", {}).catch(() => {});
+                  }
+                  this.closeDialogView(p);
+                },
+                {
+                  compact: true,
+                  stopProp: true,
+                  tooltip: "Свернуть окно (агент продолжит работу в фоне; вернётесь через «Диалог»)",
                 }
-                closeOverlay(p.overlay);
-              },
-              {
-                compact: true,
-                stopProp: true,
-                tooltip: "Свернуть окно (агент продолжит работу в фоне; вернётесь через «Диалог»)",
-              }
+              )
             )
           )
       )
-      // Row 2: top agent selector + Notes/Tracker tab switch
+      // Row 2: wrapped agent selector + Notes/Tracker tab switch
       .child(
         h_flex()
           .w_full()
           .min_w(0)
+          .flex_wrap()
           .items_center()
-          .gap(5)
-          .child(div().flex_none().text_size(10.5).font_medium().text_color(t.dim).child("Агент:"))
+          .gap(4)
           .children(
             agentChoices.map((a) => {
               const isSelected = viewMode === "terminal" && curAgentKey === a.key;
@@ -1590,8 +1913,10 @@ export default class AutofixerPanel extends View {
               const tip = isAlive
                 ? `Переключиться на уже запущенную сессию ${a.name || a.key}`
                 : a.key === "shell"
-                  ? "Открыть интерактивный shell в рабочем каталоге проекта"
-                  : `Запустить агента ${a.name || a.key} в контексте этого ${isTask ? "задания" : "проекта"}`;
+                  ? isPanel
+                    ? "Открыть интерактивный shell в рабочем каталоге Autofixer"
+                    : "Открыть интерактивный shell в рабочем каталоге проекта"
+                  : `Запустить агента ${a.name || a.key} в контексте ${isPanel ? "всей панели Autofixer" : isTask ? "этой задачи" : "этого проекта"}`;
               return this.renderChip(
                 t,
                 `af-top-ag-${a.key}`,
@@ -1608,7 +1933,7 @@ export default class AutofixerPanel extends View {
             this.renderChip(
               t,
               "af-top-notes",
-              isTask ? "Заметки / Трекер" : "Заметки / Идеи",
+              isInline ? "Заметки" : isTask ? "Заметки / Трекер" : "Заметки / Идеи",
               viewMode === "notes",
               () => this.switchDialogViewMode(viewMode === "notes" ? "terminal" : "notes"),
               t.accent || t.working,
@@ -1616,7 +1941,9 @@ export default class AutofixerPanel extends View {
                 stopProp: true,
                 tooltip: isTask
                   ? "Переключиться на заметки задачи, отправку уточнений в трекер и быстрый AI-чат"
-                  : "Переключиться на заметки проекта, отправку идей и быстрый AI-чат",
+                  : isPanel
+                    ? "Переключиться на общие заметки панели, отправку идей/тикетов и быстрый AI-чат"
+                    : "Переключиться на заметки проекта, отправку идей и быстрый AI-чат",
               }
             )
           )
@@ -1625,8 +1952,9 @@ export default class AutofixerPanel extends View {
 
   renderDialogModal(t) {
     const p = props() || {};
-    const scopeType = String(p.scope_type || (this.dialogMode === "project" ? "project" : "task"));
+    const scopeType = String(p.scope_type || (this.dialogMode === "panel" ? "panel" : this.dialogMode === "project" ? "project" : "task"));
     const isTask = scopeType === "task";
+    const isPanel = scopeType === "panel";
     const modeLabels = { chat: "AI-чат", note: "инфо", note_and_requeue: "инфо + в работу", intake: "идея" };
 
     return v_flex()
@@ -1668,7 +1996,9 @@ export default class AutofixerPanel extends View {
                 .child(
                   isTask
                     ? "Заметок пока нет. Напишите уточнение для задачи (отправится в трекер / вернёт в очередь) или задайте быстрый вопрос AI."
-                    : "Заметок пока нет. Оставьте заметку по проекту, отправьте идею или задайте быстрый вопрос AI."
+                    : isPanel
+                      ? "Заметок пока нет. Оставьте общую заметку по панели, отправьте идею/тикет через анализатор или задайте быстрый вопрос AI."
+                      : "Заметок пока нет. Оставьте заметку по проекту, отправьте идею или задайте быстрый вопрос AI."
                 )
             )
           )
@@ -1783,16 +2113,22 @@ export default class AutofixerPanel extends View {
                   "af-dlg-pnote",
                   "Заметка",
                   (_ev, cx) => this.sendDialogMessage(cx, "note"),
-                  { compact: true, tooltip: "Сохранить заметку в историю диалога проекта" }
+                  { compact: true, tooltip: isPanel ? "Сохранить общую заметку в историю диалога панели" : "Сохранить заметку в историю диалога проекта" }
                 )
               )
               .child(
                 this.renderBtn(
                   t,
                   "af-dlg-pintake",
-                  "В идеи проекта",
+                  isPanel ? "Идея / Тикет" : "В идеи проекта",
                   (_ev, cx) => this.sendDialogMessage(cx, "intake"),
-                  { active: true, compact: true, tooltip: "Отправить текст в входящие идеи (intake) для этого проекта" }
+                  {
+                    active: true,
+                    compact: true,
+                    tooltip: isPanel
+                      ? "Отправить текст через анализатор (автоматически создаст тикет в подходящем проекте или сохранит как идею)"
+                      : "Отправить текст в входящие идеи (intake) для этого проекта",
+                  }
                 )
               )
           )
@@ -1896,7 +2232,8 @@ export default class AutofixerPanel extends View {
         h_flex()
           .w_full()
           .min_w(0)
-          .gap(6)
+          .flex_wrap()
+          .gap(5)
           .items_center()
           .child(
             this.renderBtn(t, "af-refresh", "Refresh", (_ev, clickCx) => {
@@ -1933,6 +2270,28 @@ export default class AutofixerPanel extends View {
                 tooltip: "Создать тикет или идею — анализатор сам определит проект и тип",
               }
             )
+          )
+          .child(
+            (() => {
+              const panelLive = Boolean(this.findDialogTerminal("panel"));
+              const panelMsgs = Number(this.status?.panel_messages_count ?? 0);
+              const dlgLabel = panelLive
+                ? "● Диалог"
+                : panelMsgs > 0
+                  ? `Диалог (${panelMsgs})`
+                  : "Диалог";
+              return this.renderBtn(
+                t,
+                "af-panel-dialog",
+                dlgLabel,
+                (_ev, clickCx) => this.openPanelDialogModal(clickCx),
+                {
+                  compact: true,
+                  active: panelLive,
+                  tooltip: "Открыть общий диалог с контекстом всей панели Autofixer (на всю панель)",
+                }
+              );
+            })()
           )
           .child(div().flex_1().min_w(0))
           .child(
@@ -2063,30 +2422,6 @@ export default class AutofixerPanel extends View {
             )
           )
       )
-      .when(this.projects.length > 0, (el) =>
-        el.child(
-          h_flex()
-            .w_full()
-            .min_w(0)
-            .flex_wrap()
-            .items_center()
-            .gap(4)
-            .child(
-              this.renderChip(t, "af-proj-all", "Все проекты", !this.filterProject, (_ev, clickCx) => {
-                this.filterProject = "";
-                this.reloadTasks(clickCx);
-              })
-            )
-            .children(
-              this.projects.map((p) =>
-                this.renderChip(t, `af-proj-${p.id}`, p.id, this.filterProject === p.id, (_ev, clickCx) => {
-                  this.filterProject = this.filterProject === p.id ? "" : p.id;
-                  this.reloadTasks(clickCx);
-                })
-              )
-            )
-        )
-      )
       .when(Boolean(this.searchInput), (el) =>
         el.child(
           h_flex()
@@ -2121,6 +2456,30 @@ export default class AutofixerPanel extends View {
                   },
                   { compact: true, tooltip: "Очистить поиск" }
                 )
+              )
+            )
+        )
+      )
+      .when(this.projects.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .flex_wrap()
+            .items_center()
+            .gap(4)
+            .child(
+              this.renderChip(t, "af-proj-all", "Все проекты", !this.filterProject, (_ev, clickCx) => {
+                this.filterProject = "";
+                this.reloadTasks(clickCx);
+              })
+            )
+            .children(
+              this.projects.map((p) =>
+                this.renderChip(t, `af-proj-${p.id}`, p.id, this.filterProject === p.id, (_ev, clickCx) => {
+                  this.filterProject = this.filterProject === p.id ? "" : p.id;
+                  this.reloadTasks(clickCx);
+                })
               )
             )
         )
@@ -2373,6 +2732,125 @@ export default class AutofixerPanel extends View {
       );
   }
 
+  renderTaskDetailBar(t) {
+    const det = this.taskDetail;
+    const task = det?.task;
+    const latestRun = det?.latest_run;
+    const activeRun =
+      this.attemptRunDetail && this.attemptRunDetail.run_id === this.selectedAttemptId
+        ? this.attemptRunDetail
+        : latestRun;
+    const activeRunId = activeRun?.run_id || this.selectedAttemptId || "";
+
+    return h_flex()
+      .flex_none()
+      .w_full()
+      .min_w(0)
+      .px(10)
+      .py(7)
+      .bg(t.background)
+      .border_b_1()
+      .border_color(t.border)
+      .flex_wrap()
+      .items_center()
+      .gap(5)
+      .child(
+        this.renderBtn(
+          t,
+          "af-back-tasks",
+          "← К задачам",
+          (_ev, clickCx) => {
+            this.selectedTaskRef = null;
+            this.taskDetail = null;
+            this.diffState = null;
+            clickCx.notify();
+          },
+          { compact: true }
+        )
+      )
+      .child(div().flex_1().min_w(0))
+      .when(Boolean(task), (el) => {
+        const blockers = Array.isArray(task.blocked_by) ? task.blocked_by : [];
+        const canUnblock =
+          task.status_group === "problem" ||
+          (task.effective_status || task.status) === "blocked" ||
+          Boolean(det?.quarantined) ||
+          blockers.length > 0;
+        return el
+          .when(canUnblock, (b) =>
+            b.child(
+              this.renderBtn(
+                t,
+                "af-unblock-task",
+                "Разблокировать",
+                (_ev, clickCx) =>
+                  this.triggerAction(
+                    clickCx,
+                    `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/unblock`
+                  ),
+                {
+                  active: true,
+                  compact: true,
+                  tooltip: "Снять карантин и блокеры и вернуть задачу в очередь (TO DO)",
+                }
+              )
+            )
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-open-task-dialog",
+              task.messages_count > 0 ? `Диалог (${task.messages_count})` : "Диалог",
+              (_ev, clickCx) => this.openTaskDialogModal(clickCx, task.project_id, task.task_key, task.task_title || ""),
+              { active: !canUnblock, compact: true, tooltip: "Открыть интерактивный терминал агента и заметки по этой задаче" }
+            )
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-sync-task",
+              "Синхр.",
+              (_ev, clickCx) =>
+                this.triggerAction(
+                  clickCx,
+                  `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/sync`
+                ),
+              { compact: true, tooltip: "Подтянуть актуальный статус задачи с доски трекера" }
+            )
+          );
+      })
+      .when(Boolean(task?.ticket_url), (el) => {
+        const trName = this.trackerLabel(task.tracker_type);
+        return el.child(
+          this.renderBtn(
+            t,
+            "af-open-ticket",
+            `${trName || "Тикет"} ↗`,
+            (_ev, clickCx) => clickCx.open_url(task.ticket_url),
+            {
+              compact: true,
+              tooltip: `Открыть задачу в ${this.formatBoardLabel(task) || "трекере"}`,
+            }
+          )
+        );
+      })
+      .when(Boolean(activeRunId), (el) =>
+        el.child(
+          this.renderBtn(
+            t,
+            "af-toggle-diff",
+            this.diffState?.runId === activeRunId ? "Скрыть Diff" : "Diff",
+            (_ev, clickCx) => this.toggleDiff(clickCx, activeRunId),
+            {
+              compact: true,
+              active: this.diffState?.runId === activeRunId,
+              tooltip: "Показать или скрыть патч (unified diff) выбранной попытки",
+            }
+          )
+        )
+      );
+  }
+
   renderTaskDetail(t) {
     const ref = this.selectedTaskRef;
     const det = this.taskDetail;
@@ -2398,109 +2876,6 @@ export default class AutofixerPanel extends View {
       .w_full()
       .min_w(0)
       .gap(8)
-      .child(
-        h_flex()
-          .w_full()
-          .min_w(0)
-          .flex_wrap()
-          .items_center()
-          .gap(5)
-          .child(
-            this.renderBtn(
-              t,
-              "af-back-tasks",
-              "← К задачам",
-              (_ev, clickCx) => {
-                this.selectedTaskRef = null;
-                this.taskDetail = null;
-                this.diffState = null;
-                clickCx.notify();
-              },
-              { compact: true }
-            )
-          )
-          .child(div().flex_1().min_w(0))
-          .when(Boolean(task), (el) => {
-            const blockers = Array.isArray(task.blocked_by) ? task.blocked_by : [];
-            const canUnblock =
-              task.status_group === "problem" ||
-              (task.effective_status || task.status) === "blocked" ||
-              Boolean(det?.quarantined) ||
-              blockers.length > 0;
-            return el
-              .when(canUnblock, (b) =>
-                b.child(
-                  this.renderBtn(
-                    t,
-                    "af-unblock-task",
-                    "Разблокировать",
-                    (_ev, clickCx) =>
-                      this.triggerAction(
-                        clickCx,
-                        `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/unblock`
-                      ),
-                    {
-                      active: true,
-                      compact: true,
-                      tooltip: "Снять карантин и блокеры и вернуть задачу в очередь (TO DO)",
-                    }
-                  )
-                )
-              )
-              .child(
-                this.renderBtn(
-                  t,
-                  "af-open-task-dialog",
-                  task.messages_count > 0 ? `Диалог (${task.messages_count})` : "Диалог",
-                  (_ev, clickCx) => this.openTaskDialogModal(clickCx, task.project_id, task.task_key, task.task_title || ""),
-                  { active: !canUnblock, compact: true, tooltip: "Открыть интерактивный терминал агента и заметки по этой задаче" }
-                )
-              )
-              .child(
-                this.renderBtn(
-                  t,
-                  "af-sync-task",
-                  "Синхр.",
-                  (_ev, clickCx) =>
-                    this.triggerAction(
-                      clickCx,
-                      `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/sync`
-                    ),
-                  { compact: true, tooltip: "Подтянуть актуальный статус задачи с доски трекера" }
-                )
-              );
-          })
-          .when(Boolean(task?.ticket_url), (el) => {
-            const trName = this.trackerLabel(task.tracker_type);
-            return el.child(
-              this.renderBtn(
-                t,
-                "af-open-ticket",
-                `${trName || "Тикет"} ↗`,
-                (_ev, clickCx) => clickCx.open_url(task.ticket_url),
-                {
-                  compact: true,
-                  tooltip: `Открыть задачу в ${this.formatBoardLabel(task) || "трекере"}`,
-                }
-              )
-            );
-          })
-          .when(Boolean(activeRunId), (el) =>
-            el.child(
-              this.renderBtn(
-                t,
-                "af-toggle-diff",
-                this.diffState?.runId === activeRunId ? "Скрыть Diff" : "Diff",
-                (_ev, clickCx) => this.toggleDiff(clickCx, activeRunId),
-                {
-                  compact: true,
-                  active: this.diffState?.runId === activeRunId,
-                  tooltip: "Показать или скрыть патч (unified diff) выбранной попытки",
-                }
-              )
-            )
-          )
-      )
       .when(this.detailLoading && !det, (el) =>
         el.child(div().px(4).text_size(11).text_color(t.dim).child("Загрузка деталей задачи..."))
       )
@@ -3670,10 +4045,11 @@ export default class AutofixerPanel extends View {
             title = row.legacy ? "(до учёта моделей)" : row.model;
             sub = [row.provider, row.tier, `${this.formatTokens(row.tokens)} tok`, `${row.calls} выз.`].filter(Boolean).join(" · ");
           } else if (this.costDim === "task") {
-            title = row.task_title ? `${row.task_key} — ${row.task_title}` : `${row.project_id}/${row.task_key}`;
-            sub = [row.project_id, `${this.formatTokens(row.tokens)} tok`, `${row.calls} выз.`].filter(Boolean).join(" · ");
+            const pLabel = row.project_id === PANEL_SCOPE_ID ? "Панель" : row.project_id;
+            title = row.task_title ? `${row.task_key} — ${row.task_title}` : `${pLabel}/${row.task_key}`;
+            sub = [pLabel, `${this.formatTokens(row.tokens)} tok`, `${row.calls} выз.`].filter(Boolean).join(" · ");
           } else {
-            title = row.project_id || "-";
+            title = row.project_id === PANEL_SCOPE_ID ? "Панель" : (row.project_id || "-");
             sub = [
               `${this.formatTokens(row.tokens)} tok`,
               `${row.calls} выз.`,
@@ -4067,7 +4443,7 @@ export default class AutofixerPanel extends View {
     const t = theme();
     if (this.dialogMode === "limits") return this.renderLimitsModal(t);
     if (this.dialogMode === "term-header") return this.renderTermHeader(t);
-    if (this.dialogMode === "notes" || this.dialogMode === "task" || this.dialogMode === "project") return this.renderDialogModal(t);
+    if (this.dialogMode === "notes" || this.dialogMode === "task" || this.dialogMode === "project" || this.dialogMode === "panel") return this.renderDialogModal(t);
 
     return v_flex()
       .id("autofixer-panel")
@@ -4078,6 +4454,9 @@ export default class AutofixerPanel extends View {
       .text_color(t.foreground)
       .child(this.renderHeader(t))
       .when(!this.intakeOpen && this.activeTab === "tasks" && !this.selectedTaskRef, (el) => el.child(this.renderTasksFilterBar(t)))
+      .when(!this.intakeOpen && this.activeTab === "tasks" && Boolean(this.selectedTaskRef), (el) =>
+        el.child(this.renderTaskDetailBar(t))
+      )
       .when(Boolean(this.error), (el) =>
         el.child(
           div()

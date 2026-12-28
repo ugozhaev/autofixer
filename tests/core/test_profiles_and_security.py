@@ -138,8 +138,10 @@ edit_paths = ["src/**"]
             validate_source_text("api_key = 'secret123'")
         # Test fixtures may use synthetic key/token literals, while real tokens remain blocked.
         validate_source_text("api_key = 'secret123'", allow_test_literals=True)
-        with self.assertRaises(ValueError):
-            validate_source_text("token = 'sk-1234567890abcdef'", allow_test_literals=True)
+        with self.assertRaises(ValueError) as cm:
+            validate_source_text("token = 'sk-1234567890abcdef'", allow_test_literals=True, context_path="core/tests/t.py")
+        self.assertIn("core/tests/t.py", str(cm.exception))
+        self.assertNotIn("sk-1234567890abcdef", str(cm.exception))
         # Legitimate code expressions referencing env/paths or Bearer prefix must not false-positive
         validate_source_text("token = Path('/run/auth')\nheaders = {'Authorization': 'Bearer ' + token}\nQUERY_SECRET = re.compile('x')\n")
         self.assertTrue(is_forbidden_path(".git/config"))
@@ -171,6 +173,14 @@ edit_paths = ["src/**"]
             mat = Path(tmp) / "mat"
             finish_material(mat)
             require_access(mat)
+
+            # Parent path occupied by a regular file raises a clear OSError
+            stray_file = Path(tmp) / "receipts_file"
+            stray_file.write_text("{}", encoding="utf-8")
+            bad_store = ReceiptStore(stray_file / "proj.json")
+            with self.assertRaises(OSError) as bad_cm:
+                bad_store.write({"status": "claimed"})
+            self.assertIn("occupied by a non-directory file", str(bad_cm.exception))
 
     def test_backlog_policy_defaults_and_validation(self):
         single = load_profile(Path(__file__).resolve().parents[2] / "examples/profile.single-repo.toml")

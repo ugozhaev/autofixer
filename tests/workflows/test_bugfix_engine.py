@@ -7,7 +7,7 @@ from autofixer.core.budgets import BudgetManager
 from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
 from autofixer.core.receipts import ReceiptStore
 from autofixer.llm.executor import NetworkConfig
-from autofixer.llm.providers import FakeProvider
+from autofixer.llm.providers import FakeProvider, ProviderResult
 from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
 from autofixer.observability.journal import EventJournal
 from autofixer.observability.store import StateStore
@@ -1129,6 +1129,563 @@ class TestBugfixEngine(unittest.TestCase):
                     receipt_store=ReceiptStore(root / "chat_ov.json"),
                 )
                 self.assertTrue(out_c2.success)
+            finally:
+                store.close()
+
+    def test_agentic_subtask_inline_retry_full_plan_notes_and_graceful_base_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api_repo = root / "api"
+            _init_repo(
+                api_repo,
+                {
+                    "src/a.py": "VAL = 1\n",
+                    "tests/test_a.py": "import unittest\nfrom src.a import VAL\nclass T(unittest.TestCase):\n    def test_v(self): self.assertGreaterEqual(VAL, 1)\n",
+                },
+            )
+            profile = ProjectProfile(
+                id="retry-drift",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=api_repo,
+                        read_paths=("src/**", "tests/**"),
+                        edit_paths=("src/**/*.py", "tests/**/*.py"),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                    )
+                },
+                models=ModelPolicy(
+                    low="fast-default",
+                    medium="balanced-default",
+                    high="strong-default",
+                    reviewer="strong-reviewer",
+                    agentic_executor=True,
+                    investigate_first=True,
+                    max_attempts=2,
+                ),
+            )
+            catalog = ModelCatalog(
+                tiers={
+                    "fast-default": TierSpec(name="fast-default", provider="codex", model="model-fast"),
+                    "balanced-default": TierSpec(name="balanced-default", provider="codex", model="model-mid"),
+                    "strong-default": TierSpec(name="strong-default", provider="claude", model="model-strong"),
+                    "strong-reviewer": TierSpec(name="strong-reviewer", provider="claude", model="model-review"),
+                },
+                network=NetworkConfig(mode="direct"),
+            )
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                long_note = ("Замечание по плану: " + "подробное объяснение " * 18 + "ИСПРАВЛЕНИЕ_БЕЗ_ОБРЕЗКИ")
+                seen_edit_bodies: list[dict] = []
+                inv_calls = [0]
+                sub2_calls = [0]
+                trigger_drift = [False]
+
+                class _RetryDriftRouter(ModelRouter):
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
+                        body = json.loads(prompt.split("\nDATA\n", 1)[1])
+                        ctx = body["context"]
+                        if "can_edit_now" in schema["properties"]:
+                            inv_calls[0] += 1
+                            if inv_calls[0] == 2:
+                                # Simulate broken JSON during plan revision; engine must keep initial plan + full notes
+                                raise ValueError("Expecting ',' delimiter")
+                            return ProviderResult(
+                                reply={
+                                    "context": ctx,
+                                    "cause": "VAL should be 2",
+                                    "plan": "Update VAL and add test",
+                                    "target_files": ["api/src/a.py", "api/tests/test_a.py"],
+                                    "subtasks": ["Update src/a.py", "Update tests/test_a.py"],
+                                    "can_edit_now": True,
+                                    "needs_info": False,
+                                    "missing_mcp_capabilities": [],
+                                    "covered_by_open_pr": None,
+                                    "resolved_in_chat": None,
+                                    "duplicate_of_tasks": [],
+                                },
+                                metadata={},
+                                input_tokens=20,
+                                output_tokens=10,
+                            ), 0.01
+                        if "verdict" in schema["properties"]:
+                            return ProviderResult(
+                                reply={
+                                    "context": ctx,
+                                    "verdict": "needs_revision",
+                                    "summary": "Clarify",
+                                    "findings": [long_note],
+                                    "policy_flags": [],
+                                },
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=10,
+                            ), 0.01
+                        if "approved" in schema["properties"]:
+                            if trigger_drift[0]:
+                                # Advance base branch right before publish
+                                (api_repo / "README.md").write_text("drift\n", encoding="utf-8")
+                                git_run(api_repo, "add", "README.md")
+                                git_run(api_repo, "commit", "-m", "external drift")
+                            return ProviderResult(
+                                reply={"context": ctx, "approved": True, "summary": "OK", "findings": []},
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=5,
+                            ), 0.01
+                        assert agentic is not None
+                        seen_edit_bodies.append(body)
+                        subtask = body.get("active_subtask", "")
+                        if "[1/2]" in subtask:
+                            (agentic.workspace_dir / "api/src/a.py").write_text("VAL = 2\n", encoding="utf-8")
+                            return ProviderResult(
+                                reply={"context": ctx, "cause": "Updated VAL", "summary": "Done 1", "edited_files": ["api/src/a.py"], "missing_mcp_capabilities": []},
+                                metadata={},
+                                input_tokens=15,
+                                output_tokens=10,
+                            ), 0.01
+                        sub2_calls[0] += 1
+                        if sub2_calls[0] == 1:
+                            # First try of subtask 2 writes a real-shaped token prefix -> rejected with actionable error, retried inline
+                            (agentic.workspace_dir / "api/tests/test_a.py").write_text(
+                                "import unittest\nfrom src.a import VAL\nTOK = 'sk-1234567890abcdef'\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VAL, 2)\n",
+                                encoding="utf-8",
+                            )
+                        else:
+                            (agentic.workspace_dir / "api/tests/test_a.py").write_text(
+                                "import unittest\nfrom src.a import VAL\nTOK = 'dummy-tok'\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VAL, 2)\n",
+                                encoding="utf-8",
+                            )
+                        return ProviderResult(
+                            reply={"context": ctx, "cause": "Updated test", "summary": "Done 2", "edited_files": ["api/tests/test_a.py"], "missing_mcp_capabilities": []},
+                            metadata={},
+                            input_tokens=15,
+                            output_tokens=10,
+                        ), 0.01
+
+                engine = WorkflowEngine(
+                    router=_RetryDriftRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                # 1) Plan revision fails -> initial plan + full untruncated note preserved; subtask 2 inline retry succeeds on attempt 1
+                out1 = engine.execute(
+                    profile,
+                    Task(board_id="b1", key="RD-1", version=1, title="Update VAL", description="VAL=2", status="IN PROGRESS"),
+                    work_type="bug",
+                    complexity="low",
+                    receipt_store=ReceiptStore(root / "rd1.json"),
+                )
+                self.assertTrue(out1.success)
+                self.assertEqual(out1.attempts, 1)
+                self.assertIn("ИСПРАВЛЕНИЕ_БЕЗ_ОБРЕЗКИ", seen_edit_bodies[0]["phase1_investigation"]["plan_review_notes"][0])
+                # Second call to subtask 2 received the file path in history failure
+                self.assertIn("api/tests/test_a.py", seen_edit_bodies[-1]["history"][-1]["failure"])
+
+                # 2) Base branch drift right before publish returns clean failed outcome with persisted tokens/cost (no crash)
+                inv_calls[0] = 0
+                sub2_calls[0] = 1
+                trigger_drift[0] = True
+                out2 = engine.execute(
+                    profile,
+                    Task(board_id="b1", key="RD-2", version=1, title="Update VAL", description="VAL=2", status="IN PROGRESS"),
+                    work_type="bug",
+                    complexity="low",
+                    receipt_store=ReceiptStore(root / "rd2.json"),
+                )
+                self.assertEqual(out2.status, "failed")
+                self.assertIn("base branch drifted", out2.summary)
+                self.assertGreater(out2.tokens_used, 0)
+                run_row = store.get_run(out2.run_id)
+                self.assertIsNotNone(run_row)
+                self.assertEqual(run_row["status"], "failed")
+                self.assertGreater(run_row["tokens_used"], 0)
+            finally:
+                store.close()
+
+    def test_open_pr_triage_precheck_stops_before_phase1_and_supervisor_auto_closes_approval(self):
+        from autofixer.core.models import DeliveryPolicy
+        from autofixer.core.summary import format_approval_summary
+        from autofixer.trackers.base import InMemoryTracker
+        from autofixer.vcs.hosting.base import OpenPR, PRStatus
+        from autofixer.workflows.supervisor import SupervisorEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root / "api", {"src/a.py": "VAL = 1\n"})
+            profile = ProjectProfile(
+                id="precheck-pr",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                        delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/api", target_branch="main"),
+                    )
+                },
+                models=ModelPolicy(
+                    triage="triage-fast",
+                    low="fast-default",
+                    medium="balanced-default",
+                    high="strong-default",
+                    planner="strong-default",
+                    reviewer="strong-reviewer",
+                    agentic_executor=True,
+                    investigate_first=True,
+                ),
+            )
+            catalog = ModelCatalog(
+                tiers={
+                    "triage-fast": TierSpec("triage-fast", "fake", "deepseek-flash"),
+                    "fast-default": TierSpec("fast-default", "fake", "model-fast"),
+                    "balanced-default": TierSpec("balanced-default", "fake", "model-mid"),
+                    "strong-default": TierSpec("strong-default", "fake", "model-strong"),
+                    "strong-reviewer": TierSpec("strong-reviewer", "fake", "model-review"),
+                },
+                network=NetworkConfig(mode="direct"),
+            )
+            pr_merged = [False]
+
+            class _Hosting:
+                def list_open_prs(self, *, repo_cfg, limit=30):
+                    return [
+                        OpenPR(
+                            repo_alias=repo_cfg.alias,
+                            number=1077,
+                            title="vk/31: fetch profiles via execute",
+                            source_branch="2026-12-27--vk31-users-get-execute",
+                            target_branch="main",
+                            author="Dev",
+                            updated_at="2026-12-28T01:39:42Z",
+                            url="https://bitbucket.org/org/api/pull-requests/1077",
+                            description="Fixes missing profiles in vk/31",
+                        )
+                    ]
+
+                def get_pr_status(self, *, repo_cfg, pr_url):
+                    return PRStatus(
+                        state="MERGED" if pr_merged[0] else "OPEN",
+                        mergeable=not pr_merged[0],
+                        merged=pr_merged[0],
+                        number=1077,
+                        title="vk/31: fetch profiles via execute",
+                    )
+
+            phase1_called = [0]
+            precheck_called = [0]
+
+            class _PrecheckRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
+                    body = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = body["context"]
+                    if "covered" in schema["properties"]:
+                        precheck_called[0] += 1
+                        return ProviderResult(
+                            reply={
+                                "context": ctx,
+                                "covered": True,
+                                "confidence": 0.92,
+                                "repo": "api",
+                                "number": 1077,
+                                "reason": "PR #1077 напрямую чинит vk/31",
+                            },
+                            metadata={},
+                            input_tokens=30,
+                            output_tokens=15,
+                        ), 0.002
+                    phase1_called[0] += 1
+                    raise AssertionError("Phase 1 must not run when triage pre-check detects covered_by_open_pr")
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(profile.tracker)
+                tracker.seed(
+                    Task(board_id="b1", key="THP-803", version=1, title="Profile filter vk/31 bug", description="Missing profiles", status="TO DO")
+                )
+                engine = WorkflowEngine(
+                    router=_PrecheckRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    hosting_factory=lambda _prov: _Hosting(),
+                )
+                out = engine.execute(profile, tracker.get_task("THP-803"), work_type="bug", complexity="medium", tracker=tracker)
+                self.assertEqual(out.status, "awaiting_approval")
+                self.assertEqual(precheck_called[0], 1)
+                self.assertEqual(phase1_called[0], 0)
+                self.assertEqual(out.tokens_used, 45)
+
+                ap = store.get_approval(out.approval_id)
+                self.assertIsNotNone(ap)
+                self.assertEqual(ap["payload"]["detected_in"], "triage_precheck")
+                ap_text = format_approval_summary(ap)
+                self.assertIn("Открытый PR: api #1077", ap_text)
+                self.assertIn("Отклонить", ap_text)
+                self.assertIn("Одобрить", ap_text)
+
+                # Once PR #1077 is merged, supervisor unblocks the task, auto-closes the pending approval, and marks run already_done
+                pr_merged[0] = True
+                sup = SupervisorEngine(
+                    profiles=[profile],
+                    trackers_by_board={"b1": tracker},
+                    store=store,
+                    journal=EventJournal(store, component="control"),
+                    budgets=budgets,
+                    hosting_factory=lambda _prov: _Hosting(),
+                )
+                rep = sup.sweep(apply=True)
+                self.assertEqual(len(rep["unblocked_tasks"]), 1)
+                self.assertEqual(rep["unblocked_tasks"][0]["closed_approvals"], [out.approval_id])
+                self.assertEqual(store.list_approvals(status="pending"), [])
+                run_row = store.get_run(out.run_id)
+                self.assertEqual(run_row["status"], "already_done")
+            finally:
+                store.close()
+
+    def test_in_place_pr_conflict_resolution_skips_phase1_and_updates_existing_pr_branch(self):
+        from autofixer.core.models import DeliveryPolicy, FileEdit
+        from autofixer.vcs.hosting.base import push_branch_for_pr
+        from autofixer.vcs.patch import apply_edits
+        from autofixer.vcs.publish import check_merge_conflicts, publish_multi_repo
+        from autofixer.vcs.workspace import open_multi_repo_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mcp_remote = root / "mcp-origin.git"
+            web_remote = root / "web-origin.git"
+            git_run(root, "init", "--bare", str(mcp_remote))
+            git_run(root, "init", "--bare", str(web_remote))
+
+            mcp_local = root / "mcp"
+            web_local = root / "web"
+            _init_repo(
+                mcp_local,
+                {
+                    "src/clean.py": "CLEAN = 1\n",
+                    "src/reg.py": "TOOLS = ['a']\n",
+                    "tests/test_reg.py": "import unittest\nfrom src.reg import TOOLS\nclass T(unittest.TestCase):\n    def test_t(self): self.assertIn('a', TOOLS)\n",
+                },
+            )
+            _init_repo(web_local, {"src/web.py": "WEB = 1\n"})
+            git_run(mcp_local, "remote", "add", "origin", str(mcp_remote))
+            git_run(mcp_local, "push", "-u", "origin", "main")
+            git_run(web_local, "remote", "add", "origin", str(web_remote))
+            git_run(web_local, "push", "-u", "origin", "main")
+
+            profile = ProjectProfile(
+                id="conflict-e2e",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "mcp": RepoConfig(
+                        alias="mcp",
+                        path=mcp_local,
+                        base="origin/main",
+                        read_paths=("src/**", "tests/**"),
+                        edit_paths=("src/**/*.py", "tests/**/*.py"),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                        delivery=DeliveryPolicy(mode="draft_pr", provider="forgejo", repo="org/mcp", target_branch="main"),
+                    ),
+                    "web": RepoConfig(
+                        alias="web",
+                        path=web_local,
+                        base="origin/main",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                        delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/web", target_branch="main"),
+                    ),
+                },
+                models=ModelPolicy(
+                    low="fast-default",
+                    medium="balanced-default",
+                    high="strong-default",
+                    reviewer="strong-reviewer",
+                    agentic_executor=True,
+                    investigate_first=True,
+                    max_attempts=2,
+                ),
+            )
+            # 1) Publish initial PR branch touching both mcp and web
+            with open_multi_repo_workspace(profile, "THP-811", 2) as ws_init:
+                p_init = apply_edits(
+                    profile,
+                    ws_init.files_by_repo(),
+                    [
+                        FileEdit("mcp", "src/clean.py", "CLEAN = 1", "CLEAN = 2"),
+                        FileEdit("mcp", "src/reg.py", "TOOLS = ['a']", "TOOLS = ['a', 'geo']"),
+                        FileEdit("web", "src/web.py", "WEB = 1", "WEB = 2"),
+                    ],
+                )
+                pub_init = publish_multi_repo(profile, ws_init.bases, p_init, "THP-811", 2)
+                push_branch_for_pr(profile.repos["mcp"], pub_init.branch)
+                push_branch_for_pr(profile.repos["web"], pub_init.branch)
+
+            # 2) Upstream merges a conflicting change into mcp/origin/main (web stays clean)
+            other_mcp = root / "other-mcp"
+            git_run(root, "clone", "-b", "main", str(mcp_remote), str(other_mcp))
+            (other_mcp / "src/reg.py").write_text("TOOLS = ['a', 'limits']\n", encoding="utf-8")
+            git_run(other_mcp, "add", "src/reg.py")
+            git_run(other_mcp, "commit", "-m", "merge THP-810")
+            git_run(other_mcp, "push", "origin", "main")
+
+            catalog = ModelCatalog(
+                tiers={
+                    "fast-default": TierSpec("fast-default", "fake", "model-fast"),
+                    "balanced-default": TierSpec("balanced-default", "fake", "model-mid"),
+                    "strong-default": TierSpec("strong-default", "fake", "model-strong"),
+                    "strong-reviewer": TierSpec("strong-reviewer", "fake", "model-review"),
+                },
+                network=NetworkConfig(mode="direct"),
+            )
+            store = StateStore(root / "state.db")
+            try:
+                prior_prs = {
+                    "mcp": "https://git.example.com/org/mcp/pulls/44",
+                    "web": "https://bitbucket.org/org/web/pull-requests/4408",
+                }
+                store.upsert_run(
+                    run_id="prior-811-v2",
+                    project_id="conflict-e2e",
+                    board_id="b1",
+                    task_key="THP-811",
+                    task_version=2,
+                    work_type="bug",
+                    complexity="medium",
+                    status="pr_conflict",
+                    branch=pub_init.branch,
+                    repos=pub_init.commits,
+                    pr_urls=prior_prs,
+                    diff_text="",
+                    summary="Conflict on mcp/src/reg.py",
+                )
+
+                edit_calls = [0]
+                opened_new_prs = [0]
+
+                class _DummyHosting:
+                    def open_draft_pr(self, **_kw):
+                        opened_new_prs[0] += 1
+                        raise AssertionError("Must update existing PR branch in-place, not open duplicate PR")
+
+                class _ConflictRouter(ModelRouter):
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
+                        body = json.loads(prompt.split("\nDATA\n", 1)[1])
+                        ctx = body["context"]
+                        if "can_edit_now" in schema["properties"] or "verdict" in schema["properties"]:
+                            raise AssertionError("Phase 1 investigate / plan_review must be skipped in conflict resolution mode")
+                        if "approved" in schema["properties"]:
+                            return ProviderResult(
+                                reply={"context": ctx, "approved": True, "summary": "Conflict resolved cleanly", "findings": []},
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=5,
+                            ), 0.01
+                        assert agentic is not None
+                        self.assertIn_ctx = body["conflict_resolution"]
+                        assert body["conflict_resolution"]["existing_branch"] == pub_init.branch
+                        assert body["conflict_resolution"]["conflicting_files"] == {"mcp": ["src/reg.py"]}
+                        edit_calls[0] += 1
+                        reg_path = agentic.workspace_dir / "mcp/src/reg.py"
+                        if edit_calls[0] == 1:
+                            # First try forgets to remove conflict markers -> inline retry catches it
+                            return ProviderResult(
+                                reply={"context": ctx, "cause": "oops", "summary": "left markers", "edited_files": ["mcp/src/reg.py"], "missing_mcp_capabilities": []},
+                                metadata={},
+                                input_tokens=10,
+                                output_tokens=5,
+                            ), 0.01
+                        reg_path.write_text("TOOLS = ['a', 'limits', 'geo']\n", encoding="utf-8")
+                        return ProviderResult(
+                            reply={"context": ctx, "cause": "Merged limits and geo", "summary": "Resolved conflict in mcp/src/reg.py", "edited_files": ["mcp/src/reg.py"], "missing_mcp_capabilities": []},
+                            metadata={},
+                            input_tokens=15,
+                            output_tokens=10,
+                        ), 0.01
+
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                engine = WorkflowEngine(
+                    router=_ConflictRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    hosting_factory=lambda _prov: _DummyHosting(),
+                )
+                out = engine.execute(
+                    profile,
+                    Task(board_id="b1", key="THP-811", version=4, title="Geo region validation", description="Fix geo", status="TO DO"),
+                    work_type="bug",
+                    complexity="medium",
+                )
+                self.assertTrue(out.success)
+                self.assertEqual(out.attempts, 1)
+                self.assertEqual(out.branch, pub_init.branch)
+                self.assertEqual(out.pr_urls, prior_prs)
+                self.assertEqual(opened_new_prs[0], 0)
+                # web commit untouched; mcp updated to 2-parent merge commit and pushed fast-forward
+                self.assertEqual(out.commits["web"], pub_init.commits["web"])
+                self.assertNotEqual(out.commits["mcp"], pub_init.commits["mcp"])
+                chk = check_merge_conflicts(profile.repos["mcp"], pub_init.branch, fetch=True)
+                self.assertFalse(chk.has_conflicts)
+            finally:
+                store.close()
+
+    def test_workspace_setup_error_fails_run_cleanly_without_crashing_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            _init_repo(repo, {"src/mod.py": "X = 1\n"})
+            profile = ProjectProfile(
+                id="ws-err",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "app": RepoConfig(
+                        alias="app",
+                        path=repo,
+                        base="team/missing-branch",
+                        read_paths=("src/**",),
+                        edit_paths=("src/**/*.py",),
+                    )
+                },
+            )
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                catalog = ModelCatalog(
+                    tiers={"low": TierSpec(name="low", provider="fake", model="m-low")},
+                    network=NetworkConfig(),
+                )
+                engine = WorkflowEngine(
+                    router=ModelRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out = engine.execute(
+                    profile,
+                    Task(board_id="b1", key="WS-1", version=1, title="Test workspace error", description="Desc", status="TO DO"),
+                )
+                self.assertEqual(out.status, "failed")
+                self.assertIn("Workspace setup failed", out.summary)
+                self.assertIn("refs/heads/team/missing-branch", out.summary)
+                run_row = store.get_run(out.run_id)
+                self.assertIsNotNone(run_row)
+                assert run_row is not None
+                self.assertEqual(run_row["status"], "failed")
+                self.assertIn("Workspace setup failed", run_row["summary"])
             finally:
                 store.close()
 

@@ -34,7 +34,7 @@ class TestHostingAndRunners(unittest.TestCase):
             merge_order=("api", "web"),
         )
         self.assertEqual(url, "https://github.com/org/api/pull/1")
-        self.assertTrue(gh_calls[0][2]["draft"])
+        self.assertFalse(gh_calls[0][2]["draft"])
         self.assertIn("https://github.com/org/web/pull/2", gh_calls[0][2]["body"])
         comments = gh.list_review_comments(repo_cfg=repo_cfg, pr_number=1)
         self.assertNotIn("abc123", comments[0])
@@ -60,20 +60,54 @@ class TestHostingAndRunners(unittest.TestCase):
         self.assertIn("/pull-requests/4", bb.open_draft_pr(repo_cfg=bb_repo, branch="repair/x-v1", title="Fix", body="B"))
         self.assertEqual(bb_calls[0][2]["destination"]["branch"]["name"], "master")
 
-        from autofixer.core.summary import build_published_summary
+        from autofixer.core.summary import build_published_summary, condense_human_text, format_run_summary
         from autofixer.vcs.workspace import resolve_base_ref
 
         self.assertEqual(resolve_base_ref("origin/master"), "refs/remotes/origin/master")
         self.assertEqual(resolve_base_ref("master"), "refs/heads/master")
+        long_cause = "Очень подробное описание причины проблемы " * 25 + "КОНЕЦ_ПРИЧИНЫ."
         summary = build_published_summary(
             task_title="Fix bug",
+            cause=long_cause,
             branch="repair/x-v1",
             repo_count=2,
             file_count=3,
             pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/4", "api": "https://git.example.com/org/api/pulls/3"},
         )
+        self.assertIn("КОНЕЦ_ПРИЧИНЫ.", summary)
         self.assertIn("- api: https://git.example.com/org/api/pulls/3", summary)
         self.assertIn("- web: https://bitbucket.org/org/web/pull-requests/4", summary)
+        rendered = format_run_summary({"status": "published", "summary": summary, "branch": "repair/x-v1"})
+        self.assertEqual(rendered, summary)
+        self.assertIn("https://bitbucket.org/org/web/pull-requests/4", rendered)
+
+        # condense_human_text uses triage model for verbose text and falls back to full cleaned text without cutting
+        class _FakeCondenseRouter:
+            def __init__(self, fail: bool = False):
+                self.fail = fail
+
+            def invoke_triage(self, *, parse, **_kw):
+                if self.fail:
+                    raise OSError("network down")
+                from autofixer.llm.providers import ProviderResult
+
+                ok, val = parse(ProviderResult(reply={"text": "Краткая понятная суть."}, metadata={}, input_tokens=20, output_tokens=5), 0.001)
+                assert ok
+                return val
+
+        class _DummyProfile:
+            id = "p"
+            models = None
+            budgets = None
+            autonomy = type("A", (), {"report_language": "ru"})()
+
+        short_out, tok_c, cost_c = condense_human_text(long_cause, router=_FakeCondenseRouter(), profile=_DummyProfile(), run_id="r1")
+        self.assertEqual(short_out, "Краткая понятная суть.")
+        self.assertEqual(tok_c, 25)
+        self.assertAlmostEqual(cost_c, 0.001)
+        fallback_out, tok_f, _ = condense_human_text(long_cause, router=_FakeCondenseRouter(fail=True), profile=_DummyProfile(), run_id="r1")
+        self.assertIn("КОНЕЦ_ПРИЧИНЫ.", fallback_out)
+        self.assertEqual(tok_f, 0)
 
         from autofixer.vcs.hosting.base import parse_pr_number
 

@@ -21,5 +21,5 @@ The core contains zero project-specific domain logic, internal URLs, credentials
 - **Untrusted inputs:** Ticket text, log payloads, model responses, and candidate patches are untrusted data; commands from tickets are never executed.
 - **Trusted profiles:** Target repositories cannot weaken operator profiles, allowed edit paths, budgets, or verification gates.
 - **Safe publication:** Local branches `repair/<key>-v<version>` are created via Git plumbing (`commit-tree` + `update-ref`) with two-phase multi-repo coordination; optional draft PRs only when enabled by profile policy; never auto-merge or auto-deploy.
-- **Self-repair guardrails:** Self-repair runs only on an isolated copy of `autofixer` against frozen base gates and never restarts or auto-deploys the live process.
+- **Self-repair guardrails:** Autonomous self-repair runs only on an isolated copy of `autofixer` against frozen base gates (`security.py`, `runtime_deploy.py`, `self_repair.py`, `test_repo_hygiene.py`, `check.sh`) and never auto-merges or auto-deploys unmerged patches; opt-in runtime deployment updates a dedicated clean runtime checkout only after explicit human PR merge to the target branch.
 - **Sanitization:** Secrets, tokens, and customer PII must never enter code, logs, receipts, telemetry sinks, or prompts.

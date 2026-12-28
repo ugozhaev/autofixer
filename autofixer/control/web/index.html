@@ -26,6 +26,7 @@
           <button id="refreshBtn" type="button" class="btn-sm btn-secondary" title="Обновить данные панели">Refresh</button>
           <button id="pollBtn" type="button" class="btn-sm btn-secondary" title="Немедленно опросить трекеры всех проектов и обновить статусы задач">Poll</button>
           <button id="intakeToggleBtn" type="button" class="btn-sm btn-primary-outline" title="Создать тикет или идею — анализатор сам определит проект и тип">+ Тикет</button>
+          <button id="panelDialogBtn" type="button" class="btn-sm btn-secondary" title="Открыть общий диалог с контекстом всей панели Autofixer">Диалог</button>
         </div>
         <button id="pauseToggleBtn" type="button" class="btn-sm btn-danger" title="Поставить весь Autofixer на паузу или возобновить работу">Pause</button>
       </div>
@@ -78,14 +79,14 @@
 
     <div id="errorBanner" class="error-banner hidden"></div>
 
-    <!-- Pinned Herdr-style tasks filter header (statuses -> projects -> search -> sort) -->
+    <!-- Pinned Herdr-style tasks filter header (statuses -> search -> projects -> sort) -->
     <div id="tasksFilterHeader" class="tasks-filter-header">
       <div id="statusSummaryBar" class="chip-group"></div>
-      <div id="projectFilterChips" class="chip-group"></div>
       <div class="search-row">
         <input id="taskSearch" type="search" placeholder="Поиск по ключу, названию, итогу..." />
         <button id="taskSearchClear" type="button" class="btn-sm btn-secondary hidden" title="Очистить поиск">✕</button>
       </div>
+      <div id="projectFilterChips" class="chip-group"></div>
       <div id="taskSortChips" class="chip-group sort-row"></div>
     </div>
 
@@ -127,6 +128,9 @@
         </div>
       </section>
     </main>
+
+    <!-- Full-panel inline dialog (panel / task / project) -->
+    <section id="dialogPane" class="dialog-pane hidden" aria-label="Диалог"></section>
   </div>
 
   <!-- Reusable Modal for Project Limits, Task Dialog, and Project Dialog -->

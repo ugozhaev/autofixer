@@ -408,8 +408,9 @@ class ServiceHealthMonitor:
                     },
                 }
             ).encode("utf-8")
+            probe_url = d.endpoint.replace("://host.docker.internal", "://127.0.0.1")
             code, err = _http_request(
-                d.endpoint,
+                probe_url,
                 method="POST",
                 headers={
                     "Authorization": auth,

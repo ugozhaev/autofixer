@@ -91,22 +91,19 @@ def _git_ref_exists(repo_root: Path, ref: str) -> bool:
         return False
 
 
-def _git_remote_names(repo_root: Path) -> set[str]:
+def _git_remotes(repo_root: Path) -> set[str]:
     try:
-        raw = git_run(repo_root, "remote").decode("utf-8", errors="replace")
+        out = git_run(repo_root, "remote").decode("utf-8", errors="replace")
+        return {line.strip() for line in out.splitlines() if line.strip()}
     except subprocess.SubprocessError:
         return set()
-    return {line.strip() for line in raw.splitlines() if line.strip()}
 
 
 def resolve_base_ref(base: str, repo_root: Path | None = None) -> str:
-    """Resolve a configured base branch to a full git ref.
+    """Resolve `base` into a full Git ref, supporting slashed local branches like `hackathon/answer-checker`.
 
-    When `repo_root` is omitted, preserves backwards-compatible behavior:
-    `origin/master` -> `refs/remotes/origin/master`, `master` -> `refs/heads/master`.
-    When `repo_root` is provided and `base` contains `/`, resolves against actual
-    repository refs and configured remotes so local branches with slashes (e.g.
-    `feature/foo`, `hackathon/answer-checker`) map to `refs/heads/<base>`.
+    When `repo_root` is provided, distinguishes `<remote>/<branch>` from a local branch containing `/`
+    by checking existing `refs/remotes/<base>`, `refs/heads/<base>`, and configured Git remotes.
     """
     if base.startswith("refs/"):
         return base
@@ -123,10 +120,25 @@ def resolve_base_ref(base: str, repo_root: Path | None = None) -> str:
         return remote_ref
     if _git_ref_exists(root, local_ref):
         return local_ref
-    remote_candidate = base.split("/", 1)[0]
-    if remote_candidate in _git_remote_names(root):
+    first_seg = base.split("/", 1)[0]
+    if first_seg in _git_remotes(root):
         return remote_ref
     return local_ref
+
+
+def resolve_target_branch_name(repo: RepoConfig) -> str:
+    """Resolve the bare target branch name for PR hosting APIs (preserving slashes in branch names)."""
+    explicit = repo.delivery.target_branch.strip()
+    if explicit:
+        return explicit
+    root = repo.path.resolve() if repo.path.is_dir() else None
+    base_ref = resolve_base_ref(repo.base, root)
+    if base_ref.startswith("refs/heads/"):
+        return base_ref[len("refs/heads/"):]
+    if base_ref.startswith("refs/remotes/"):
+        rest = base_ref[len("refs/remotes/"):]
+        return rest.split("/", 1)[1] if "/" in rest else rest
+    return repo.base.rsplit("/", 1)[-1]
 
 
 def check_repo_clean(repo: RepoConfig, expected_base: str | None = None) -> str:
@@ -134,7 +146,10 @@ def check_repo_clean(repo: RepoConfig, expected_base: str | None = None) -> str:
     if root != repo.path.resolve() or not root.is_dir():
         raise ValueError(f"repository path does not exist: {repo.path}")
     base_ref = resolve_base_ref(repo.base, root)
-    accepted = git_run(root, "rev-parse", "--verify", base_ref).decode().strip()
+    try:
+        accepted = git_run(root, "rev-parse", "--verify", base_ref).decode().strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"repo {repo.alias}: base ref {base_ref!r} (from base={repo.base!r}) not found") from exc
     if base_ref.startswith("refs/heads/"):
         head = git_run(root, "rev-parse", "--verify", "HEAD").decode().strip()
         if head != accepted:
@@ -310,10 +325,11 @@ class MultiRepoWorkspace:
                 paths.append(f"{alias}/{rel}")
         return paths
 
-    def verify(self) -> None:
-        """Re-check every repo base commit and exported workspace bytes before publication."""
-        for alias, repo_cfg in self.profile.repos.items():
-            check_repo_clean(repo_cfg, expected_base=self.bases[alias])
+    def verify(self, *, check_bases: bool = True) -> None:
+        """Re-check exported workspace bytes and (when check_bases=True) every repo base commit."""
+        if check_bases:
+            for alias, repo_cfg in self.profile.repos.items():
+                check_repo_clean(repo_cfg, expected_base=self.bases[alias])
         if self.root.resolve() != self.root or not self.root.is_dir():
             raise ValueError("workspace root compromised")
         expected_flat: dict[Path, bytes] = {}
@@ -354,21 +370,22 @@ class MultiRepoWorkspace:
 def open_multi_repo_workspace(profile: ProjectProfile, task_key: str, task_version: int) -> Iterator[MultiRepoWorkspace]:
     bases: dict[str, str] = {}
     for alias, repo_cfg in profile.repos.items():
-        repo_root = repo_cfg.path.resolve()
         if profile.mode == "self_repair":
             # Best-effort fast-forward of an isolated self-repair clone when clean so it always sees latest commits.
             try:
+                repo_root = repo_cfg.path.resolve()
                 if not git_run(repo_root, "status", "--porcelain").strip():
                     git_run(repo_root, "fetch", "origin", repo_cfg.base, timeout=30)
                     git_run(repo_root, "merge", "--ff-only", f"origin/{repo_cfg.base}")
             except subprocess.SubprocessError:
                 pass
         else:
-            resolved_base = resolve_base_ref(repo_cfg.base, repo_root)
-            if resolved_base.startswith("refs/remotes/") and repo_root.is_dir():
-                # Best-effort refresh of remote tracking ref (e.g. origin/master) without touching working tree.
-                remote_spec = resolved_base[len("refs/remotes/"):]
+            repo_root = repo_cfg.path.resolve()
+            base_ref = resolve_base_ref(repo_cfg.base, repo_root)
+            if base_ref.startswith("refs/remotes/"):
+                remote_spec = base_ref[len("refs/remotes/"):]
                 if "/" in remote_spec:
+                    # Best-effort refresh of remote tracking ref (e.g. origin/master) without touching working tree.
                     try:
                         remote_name, remote_branch = remote_spec.split("/", 1)
                         git_run(repo_root, "fetch", remote_name, remote_branch, timeout=30)
@@ -407,7 +424,10 @@ def open_multi_repo_workspace(profile: ProjectProfile, task_key: str, task_versi
             try:
                 yield ws
             finally:
-                ws.verify()
+                # Only verify exported snapshot integrity on context exit; base-branch drift is enforced
+                # explicitly via ws.verify(check_bases=True) before publication so non-publishing exits
+                # (failed/paused/budget_exhausted) never crash the worker when a repo advances mid-run.
+                ws.verify(check_bases=False)
         finally:
             for repo_root, wt in worktrees:
                 try:

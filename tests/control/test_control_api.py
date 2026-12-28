@@ -1593,6 +1593,256 @@ class TestControlApi(unittest.TestCase):
                 server.stop()
                 store.close()
 
+    def test_panel_global_dialog_messages_session_metering_and_cost_isolation(self):
+        from autofixer.control.dialog_usage import session_marker
+        from autofixer.core.models import BudgetPolicy, DeliveryPolicy, ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+
+            prof = ProjectProfile(
+                id="proj-a",
+                mode="auto_bugfix",
+                tracker=TrackerConfig(board_id="b-a", type="vibe", project="PRJ", todo="TO DO", progress="IN PROGRESS"),
+                repos={"app": RepoConfig(alias="app", path=repo_dir, base="main", delivery=DeliveryPolicy(mode="local_branch"))},
+                models=ModelPolicy(),
+                budgets=BudgetPolicy(daily_cost_usd=50.0, daily_tokens=500_000),
+            )
+            store.upsert_run(
+                run_id="r-p1", project_id="proj-a", board_id="b-a", task_key="TASK-1",
+                task_version=1, status="failed", cost_usd=0.4, tokens_used=800,
+                task_title="Worker timeout",
+            )
+
+            seen_prompts: list[str] = []
+
+            class _FakeRouter:
+                class _Catalog:
+                    tiers = {"triage": type("T", (), {"name": "triage", "model": "mock-fast-v1", "provider": "mock", "cost_per_1k_input_usd": 0.001, "cost_per_1k_output_usd": 0.002})()}
+                catalog = _Catalog()
+
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, allow_project_paused=False, stage=""):
+                    seen_prompts.append(prompt)
+                    budgets.record_usage(project_id, run_id, 600, 0.02, model="mock-fast-v1", provider="mock", tier="triage", stage=stage)
+                    return type("R", (), {"reply": {"reply": "Панель в норме, внимание нужно TASK-1"}})(), 0.02
+
+            service = ControlService(
+                store=store,
+                journal=journal,
+                budgets=budgets,
+                profiles=[prof],
+                router=_FakeRouter(),
+                usage_home=fake_home,
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # OpenAPI exposes /api/v1/panel/messages
+                st_spec, spec = self._req(f"{base}/openapi.json")
+                self.assertEqual(st_spec, 200)
+                self.assertIn("/api/v1/panel/messages", spec["paths"])
+
+                # Read scope cannot post panel messages or register panel session
+                st_403_msg, _ = self._req(
+                    f"{base}/api/v1/panel/messages", method="POST", token="t-read",
+                    body={"mode": "note", "text": "nope"},
+                )
+                self.assertEqual(st_403_msg, 403)
+                st_403_sess, _ = self._req(
+                    f"{base}/api/v1/dialog-sessions", method="POST", token="t-read",
+                    body={"scope": "panel", "agent_key": "codex"},
+                )
+                self.assertEqual(st_403_sess, 403)
+
+                # Secret-bearing panel message is rejected without persistence
+                st_sec, _ = self._req(
+                    f"{base}/api/v1/panel/messages", method="POST", token="t-ctrl",
+                    body={"mode": "note", "text": "Key ghp_1234567890abcdef1234567890abcdef1234"},
+                )
+                self.assertEqual(st_sec, 400)
+
+                # Note (PII redacted) + AI chat (panel-wide prompt) + intake (unscoped)
+                st_note, note_res = self._req(
+                    f"{base}/api/v1/panel/messages", method="POST", token="t-ctrl",
+                    body={"mode": "note", "text": "Check owner user@example.com"}, idem="p-note-1",
+                )
+                self.assertEqual(st_note, 200)
+                self.assertNotIn("user@example.com", note_res["message"]["content"])
+
+                st_chat, chat_res = self._req(
+                    f"{base}/api/v1/panel/messages", method="POST", token="t-ctrl",
+                    body={"mode": "chat", "text": "Что сейчас требует внимания?"}, idem="p-chat-1",
+                )
+                self.assertEqual(st_chat, 200)
+                self.assertEqual(chat_res["reply"]["role"], "assistant")
+                self.assertEqual(len(seen_prompts), 1)
+                self.assertIn("proj-a", seen_prompts[0])
+                self.assertIn("TASK-1", seen_prompts[0])
+
+                st_in, in_res = self._req(
+                    f"{base}/api/v1/panel/messages", method="POST", token="t-ctrl",
+                    body={"mode": "intake", "text": "Add dark contrast theme"}, idem="p-in-1",
+                )
+                self.assertEqual(st_in, 200)
+                self.assertTrue(in_res["intake"].get("idea"))
+
+                # Panel thread isolated from proj-a messages; status reports panel_messages_count
+                st_plist, plist = self._req(f"{base}/api/v1/panel/messages", token="t-read")
+                self.assertEqual(st_plist, 200)
+                self.assertEqual(len(plist["messages"]), 4)
+                st_proj_msgs, proj_msgs = self._req(f"{base}/api/v1/projects/proj-a/messages", token="t-read")
+                self.assertEqual(st_proj_msgs, 200)
+                self.assertEqual(proj_msgs["messages"], [])
+                st_st, status_data = self._req(f"{base}/api/v1/status", token="t-read")
+                self.assertEqual(st_st, 200)
+                self.assertEqual(status_data["panel_messages_count"], 4)
+
+                # Panel interactive session registers without project profile and meters spend cleanly
+                st_reg, reg = self._req(
+                    f"{base}/api/v1/dialog-sessions", method="POST", token="t-ctrl",
+                    body={"scope": "panel", "agent_key": "codex", "terminal_id": "t-panel"}, idem="p-sess-1",
+                )
+                self.assertEqual(st_reg, 200)
+                sid = reg["session"]["session_id"]
+                self.assertEqual(reg["session"]["project_id"], "__panel__")
+                self.assertEqual(reg["session"]["task_key"], "")
+                self.assertEqual(reg["session"]["workspace_root"], reg["autofixer_root"])
+                self.assertEqual(reg["marker"], session_marker(sid))
+
+                rf = fake_home / ".codex/sessions/2026/12/28/rollout-panel.jsonl"
+                rf.parent.mkdir(parents=True, exist_ok=True)
+                rf.write_text(
+                    "\n".join(
+                        [
+                            json.dumps({"type": "user", "payload": {"text": f"panel ctx {reg['marker']}"}}),
+                            json.dumps(
+                                {
+                                    "type": "token_usage_record",
+                                    "payload": {
+                                        "response_id": "resp-p1",
+                                        "model": "gpt-6-codex",
+                                        "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 200},
+                                    },
+                                }
+                            ),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                st_sy, sy = self._req(f"{base}/api/v1/dialog-sessions/{sid}/sync", method="POST", token="t-ctrl", body={})
+                self.assertEqual(st_sy, 200)
+                self.assertEqual(sy["delta"]["tokens"], 1200)
+
+                # Costs attribute panel spend under __panel__ / (panel dialog) without altering proj-a or tasks_count
+                st_c, costs = self._req(f"{base}/api/v1/costs?period=7d", token="t-read")
+                self.assertEqual(st_c, 200)
+                self.assertEqual(costs["totals"]["tasks_count"], 0)
+                by_task_keys = {(x["project_id"], x["task_key"]) for x in costs["by_task"]}
+                self.assertIn(("__panel__", "(panel dialog)"), by_task_keys)
+                by_proj_ids = {x["project_id"] for x in costs["by_project"]}
+                self.assertIn("__panel__", by_proj_ids)
+                self.assertNotIn("proj-a", by_proj_ids)
+            finally:
+                server.stop()
+                store.close()
+
+    def test_runtime_deploy_status_and_control_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            calls: list[tuple[bool, str]] = []
+
+            def _deploy_handler(dry_run: bool, actor: str) -> dict:
+                calls.append((dry_run, actor))
+                return {
+                    "ok": True,
+                    "deployed": not dry_run,
+                    "status": "dry_run" if dry_run else "scheduled_restart",
+                    "previous_sha": "aaa1111",
+                    "target_sha": "bbb2222",
+                    "update_available": True,
+                }
+
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                runtime_deploy_handler=_deploy_handler,
+                runtime_deploy_status_handler=lambda: {
+                    "enabled": True,
+                    "runtime_dir": str(root / "runtime"),
+                    "current_sha": "aaa1111",
+                    "last_status": "deployed",
+                },
+            )
+            server = ControlHttpServer(
+                service,
+                tokens={"t-read": "read", "t-intake": "intake", "t-ctrl": "control"},
+                host="127.0.0.1",
+                port=0,
+            )
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                st_spec, spec = self._req(f"{base}/openapi.json")
+                self.assertEqual(st_spec, 200)
+                self.assertIn("/api/v1/runtime/deploy", spec["paths"])
+
+                st_s, status = self._req(f"{base}/api/v1/status", token="t-read")
+                self.assertEqual(st_s, 200)
+                self.assertTrue(status["runtime_deploy"]["enabled"])
+                self.assertEqual(status["runtime_deploy"]["current_sha"], "aaa1111")
+
+                # Read and intake tokens are forbidden
+                st_f1, _ = self._req(f"{base}/api/v1/runtime/deploy", method="POST", token="t-read", body={"dry_run": True})
+                st_f2, _ = self._req(f"{base}/api/v1/runtime/deploy", method="POST", token="t-intake", body={"dry_run": True})
+                self.assertEqual(st_f1, 403)
+                self.assertEqual(st_f2, 403)
+                self.assertEqual(calls, [])
+
+                # Control token dry_run + idempotent live deploy
+                st_d, d = self._req(
+                    f"{base}/api/v1/runtime/deploy",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"dry_run": True},
+                    idem="dep-dry-1",
+                )
+                self.assertEqual(st_d, 200)
+                self.assertEqual(d["status"], "dry_run")
+                self.assertEqual(calls, [(True, "http:control")])
+
+                st_a1, a1 = self._req(
+                    f"{base}/api/v1/runtime/deploy",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"dry_run": False},
+                    idem="dep-apply-1",
+                )
+                st_a2, a2 = self._req(
+                    f"{base}/api/v1/runtime/deploy",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"dry_run": False},
+                    idem="dep-apply-1",
+                )
+                self.assertEqual(st_a1, 200)
+                self.assertEqual(st_a2, 200)
+                self.assertEqual(a1, a2)
+                self.assertEqual(len(calls), 2)
+            finally:
+                server.stop()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import urllib.request
 
 from ...core.models import RepoConfig
 from ...core.security import redact_text
+from ..workspace import resolve_target_branch_name
 from .base import OpenPR, PRStatus, format_pr_body, lookup_netrc_credentials, parse_pr_number, push_branch_for_pr
 
 
@@ -58,7 +59,7 @@ class BitbucketHostingProvider:
     ) -> str:
         if self._http_call is None:
             push_branch_for_pr(repo_cfg, branch)
-        target = repo_cfg.delivery.target_branch or repo_cfg.base.rsplit("/", 1)[-1]
+        target = resolve_target_branch_name(repo_cfg)
         res = self._request(
             repo_cfg,
             "POST",

@@ -7,7 +7,7 @@ from typing import Any
 
 from ..core.models import ProjectProfile, Task
 from ..core.security import redact_text
-from .workspace import git_run
+from .workspace import git_run, resolve_base_ref
 
 
 @dataclass(frozen=True)
@@ -98,7 +98,7 @@ def collect_git_evidence(
     for alias in sorted(profile.repos):
         repo_cfg = profile.repos[alias]
         repo_root = repo_cfg.path.resolve()
-        rev = bases.get(alias) or f"refs/heads/{repo_cfg.base}"
+        rev = bases.get(alias) or resolve_base_ref(repo_cfg.base, repo_root)
 
         # 1. Inspect branches referencing task key (ignore stale historical branches older than task creation by >7d)
         refs = _safe_git_lines(

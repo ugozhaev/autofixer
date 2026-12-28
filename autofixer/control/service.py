@@ -23,6 +23,7 @@ from .health import ServiceHealthMonitor
 
 TokenScope = Literal["read", "intake", "control"]
 SCOPE_ORDER = {"read": 1, "intake": 2, "control": 3}
+PANEL_DIALOG_PROJECT_ID = "__panel__"
 
 _ACTIVE_STATUSES = {"running"}
 _ATTENTION_STATUSES = {"awaiting_approval", "published"}
@@ -124,6 +125,8 @@ class ControlService:
         usage_home: Path | None = None,
         health_monitor: ServiceHealthMonitor | None = None,
         router: Any | None = None,
+        runtime_deploy_handler: Callable[[bool, str], dict[str, Any]] | None = None,
+        runtime_deploy_status_handler: Callable[[], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -142,6 +145,8 @@ class ControlService:
         self.usage_home = usage_home
         self.health_monitor = health_monitor
         self.router = router
+        self.runtime_deploy_handler = runtime_deploy_handler
+        self.runtime_deploy_status_handler = runtime_deploy_status_handler
 
     @staticmethod
     def _require_scope(auth: AuthContext, required: TokenScope) -> None:
@@ -171,6 +176,9 @@ class ControlService:
         self._require_scope(auth, "read")
         runs = self.store.list_runs(limit=20)
         pending_approvals = self.store.list_approvals(status="pending")
+        panel_msgs = self.store.count_dialog_messages(project_id=PANEL_DIALOG_PROJECT_ID).get(
+            (PANEL_DIALOG_PROJECT_ID, ""), 0
+        )
         return {
             "ok": True,
             "budgets": self.budgets.snapshot(),
@@ -187,7 +195,13 @@ class ControlService:
             ],
             "pending_approvals": len(pending_approvals),
             "recent_runs": len(runs),
+            "panel_messages_count": int(panel_msgs),
             "services": self.health_monitor.summary_services() if self.health_monitor is not None else [],
+            "runtime_deploy": (
+                self.runtime_deploy_status_handler()
+                if self.runtime_deploy_status_handler is not None
+                else {"enabled": False}
+            ),
         }
 
     def get_services(self, auth: AuthContext) -> dict[str, Any]:
@@ -233,6 +247,8 @@ class ControlService:
             return "held", "queued"
         if has_pending_approval or st == "awaiting_approval":
             return "awaiting_approval", "attention"
+        if st == "pr_conflict":
+            return "pr_conflict", "queued"
         if st == "published":
             return "published", "attention"
         if review_col and bs == review_col:
@@ -592,7 +608,7 @@ class ControlService:
                 held=is_held,
                 waiting_blockers=[b["label"] for b in blockers],
             )
-            if eff_status == "queued" and bid:
+            if eff_status in ("queued", "pr_conflict") and bid:
                 extra_queued_by_board.setdefault(bid, []).append(tk)
             dlg_tok, dlg_cost = dlg_usage.get((pid, tk), (0, 0.0))
             prof_obj = self.profiles.get(pid)
@@ -698,7 +714,7 @@ class ControlService:
         board_pos_cache: dict[str, dict[str, int]] = {}
         queued_items: list[dict[str, Any]] = []
         for it in items:
-            if it["effective_status"] == "queued" and it["board_id"]:
+            if it["effective_status"] in ("queued", "pr_conflict") and it["board_id"]:
                 bid = str(it["board_id"])
                 if bid not in board_pos_cache:
                     b_ctrl = {k: v for (b, k), v in all_controls.items() if b == bid}
@@ -1384,8 +1400,19 @@ class ControlService:
             if not tiers_map:
                 raise ValueError("no model tiers configured in models catalog")
             tier = next(iter(tiers_map.values()))
-        base_pol = prof.budgets if prof else BudgetPolicy()
-        eff_pol = self.budgets.effective_policy(project_id, base_pol)
+        if prof is not None:
+            base_pol = prof.budgets
+            eff_pol = self.budgets.effective_policy(project_id, base_pol)
+        elif project_id == PANEL_DIALOG_PROJECT_ID:
+            gl = self.budgets.global_limits
+            eff_pol = BudgetPolicy(
+                daily_cost_usd=gl.daily_cost_usd,
+                daily_tokens=gl.daily_tokens,
+                max_cost_usd_per_task=gl.daily_cost_usd,
+                max_tokens_per_task=gl.daily_tokens,
+            )
+        else:
+            eff_pol = self.budgets.effective_policy(project_id, BudgetPolicy())
         # Enforce project & global daily caps while still allowing Q&A on a task that hit its per-task limit
         budget_policy = BudgetPolicy(
             daily_cost_usd=eff_pol.daily_cost_usd,
@@ -1661,6 +1688,144 @@ class ControlService:
             }
 
         return self._run_idempotent(f"proj_msg:{project_id}:{mode}", idempotency_key, _do)
+
+    def list_panel_messages(self, auth: AuthContext, *, limit: int = 100) -> list[dict[str, Any]]:
+        self._require_scope(auth, "read")
+        return self.store.list_dialog_messages(PANEL_DIALOG_PROJECT_ID, "", limit=limit)
+
+    def post_panel_message(
+        self,
+        auth: AuthContext,
+        *,
+        text: str,
+        mode: str = "note",
+        create_ticket: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        if mode not in ("chat", "note", "intake"):
+            raise ValueError("mode must be one of: chat, note, intake")
+        raw = str(text or "").strip()
+        if not raw:
+            raise ValueError("message text cannot be empty")
+        if contains_secrets(raw):
+            raise ValueError("message rejected due to raw secrets or credentials")
+
+        def _do() -> dict[str, Any]:
+            clean_text = redact_text(raw)[:4000]
+            intake_result: dict[str, Any] = {}
+            if mode == "intake":
+                intake_result = self.submit_intake(
+                    auth,
+                    source="panel-dialog",
+                    text=clean_text,
+                    project_id="",
+                    create_ticket=create_ticket,
+                    auto_intent=True,
+                )
+
+            op_msg = self.store.add_dialog_message(
+                message_id=str(uuid4()),
+                project_id=PANEL_DIALOG_PROJECT_ID,
+                task_key="",
+                run_id="",
+                role="operator",
+                author=auth.actor,
+                mode=mode,
+                content=clean_text,
+                synced_to_tracker=bool(intake_result.get("ticket_key")),
+            )
+
+            ai_msg: dict[str, Any] | None = None
+            if mode == "chat":
+                status_snap = self.get_status(auth)
+                budgets = status_snap.get("budgets") or {}
+                svcs = status_snap.get("services") or []
+                svc_lines = [
+                    f"- {s.get('name')}: {s.get('status')}"
+                    + (f" ({redact_text(str(s.get('detail') or ''))[:120]})" if s.get("detail") else "")
+                    for s in svcs[:15]
+                ]
+                projects = self.list_projects(auth)
+                proj_lines = []
+                for p in projects[:20]:
+                    u = p.get("usage") or {}
+                    b = p.get("budgets") or {}
+                    lp = p.get("last_poll") or {}
+                    poll_info = f"pending={lp.get('pending', 0)}" if lp else "no poll"
+                    proj_lines.append(
+                        f"- {p['id']} ({p.get('mode')}, {'paused' if p.get('paused') else 'active'}): "
+                        f"${float(u.get('daily_cost_usd') or 0.0):.2f}/${float(b.get('daily_cost_usd') or 0.0):.0f}, "
+                        f"slots={u.get('active_runs', 0)}/{p.get('max_concurrency', 1)}, {poll_info}"
+                    )
+                feed = self.list_tasks(auth, sort="attention", limit=15)
+                task_lines = [
+                    f"- {t['project_id']}/{t['task_key']} [{t.get('effective_status')}] "
+                    f"${float(t.get('total_cost_usd') or 0.0):.2f}: {redact_text(str(t.get('task_title') or ''))[:120]}"
+                    for t in (feed.get("tasks") or [])[:12]
+                ]
+                approvals = self.list_approvals(auth, status="pending")
+                ap_lines = [
+                    f"- {a.get('project_id')}/{a.get('task_key') or '-'} ({a.get('kind')}): "
+                    f"{redact_text(str(a.get('human_summary') or ''))[:140]}"
+                    for a in approvals[:10]
+                ]
+                events = self.list_events(auth, limit=10)
+                ev_lines = [
+                    f"- {(e.get('occurred_at') or '')[11:19]} {e.get('project_id') or '-'} "
+                    f"{e.get('stage')}:{e.get('state')}"
+                    for e in events[:10]
+                ]
+                hist = self.store.list_dialog_messages(PANEL_DIALOG_PROJECT_ID, "", limit=12)
+                hist_lines = [f"[{m['role']}]: {m['content']}" for m in hist[-10:]]
+                prompt = (
+                    "You are a concise, read-only Autofixer assistant answering an operator with global panel context "
+                    "across all projects, services, queues, and system status. "
+                    "Respond in Russian using plain language. Do not invent facts outside the provided context. "
+                    'Return strictly JSON: {"reply": "<answer>"}.\n\n'
+                    f"Global state: {'PAUSED' if budgets.get('global_paused') else 'ACTIVE'} | "
+                    f"Slots: {budgets.get('active_global', 0)}/{budgets.get('max_global_concurrency', 0)} | "
+                    f"Today spend: ${float(budgets.get('daily_cost_usd') or 0.0):.2f}/${float(budgets.get('daily_cost_limit_usd') or 0.0):.0f} | "
+                    f"Tokens: {budgets.get('daily_tokens', 0)}/{budgets.get('daily_token_limit', 0)}\n"
+                    f"Task counts: {feed.get('status_counts')}\n\n"
+                    "Services:\n" + ("\n".join(svc_lines) or "(none)") + "\n\n"
+                    "Projects:\n" + ("\n".join(proj_lines) or "(none)") + "\n\n"
+                    "Top tasks (attention/problem/active):\n" + ("\n".join(task_lines) or "(none)") + "\n\n"
+                    "Pending approvals:\n" + ("\n".join(ap_lines) or "(none)") + "\n\n"
+                    "Recent events:\n" + ("\n".join(ev_lines) or "(none)") + "\n\n"
+                    "Panel dialog history:\n" + "\n".join(hist_lines)
+                )
+                reply = self._run_dialog_chat(
+                    project_id=PANEL_DIALOG_PROJECT_ID, run_id="panel-chat", prompt=prompt
+                )
+                ai_msg = self.store.add_dialog_message(
+                    message_id=str(uuid4()),
+                    project_id=PANEL_DIALOG_PROJECT_ID,
+                    task_key="",
+                    run_id="",
+                    role="assistant",
+                    author="ai",
+                    mode="chat",
+                    content=reply,
+                    synced_to_tracker=False,
+                )
+
+            self.journal.emit(
+                str(uuid4()),
+                "panel_dialog",
+                "confirmed",
+                {"mode": mode, "actor": auth.actor, "ticket_key": intake_result.get("ticket_key", "")},
+                project_id=PANEL_DIALOG_PROJECT_ID,
+            )
+            return {
+                "ok": True,
+                "message": op_msg,
+                "reply": ai_msg,
+                "intake": intake_result,
+                "messages": self.store.list_dialog_messages(PANEL_DIALOG_PROJECT_ID, "", limit=100),
+            }
+
+        return self._run_idempotent(f"panel_msg:{mode}", idempotency_key, _do)
 
     def list_runs(
         self,
@@ -2511,6 +2676,24 @@ class ControlService:
 
         return self._run_idempotent(f"merge:{run_id}", idempotency_key, _do)
 
+    def deploy_runtime(
+        self,
+        auth: AuthContext,
+        *,
+        dry_run: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Trigger operator-controlled runtime checkout update (dry_run or live)."""
+        self._require_scope(auth, "control")
+        if self.runtime_deploy_handler is None:
+            return {"ok": True, "deployed": False, "status": "disabled"}
+
+        def _do() -> dict[str, Any]:
+            return self.runtime_deploy_handler(bool(dry_run), auth.actor)
+
+        cmd = f"runtime_deploy:{'dry_run' if dry_run else 'apply'}"
+        return self._run_idempotent(cmd, idempotency_key, _do)
+
     def release_quarantine(
         self,
         auth: AuthContext,
@@ -2544,31 +2727,39 @@ class ControlService:
         self,
         auth: AuthContext,
         *,
-        project_id: str,
+        project_id: str = "",
         task_key: str = "",
         agent_key: str = "shell",
         terminal_id: str = "",
         session_id: str | None = None,
+        scope: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         self._require_scope(auth, "control")
-        prof = self.profiles.get(project_id)
-        if prof is None:
-            raise NotFoundError(f"project not found: {project_id}")
+        af_root = str(Path(__file__).resolve().parents[2])
+        is_panel = str(scope or "").strip().lower() == "panel" or project_id == PANEL_DIALOG_PROJECT_ID
+        if is_panel:
+            eff_project_id = PANEL_DIALOG_PROJECT_ID
+            clean_task = ""
+            ws_root = af_root
+        else:
+            prof = self.profiles.get(project_id)
+            if prof is None:
+                raise NotFoundError(f"project not found: {project_id}")
+            eff_project_id = project_id
+            clean_task = str(task_key or "").strip()[:120]
+            ws_root = self._workspace_root(prof)
         clean_agent = str(agent_key or "shell").strip()[:60] or "shell"
-        clean_task = str(task_key or "").strip()[:120]
         clean_term = str(terminal_id or "").strip()[:80]
-        ws_root = self._workspace_root(prof)
 
         def _do() -> dict[str, Any]:
             sid = str(session_id or uuid4()).strip()
-            af_root = str(Path(__file__).resolve().parents[2])
             existing = self.store.get_dialog_session(sid)
             if existing is not None:
                 return {"session": existing, "marker": session_marker(sid), "autofixer_root": af_root}
             row = self.store.create_dialog_session(
                 session_id=sid,
-                project_id=project_id,
+                project_id=eff_project_id,
                 task_key=clean_task,
                 agent_key=clean_agent,
                 workspace_root=ws_root,
@@ -2582,15 +2773,16 @@ class ControlService:
                     "session_id": sid,
                     "agent_key": clean_agent,
                     "terminal_id": clean_term,
+                    "scope": "panel" if is_panel else ("task" if clean_task else "project"),
                     "actor": auth.actor,
                 },
-                project_id=project_id,
+                project_id=eff_project_id,
                 task_key=clean_task,
             )
             return {"session": row, "marker": session_marker(sid), "autofixer_root": af_root}
 
         return self._run_idempotent(
-            f"dialog_session:{project_id}:{clean_task}:{clean_agent}", idempotency_key, _do
+            f"dialog_session:{eff_project_id}:{clean_task}:{clean_agent}", idempotency_key, _do
         )
 
     def list_dialog_sessions(

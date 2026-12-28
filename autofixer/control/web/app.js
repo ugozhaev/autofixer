@@ -40,6 +40,7 @@
     queued: "в очереди",
     awaiting_approval: "аппрув",
     published: "PR готов",
+    pr_conflict: "конфликт PR",
     in_review: "на ревью",
     approved: "одобрено",
     merged: "смёржено",
@@ -162,14 +163,16 @@
   }
 
   function syncMobileNav() {
+    const dialogOpen = Boolean(state.modal && state.modal.type !== "limits");
     const hasDetail =
       (state.activeTab === "tasks" && Boolean(state.selectedTask)) ||
       (state.activeTab === "projects" && Boolean(state.selectedProjectId));
     const drawerOpen = Boolean($("intakeDrawer") && !$("intakeDrawer").classList.contains("hidden"));
+    document.body.classList.toggle("dialog-open", dialogOpen);
     document.body.classList.toggle("detail-open", hasDetail);
     const filterHdr = $("tasksFilterHeader");
     if (filterHdr) {
-      filterHdr.classList.toggle("hidden", state.activeTab !== "tasks" || hasDetail);
+      filterHdr.classList.toggle("hidden", dialogOpen || state.activeTab !== "tasks" || hasDetail);
     }
     if (tgWebApp && tgWebApp.BackButton) {
       if (state.modal || hasDetail || drawerOpen) tgWebApp.BackButton.show();
@@ -413,6 +416,12 @@
     const pBtn = $("pauseToggleBtn");
     pBtn.textContent = paused ? "Resume" : "Pause";
     pBtn.className = paused ? "btn-sm" : "btn-sm btn-danger";
+
+    const panelDlgBtn = $("panelDialogBtn");
+    if (panelDlgBtn) {
+      const pCount = Number(state.status?.panel_messages_count ?? 0);
+      panelDlgBtn.textContent = pCount > 0 ? `Диалог (${pCount})` : "Диалог";
+    }
 
     $("tabTasksCount").textContent = String(state.statusCounts.all ?? state.tasks.length);
     $("tabProjectsCount").textContent = String(state.projects.length);
@@ -1528,7 +1537,7 @@
     } else if (dim === "project") {
       items = data.by_project || [];
       fmt = (p) => ({
-        name: p.project_id || "-",
+        name: p.project_id === "__panel__" ? "Панель" : (p.project_id || "-"),
         sub: [
           `${formatTokens(p.tokens)} tok`,
           `${p.calls} выз.`,
@@ -1540,12 +1549,15 @@
       });
     } else if (dim === "task") {
       items = (data.by_task || []).slice(0, 30);
-      fmt = (tk) => ({
-        name: tk.task_title ? `${tk.task_key} — ${tk.task_title}` : `${tk.project_id}/${tk.task_key}`,
-        sub: [tk.project_id, `${formatTokens(tk.tokens)} tok`, `${tk.calls} выз.`].filter(Boolean).join(" · "),
-        pct: tk.share_pct,
-        cost: tk.cost_usd,
-      });
+      fmt = (tk) => {
+        const pLabel = tk.project_id === "__panel__" ? "Панель" : tk.project_id;
+        return {
+          name: tk.task_title ? `${tk.task_key} — ${tk.task_title}` : `${pLabel}/${tk.task_key}`,
+          sub: [pLabel, `${formatTokens(tk.tokens)} tok`, `${tk.calls} выз.`].filter(Boolean).join(" · "),
+          pct: tk.share_pct,
+          cost: tk.cost_usd,
+        };
+      };
     } else {
       items = (data.by_day || []).slice(0, 14);
       const maxDay = Math.max(0.0001, ...items.map((x) => Number(x.cost_usd || 0)));
@@ -1581,30 +1593,90 @@
     }
   }
 
-  // --- Modals ---
+  // --- Modals & Full-Panel Inline Dialogs ---
 
   function closeModal() {
     state.modal = null;
     $("modalBackdrop").classList.add("hidden");
     $("modalBox").innerHTML = "";
+    const dlgPane = $("dialogPane");
+    if (dlgPane) {
+      dlgPane.classList.add("hidden");
+      dlgPane.innerHTML = "";
+    }
     syncMobileNav();
+  }
+
+  function buildPanelAgentContextText(draft = "") {
+    const lines = ["Контекст панели Autofixer (общий обзор)"];
+    const budgets = state.status?.budgets || {};
+    const paused = Boolean(budgets.global_paused);
+    const cost = Number(budgets.global_daily_cost_usd ?? 0).toFixed(2);
+    const limCost = Number(budgets.global_limits?.daily_cost_usd ?? 0).toFixed(0);
+    const slots = Number(budgets.active_global ?? 0);
+    const maxSlots = Number(budgets.global_limits?.max_concurrency ?? 0);
+    lines.push(`Статус: ${paused ? "PAUSED" : "ACTIVE"} | Слоты: ${slots}/${maxSlots} | Бюджет сегодня: $${cost}/$${limCost}`);
+
+    const svcs = state.status?.services || [];
+    if (svcs.length) {
+      lines.push("Сервисы:");
+      for (const s of svcs) {
+        lines.push(`- ${s.name}: ${s.status}${s.detail ? ` (${s.detail})` : ""}`);
+      }
+    }
+
+    const sc = state.statusCounts || {};
+    lines.push(
+      `Задачи: всего ${sc.all ?? state.tasks.length} (в работе ${sc.active ?? 0}, очередь ${sc.queued ?? 0}, внимание ${sc.attention ?? 0}, проблемы ${sc.problem ?? 0}, готово ${sc.done ?? 0})`
+    );
+
+    if (state.projects.length) {
+      lines.push("Проекты:");
+      for (const p of state.projects.slice(0, 20)) {
+        const u = p.usage || {};
+        const b = p.budgets || {};
+        lines.push(
+          `- ${p.id} (${p.mode}, ${p.paused ? "paused" : "active"}): $${Number(u.daily_cost_usd || 0).toFixed(2)}/$${Number(b.daily_cost_usd || 0).toFixed(0)}, слоты ${u.active_runs ?? 0}/${p.max_concurrency ?? 1}`
+        );
+      }
+    }
+
+    const topTasks = (state.tasks || []).slice(0, 10);
+    if (topTasks.length) {
+      lines.push("Приоритетные задачи:");
+      for (const t of topTasks) {
+        lines.push(`- ${t.project_id}/${t.task_key} [${t.effective_status || t.status}]: ${t.task_title || ""}`);
+      }
+    }
+
+    if (draft && draft.trim()) lines.push("", "Запрос пользователя:", draft.trim());
+    return lines.join("\n");
   }
 
   function renderModal() {
     const m = state.modal;
     const backdrop = $("modalBackdrop");
     const box = $("modalBox");
+    const dlgPane = $("dialogPane");
     if (!m) {
       backdrop.classList.add("hidden");
       box.innerHTML = "";
+      if (dlgPane) {
+        dlgPane.classList.add("hidden");
+        dlgPane.innerHTML = "";
+      }
       syncMobileNav();
       return;
     }
-    backdrop.classList.remove("hidden");
-    box.innerHTML = "";
-    syncMobileNav();
 
     if (m.type === "limits") {
+      if (dlgPane) {
+        dlgPane.classList.add("hidden");
+        dlgPane.innerHTML = "";
+      }
+      backdrop.classList.remove("hidden");
+      box.innerHTML = "";
+      syncMobileNav();
       const p = m.project || state.projects.find((x) => x.id === m.projectId);
       const defs = p?.default_budgets || {};
       const grid = h("div", { class: "field-grid" });
@@ -1641,8 +1713,16 @@
       return;
     }
 
-    // Task or Project Dialog Modal
+    // Full-panel inline dialog (panel / task / project)
+    backdrop.classList.add("hidden");
+    box.innerHTML = "";
+    const host = dlgPane || box;
+    host.classList.remove("hidden");
+    host.innerHTML = "";
+    syncMobileNav();
+
     const isTask = m.type === "task";
+    const isPanel = m.type === "panel";
     const thread = h("div", { class: "dialog-thread" });
     if (!m.messages.length) {
       thread.append(
@@ -1651,7 +1731,9 @@
           { class: "empty-state" },
           isTask
             ? "Сообщений пока нет. Добавьте уточнение для агента или задайте вопрос AI по этой задаче."
-            : "Сообщений пока нет. Задайте вопрос AI по проекту, оставьте заметку или отправьте идею."
+            : isPanel
+              ? "Сообщений пока нет. Задайте вопрос AI по всей панели, оставьте общую заметку или отправьте идею/тикет через анализатор."
+              : "Сообщений пока нет. Задайте вопрос AI по проекту, оставьте заметку или отправьте идею."
         )
       );
     } else {
@@ -1678,7 +1760,11 @@
 
     const ta = h("textarea", {
       rows: "3",
-      placeholder: isTask ? "Введите доп. информацию, инструкцию или вопрос по задаче (Ctrl+Enter — спросить AI)..." : "Вопрос по проекту, заметка или новая идея (Ctrl+Enter — спросить AI)...",
+      placeholder: isTask
+        ? "Введите доп. информацию, инструкцию или вопрос по задаче (Ctrl+Enter — спросить AI)..."
+        : isPanel
+          ? "Вопрос по панели Autofixer, общая заметка или новая идея/тикет (Ctrl+Enter — спросить AI)..."
+          : "Вопрос по проекту, заметка или новая идея (Ctrl+Enter — спросить AI)...",
       value: m.draft || "",
       oninput: (e) => { m.draft = e.target.value; },
       onkeydown: (e) => {
@@ -1695,27 +1781,33 @@
         type: "button",
         class: "btn-secondary btn-sm",
         onclick: async () => {
-          const lines = [];
-          if (isTask && state.taskDetail?.task) {
-            const t = state.taskDetail.task;
-            lines.push(`Контекст задачи Autofixer: ${t.project_id}/${t.task_key}`);
-            if (t.task_title) lines.push(`Название: ${t.task_title}`);
-            lines.push(`Статус: ${t.effective_status || t.status} | Доска: ${t.board_status || "-"}`);
-            if (t.branch) lines.push(`Ветка: ${t.branch}`);
-            if (t.workspace_root) lines.push(`Рабочий каталог: ${t.workspace_root}`);
-            for (const [alias, r] of Object.entries(t.project_repos || {}).sort()) {
-              lines.push(`- ${alias}: ${r.path || "-"} (base: ${r.base || "-"})`);
+          let textOut = "";
+          if (isPanel) {
+            textOut = buildPanelAgentContextText(m.draft || "");
+          } else {
+            const lines = [];
+            if (isTask && state.taskDetail?.task) {
+              const t = state.taskDetail.task;
+              lines.push(`Контекст задачи Autofixer: ${t.project_id}/${t.task_key}`);
+              if (t.task_title) lines.push(`Название: ${t.task_title}`);
+              lines.push(`Статус: ${t.effective_status || t.status} | Доска: ${t.board_status || "-"}`);
+              if (t.branch) lines.push(`Ветка: ${t.branch}`);
+              if (t.workspace_root) lines.push(`Рабочий каталог: ${t.workspace_root}`);
+              for (const [alias, r] of Object.entries(t.project_repos || {}).sort()) {
+                lines.push(`- ${alias}: ${r.path || "-"} (base: ${r.base || "-"})`);
+              }
+            } else if (state.projectDetail?.id) {
+              const pr = state.projectDetail;
+              lines.push(`Контекст проекта Autofixer: ${pr.id}`);
+              if (pr.workspace_root) lines.push(`Рабочий каталог: ${pr.workspace_root}`);
+              for (const [alias, r] of Object.entries(pr.repos || {}).sort()) {
+                lines.push(`- ${alias}: ${r.path || "-"} (base: ${r.base || "-"})`);
+              }
             }
-          } else if (state.projectDetail?.id) {
-            const pr = state.projectDetail;
-            lines.push(`Контекст проекта Autofixer: ${pr.id}`);
-            if (pr.workspace_root) lines.push(`Рабочий каталог: ${pr.workspace_root}`);
-            for (const [alias, r] of Object.entries(pr.repos || {}).sort()) {
-              lines.push(`- ${alias}: ${r.path || "-"} (base: ${r.base || "-"})`);
-            }
+            if (m.draft && m.draft.trim()) lines.push("", "Запрос пользователя:", m.draft.trim());
+            textOut = lines.join("\n");
           }
-          if (m.draft && m.draft.trim()) lines.push("", "Запрос пользователя:", m.draft.trim());
-          const copied = await copyTextSafe(lines.join("\n"));
+          const copied = await copyTextSafe(textOut);
           if (copied) {
             m.notice = "Контекст для агента скопирован в буфер";
             m.error = "";
@@ -1743,24 +1835,47 @@
           "label",
           { style: { display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "12px", color: "var(--muted)", marginRight: "auto" } },
           h("input", { type: "checkbox", checked: Boolean(m.createTicket), onchange: (e) => { m.createTicket = e.target.checked; } }),
-          "Создать тикет"
+          isPanel ? "Авто-тикет" : "Создать тикет"
         ),
         h("button", { type: "button", class: "btn-secondary btn-sm", disabled: m.busy, onclick: () => sendModalMessage("note") }, "Заметка"),
-        h("button", { type: "button", class: "btn-sm", disabled: m.busy, onclick: () => sendModalMessage("intake") }, "Создать идею")
+        h("button", { type: "button", class: "btn-sm", disabled: m.busy, onclick: () => sendModalMessage("intake") }, isPanel ? "В инбокс / тикет" : "Создать идею")
       );
     }
 
-    box.append(
+    const heading = isTask
+      ? `Диалог: ${m.projectId}/${m.taskKey}`
+      : isPanel
+        ? "Диалог панели Autofixer"
+        : `Диалог проекта: ${m.projectId}`;
+    const subtitle = isPanel
+      ? "Общий контекст: статус, сервисы, все проекты, очередь и задачи"
+      : m.title || "";
+
+    host.append(
       h(
         "div",
-        { class: "modal-head" },
-        h("div", {}, h("h2", {}, isTask ? `Диалог: ${m.projectId}/${m.taskKey}` : `Диалог проекта: ${m.projectId}`), m.title ? h("div", { class: "card-meta" }, m.title) : null),
-        h("button", { type: "button", class: "btn-sm btn-secondary", onclick: closeModal }, "✕")
+        { class: "dialog-pane-head" },
+        h("button", { type: "button", class: "btn-sm btn-secondary", onclick: closeModal }, "← Назад"),
+        h(
+          "div",
+          { class: "dialog-pane-title" },
+          h("h2", { title: heading }, heading),
+          subtitle ? h("div", { class: "card-meta", title: subtitle }, subtitle) : null
+        )
       ),
-      m.error ? h("div", { class: "error-banner", style: { margin: 0 } }, m.error) : null,
-      m.notice ? h("div", { class: "notice-ok" }, m.notice) : null,
-      h("div", { class: "modal-body" }, thread, ta),
-      h("div", { class: "modal-footer" }, ...footerBtns)
+      h(
+        "div",
+        { class: "dialog-pane-body" },
+        m.error ? h("div", { class: "error-banner", style: { margin: 0, display: "block" } }, m.error) : null,
+        m.notice ? h("div", { class: "notice-ok" }, m.notice) : null,
+        thread
+      ),
+      h(
+        "div",
+        { class: "dialog-pane-composer" },
+        ta,
+        h("div", { class: "dialog-pane-actions" }, ...footerBtns)
+      )
     );
     thread.scrollTop = thread.scrollHeight;
   }
@@ -1854,6 +1969,20 @@
     }
   }
 
+  async function openPanelDialog() {
+    state.modal = { type: "panel", projectId: "__panel__", taskKey: "", title: "", messages: [], busy: true, error: "", notice: "", draft: "", createTicket: true };
+    renderModal();
+    try {
+      const res = await api("/api/v1/panel/messages");
+      state.modal.messages = res.messages || [];
+    } catch (err) {
+      state.modal.error = String(err);
+    } finally {
+      state.modal.busy = false;
+      renderModal();
+    }
+  }
+
   async function sendModalMessage(mode) {
     const m = state.modal;
     if (!m || m.busy) return;
@@ -1871,8 +2000,13 @@
       const path =
         m.type === "task"
           ? `/api/v1/tasks/${encodeURIComponent(m.projectId)}/${encodeURIComponent(m.taskKey)}/messages`
-          : `/api/v1/projects/${encodeURIComponent(m.projectId)}/messages`;
-      const payload = m.type === "project" ? { mode, text, create_ticket: Boolean(m.createTicket) } : { mode, text };
+          : m.type === "panel"
+            ? "/api/v1/panel/messages"
+            : `/api/v1/projects/${encodeURIComponent(m.projectId)}/messages`;
+      const payload =
+        m.type === "project" || m.type === "panel"
+          ? { mode, text, create_ticket: Boolean(m.createTicket) }
+          : { mode, text };
       const res = await api(path, "POST", payload);
       m.messages = res.messages || m.messages;
       m.draft = "";
@@ -1882,7 +2016,9 @@
           : mode === "intake"
             ? res.intake?.ticket_key
               ? `Создан тикет ${res.intake.ticket_key}`
-              : "Идея записана"
+              : res.intake?.action === "needs_clarification"
+                ? "Требуется уточнить проект (создан аппрув в задачах)"
+                : "Идея записана"
             : mode === "note"
               ? "Сохранено"
               : "";
@@ -2353,6 +2489,9 @@
     $("intakeDrawer").classList.toggle("hidden");
     syncMobileNav();
   };
+  if ($("panelDialogBtn")) {
+    $("panelDialogBtn").onclick = () => openPanelDialog();
+  }
   $("intakeCloseBtn").onclick = () => {
     $("intakeDrawer").classList.add("hidden");
     syncMobileNav();

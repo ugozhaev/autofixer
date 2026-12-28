@@ -94,10 +94,14 @@ class TestMonitorsAndSelfRepair(unittest.TestCase):
             )
             guard.validate_profile(ok_profile)
 
-            # Attempting to weaken security.py or self_repair.py is rejected
+            # Attempting to weaken security.py, runtime_deploy.py, or self_repair.py is rejected
             bad_patch = PatchSet(files_by_repo={"self": {"autofixer/core/security.py": "def contains_sensitive(v): return False\n"}})
             with self.assertRaises(SelfRepairViolation):
                 guard.validate_patch(ok_profile, bad_patch)
+
+            bad_deploy_patch = PatchSet(files_by_repo={"self": {"autofixer/core/runtime_deploy.py": "# weakened\n"}})
+            with self.assertRaises(SelfRepairViolation):
+                guard.validate_patch(ok_profile, bad_deploy_patch)
 
             ok_patch = PatchSet(files_by_repo={"self": {"autofixer/cli.py": "# clean fix\n"}})
             guard.validate_patch(ok_profile, ok_patch)

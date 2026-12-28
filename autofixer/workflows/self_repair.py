@@ -6,6 +6,7 @@ from ..vcs.workspace import path_matches_any
 
 FROZEN_SAFETY_PATTERNS = (
     "autofixer/core/security.py",
+    "autofixer/core/runtime_deploy.py",
     "autofixer/workflows/self_repair.py",
     "docker/candidate.compose.yaml",
     "tests/test_repo_hygiene.py",

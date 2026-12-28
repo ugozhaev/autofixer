@@ -162,15 +162,22 @@ def validate_source_text(
     *,
     strict_pii: bool = False,
     allow_test_literals: bool = False,
+    context_path: str = "",
 ) -> None:
+    where = f" in {context_path}" if context_path else ""
     if "\0" in text:
-        raise ValueError("binary or null-byte content rejected")
-    if PRIVATE_KEY_HEADER_RE.search(text) or TOKEN_RE.search(text):
-        raise ValueError("credential detected in source content")
+        raise ValueError(f"binary or null-byte content rejected{where}")
+    if PRIVATE_KEY_HEADER_RE.search(text):
+        raise ValueError(f"credential detected in source content{where}: private key header")
+    if TOKEN_RE.search(text):
+        raise ValueError(
+            f"credential detected in source content{where}: real-shaped token/key prefix "
+            "(avoid sk-*, ghp_*, glpat-*, AKIA*, Bearer/Basic <long-token> even in tests; use short dummy values)"
+        )
     if not allow_test_literals and SOURCE_LITERAL_SECRET_RE.search(text):
-        raise ValueError("credential detected in source content")
+        raise ValueError(f"credential detected in source content{where}: hardcoded secret literal assignment")
     if strict_pii and (PHONE_RE.search(_MACHINE_ID_RE.sub("", text)) or EMAIL_RE.search(text)):
-        raise ValueError("sensitive PII detected in source content")
+        raise ValueError(f"sensitive PII detected in source content{where}")
 
 
 def is_safe_relative_path(raw: str) -> bool:

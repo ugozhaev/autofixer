@@ -37,6 +37,8 @@ class TestWebAndMcp(unittest.TestCase):
                     self.assertIn('id="analyzeIntakeBtn"', html)
                     self.assertIn('id="saveIdeaOnlyBtn"', html)
                     self.assertIn('id="intakeResult"', html)
+                    self.assertIn('id="panelDialogBtn"', html)
+                    self.assertIn('id="dialogPane"', html)
                 with urllib.request.urlopen(f"http://{host}:{port}/app.js", timeout=5) as resp:
                     js = resp.read().decode("utf-8")
                     self.assertIn("/api/v1/auth/telegram", js)
@@ -47,6 +49,7 @@ class TestWebAndMcp(unittest.TestCase):
                     self.assertIn("/api/v1/sprints", js)
                     self.assertIn("/api/v1/costs", js)
                     self.assertIn("/api/v1/intake", js)
+                    self.assertIn("/api/v1/panel/messages", js)
                     self.assertIn("auto_intent", js)
                     self.assertIn("dry_run", js)
                     self.assertIn("/limits", js)
@@ -54,7 +57,9 @@ class TestWebAndMcp(unittest.TestCase):
                     self.assertIn("/queue", js)
                 with urllib.request.urlopen(f"http://{host}:{port}/style.css", timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertIn(".split-view", resp.read().decode("utf-8"))
+                    css = resp.read().decode("utf-8")
+                    self.assertIn(".split-view", css)
+                    self.assertIn(".dialog-pane", css)
             finally:
                 server.stop()
                 store.close()

@@ -71,7 +71,7 @@ def apply_edits(
 
         if len(updated.encode("utf-8")) > repo_cfg.max_file_bytes:
             raise ValueError(f"edited file exceeds max_file_bytes: {qualified}")
-        validate_source_text(updated, allow_test_literals=is_test_path(edit.path))
+        validate_source_text(updated, allow_test_literals=is_test_path(edit.path), context_path=qualified)
 
         repo_work[edit.path] = updated
         changed_by_repo.setdefault(edit.repo, {})[edit.path] = updated
@@ -141,7 +141,7 @@ def collect_patch_from_dir(
             if rel in orig_map and orig_map[rel] == text:
                 continue
             validate_edit_path(repo_cfg, rel)
-            validate_source_text(text, allow_test_literals=is_test_path(rel))
+            validate_source_text(text, allow_test_literals=is_test_path(rel), context_path=f"{alias}/{rel}")
             changed_by_repo.setdefault(alias, {})[rel] = text
 
         for orig_rel in orig_map:

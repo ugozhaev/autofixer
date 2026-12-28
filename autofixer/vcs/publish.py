@@ -1,4 +1,6 @@
 """Two-phase multi-repo local branch publication via Git plumbing with crash recovery."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 import hashlib
 import json
@@ -11,12 +13,31 @@ from typing import Any, Callable
 
 from ..core.models import PatchSet, ProjectProfile, RepoConfig
 from ..core.receipts import ReceiptStore
+from ..core.security import is_test_path, validate_source_text
 from .patch import validate_edit_path
 from .workspace import check_repo_clean, git_run, resolve_base_ref
 
 logger = logging.getLogger("autofixer.vcs.publish")
 
 SAFE_TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_CONFLICT_MARKER_RE = re.compile(r"(?m)^(?:<{7}\s|={7}$|>{7}\s)")
+
+
+def has_conflict_markers(text: str) -> bool:
+    """Return True when text contains unresolved Git merge conflict markers."""
+    return bool(_CONFLICT_MARKER_RE.search(text))
+
+
+@dataclass(frozen=True)
+class ConflictResolutionSeed:
+    repo: str
+    branch: str
+    old_branch_sha: str
+    target_sha: str
+    merged_files: dict[str, str]
+    clean_files: tuple[str, ...]
+    conflicting_files: tuple[str, ...]
+    branch_diff_by_file: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -32,11 +53,11 @@ class MergeConflictCheck:
 def _resolve_pr_target_ref(repo: RepoConfig, *, fetch: bool = True, update_remote_tracking: bool = True) -> tuple[str, str]:
     """Resolve (target_ref, target_sha) for PR merge checks, optionally refreshing remote ref without touching working tree."""
     root = repo.path.resolve()
+    base_ref = resolve_base_ref(repo.base, root)
     remote = repo.delivery.remote or "origin"
     target_branch = repo.delivery.target_branch.strip()
-    resolved_base = resolve_base_ref(repo.base, root)
-    if not target_branch and resolved_base.startswith("refs/remotes/"):
-        remote_spec = resolved_base[len("refs/remotes/"):]
+    if not target_branch and base_ref.startswith("refs/remotes/"):
+        remote_spec = base_ref[len("refs/remotes/"):]
         if "/" in remote_spec:
             remote, target_branch = remote_spec.split("/", 1)
     if target_branch:
@@ -57,8 +78,8 @@ def _resolve_pr_target_ref(repo: RepoConfig, *, fetch: bool = True, update_remot
             return remote_ref, sha
         except subprocess.SubprocessError:
             pass
-    sha = git_run(root, "rev-parse", "--verify", resolved_base).decode().strip()
-    return resolved_base, sha
+    sha = git_run(root, "rev-parse", "--verify", base_ref).decode().strip()
+    return base_ref, sha
 
 
 def _parse_merge_tree_conflicts(stdout: str) -> tuple[str, ...]:
@@ -191,6 +212,211 @@ def check_patch_merge_conflicts(
         if res.has_conflicts:
             conflicts[alias] = res.conflicting_files or ("<conflict>",)
     return conflicts
+
+
+def build_conflict_resolution_seed(
+    repo: RepoConfig,
+    branch: str,
+    *,
+    target_sha: str = "",
+) -> ConflictResolutionSeed | None:
+    """Build a non-mutating 3-way merge seed against fresh target_sha when `branch` has conflicts.
+
+    Returns None when `branch` already merges cleanly (or is already merged).
+    Raises ValueError if the branch ref is missing or any merged path violates edit/security policy.
+    """
+    root = repo.path.resolve()
+    remote = repo.delivery.remote or "origin"
+    old_branch_sha = ""
+    for candidate_ref in (f"refs/heads/{branch}", f"refs/remotes/{remote}/{branch}"):
+        try:
+            old_branch_sha = git_run(root, "rev-parse", "--verify", candidate_ref).decode().strip()
+            if old_branch_sha:
+                break
+        except subprocess.SubprocessError:
+            continue
+    if not old_branch_sha:
+        raise ValueError(f"repo {repo.alias}: prior repair branch ref not found: {branch}")
+
+    eff_target_sha = target_sha.strip() or git_run(root, "rev-parse", "--verify", resolve_base_ref(repo.base, root)).decode().strip()
+    anc = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(root), "merge-base", "--is-ancestor", old_branch_sha, eff_target_sha],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if anc.returncode == 0:
+        return None
+
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            str(root),
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            eff_target_sha,
+            old_branch_sha,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode == 0:
+        return None
+    if proc.returncode != 1:
+        raise ValueError(f"repo {repo.alias}: git merge-tree failed (rc={proc.returncode})")
+
+    lines = [line.strip() for line in proc.stdout.splitlines()]
+    if not lines or not lines[0]:
+        raise ValueError(f"repo {repo.alias}: git merge-tree did not return a tree OID")
+    tree_oid = lines[0]
+    conflicting = _parse_merge_tree_conflicts(proc.stdout)
+    if not conflicting:
+        raise ValueError(f"repo {repo.alias}: git merge-tree reported conflict without file list")
+
+    diff_raw = git_run(root, "diff", "--no-renames", "--name-only", "-z", eff_target_sha, tree_oid)
+    changed_paths = sorted({p for p in diff_raw.decode("utf-8").split("\0") if p} | set(conflicting))
+    if not changed_paths or len(changed_paths) > repo.max_changed_files:
+        raise ValueError(f"repo {repo.alias}: merged change set size out of bounds ({len(changed_paths)})")
+
+    merged_files: dict[str, str] = {}
+    for rel in changed_paths:
+        validate_edit_path(repo, rel)
+        raw_blob = git_run(root, "show", f"{tree_oid}:{rel}")
+        if len(raw_blob) > repo.max_file_bytes:
+            raise ValueError(f"merged file exceeds max_file_bytes: {repo.alias}/{rel}")
+        try:
+            text = raw_blob.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"non-UTF-8 merged file: {repo.alias}/{rel}") from exc
+        validate_source_text(text, allow_test_literals=is_test_path(rel), context_path=f"{repo.alias}/{rel}")
+        merged_files[rel] = text
+
+    merge_base = ""
+    try:
+        merge_base = git_run(root, "merge-base", eff_target_sha, old_branch_sha).decode().strip()
+    except subprocess.SubprocessError:
+        merge_base = ""
+
+    branch_diff_by_file: dict[str, str] = {}
+    for rel in conflicting:
+        if merge_base:
+            try:
+                raw_diff = git_run(root, "diff", "--no-renames", merge_base, old_branch_sha, "--", rel)
+                branch_diff_by_file[rel] = raw_diff.decode("utf-8", errors="replace")
+            except subprocess.SubprocessError:
+                branch_diff_by_file[rel] = ""
+
+    conflict_set = set(conflicting)
+    clean_files = tuple(p for p in changed_paths if p not in conflict_set)
+    return ConflictResolutionSeed(
+        repo=repo.alias,
+        branch=branch,
+        old_branch_sha=old_branch_sha,
+        target_sha=eff_target_sha,
+        merged_files=merged_files,
+        clean_files=clean_files,
+        conflicting_files=conflicting,
+        branch_diff_by_file=branch_diff_by_file,
+    )
+
+
+def publish_merge_resolution(
+    profile: ProjectProfile,
+    branch: str,
+    old_commits: dict[str, str],
+    target_bases: dict[str, str],
+    patch: PatchSet,
+    *,
+    can_publish: Callable[[], bool] | None = None,
+    commit_summary: str = "",
+) -> PublishResult:
+    """Publish a 2-parent fast-forward merge commit onto an existing repair branch without force-push."""
+    affected = patch.affected_repos
+    if not affected:
+        raise ValueError("no modified repositories to publish")
+
+    prepared_commits: dict[str, str] = {}
+    file_hashes: dict[str, dict[str, str]] = {}
+    affected_bases: dict[str, str] = {}
+    msg = commit_summary or f"Autofixer: resolve merge conflict on {branch}"
+
+    for alias in affected:
+        repo_cfg = profile.repos[alias]
+        root = repo_cfg.path.resolve()
+        target_sha = target_bases[alias]
+        old_sha = old_commits.get(alias, "").strip()
+        if not old_sha:
+            raise ValueError(f"repo {alias}: missing prior branch commit for merge resolution")
+        check_repo_clean(repo_cfg, expected_base=target_sha)
+        files = patch.files_by_repo[alias]
+        if not files or len(files) > repo_cfg.max_changed_files:
+            raise ValueError(f"invalid change set size for repo {alias}")
+
+        hashes: dict[str, str] = {}
+        encoded_files: dict[str, bytes] = {}
+        for rel, text in files.items():
+            validate_edit_path(repo_cfg, rel)
+            if has_conflict_markers(text):
+                raise ValueError(f"unresolved conflict markers remain in {alias}/{rel}")
+            validate_source_text(text, allow_test_literals=is_test_path(rel), context_path=f"{alias}/{rel}")
+            body = text.encode("utf-8")
+            if not 0 < len(body) <= repo_cfg.max_file_bytes:
+                raise ValueError(f"invalid file byte length for {alias}/{rel}")
+            dest = root / rel
+            if dest.exists() and dest.is_symlink():
+                raise ValueError(f"symlink destination rejected: {alias}/{rel}")
+            encoded_files[rel] = body
+            hashes[rel] = hashlib.sha256(body).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            index = str(Path(tmp) / "index")
+            git_run(root, "read-tree", target_sha, index=index)
+            for rel, body in encoded_files.items():
+                blob = git_run(root, "hash-object", "-w", "--stdin", data=body).decode().strip()
+                git_run(root, "update-index", "--add", "--cacheinfo", "100644", blob, rel, index=index)
+            tree = git_run(root, "write-tree", index=index).decode().strip()
+
+        diff_raw = git_run(root, "diff", "--no-renames", "--name-only", "-z", target_sha, tree)
+        changed = {p for p in diff_raw.decode("utf-8").split("\0") if p}
+        if not changed.issubset(set(encoded_files)):
+            raise ValueError(f"unexpected paths in resolved tree for {alias}")
+
+        # 2-parent merge commit: parent 1 = existing PR branch tip (enables fast-forward push), parent 2 = fresh target tip.
+        commit = git_run(root, "commit-tree", tree, "-p", old_sha, "-p", target_sha, "-m", msg).decode().strip()
+        prepared_commits[alias] = commit
+        file_hashes[alias] = hashes
+        affected_bases[alias] = target_sha
+
+    if can_publish is not None and not can_publish():
+        raise RuntimeError("ownership or workspace verification failed before ref update")
+    for alias in affected:
+        check_repo_clean(profile.repos[alias], expected_base=affected_bases[alias])
+
+    ref = "refs/heads/" + branch
+    for alias in affected:
+        repo_cfg = profile.repos[alias]
+        root = repo_cfg.path.resolve()
+        commit_sha = prepared_commits[alias]
+        existing_local = git_run(root, "for-each-ref", "--format=%(objectname)", ref).decode().strip()
+        if existing_local:
+            if existing_local != old_commits[alias]:
+                raise ValueError(f"repo {alias}: local branch {branch} moved from {old_commits[alias][:8]} to {existing_local[:8]}")
+            git_run(root, "update-ref", ref, commit_sha, existing_local)
+        else:
+            git_run(root, "update-ref", ref, commit_sha, "0" * len(commit_sha))
+
+    return PublishResult(
+        branch=branch,
+        commits=prepared_commits,
+        bases=affected_bases,
+        file_hashes=file_hashes,
+    )
 
 
 def repair_branch_name(task_key: str, task_version: int) -> str:

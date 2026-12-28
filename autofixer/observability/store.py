@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 from typing import Any
@@ -254,6 +255,26 @@ TERMINAL_BOARD_STATUSES = frozenset(
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+_CHAT_MSG_REF_RE = re.compile(
+    r"(?:https?://)?t\.me/c/\d+/(\d{2,12})\b|(?<!\w)#(\d{3,12})\b"
+)
+
+
+def extract_chat_message_refs(*texts: str) -> tuple[str, ...]:
+    """Extract unique Telegram/chat message IDs referenced as `#12345` or `t.me/c/<chat>/<id>`."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in texts:
+        if not raw:
+            continue
+        for match in _CHAT_MSG_REF_RE.finditer(str(raw)):
+            mid = (match.group(1) or match.group(2) or "").strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                ordered.append(mid)
+    return tuple(ordered)
 
 
 class StateStore:
@@ -832,6 +853,8 @@ class StateStore:
                 tk = run_tk
             elif dlg_tk:
                 tk = dlg_tk
+            elif pid == "__panel__" and (is_dlg or str(r["run_id"] or "") == "panel-chat"):
+                tk = "(panel dialog)"
             elif is_dlg:
                 tk = "(project dialog)"
             else:
@@ -851,7 +874,7 @@ class StateStore:
             total_tokens += toks
             total_in += in_toks
             total_out += out_toks
-            if tk not in ("(system/other)", "(project dialog)"):
+            if tk not in ("(system/other)", "(project dialog)", "(panel dialog)"):
                 all_tasks.add((pid, tk))
                 proj_tasks.setdefault(pid, set()).add(tk)
 
@@ -1506,11 +1529,12 @@ class StateStore:
         project_id: str,
         task_key: str,
         *,
-        limit_thread: int = 12,
+        referenced_message_ids: tuple[str, ...] | list[str] = (),
+        limit_thread: int = 40,
         limit_hints: int = 15,
         days: int = 14,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Return redacted thread replies for task_key plus recent project-wide resolution announcements."""
+        """Return full redacted thread chains (by task_key and referenced message IDs) plus recent resolution hints."""
         from datetime import timedelta
 
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat().replace("+00:00", "Z")
@@ -1521,34 +1545,109 @@ class StateStore:
         recent_hints: list[dict[str, Any]] = []
         seen_uids: set[str] = set()
 
+        def _row_to_item(r: sqlite3.Row, *, include_task_key: bool = False) -> dict[str, Any]:
+            item: dict[str, Any] = {
+                "chat_id": str(r["chat_id"]),
+                "message_id": str(r["message_id"]),
+                "author": str(r["author"]),
+                "text": str(r["text"]),
+                "is_resolution_hint": bool(r["is_resolution_hint"]),
+                "created_at": str(r["created_at"])[:20],
+            }
+            rep = str(r["reply_to_message_id"] or "").strip()
+            if rep:
+                item["reply_to_message_id"] = rep
+            if include_task_key and r["task_key"]:
+                item["task_key"] = str(r["task_key"])
+            return item
+
         with self._lock:
+            collected_rows: list[sqlite3.Row] = []
             if tk:
                 t_rows = self._conn.execute(
-                    "SELECT msg_uid, chat_id, message_id, reply_to_message_id, author, text, is_resolution_hint, created_at "
+                    "SELECT msg_uid, platform, chat_id, message_id, reply_to_message_id, task_key, author, text, is_resolution_hint, created_at "
                     "FROM chat_messages WHERE task_key = ? ORDER BY created_at ASC LIMIT ?",
                     (tk, limit_thread + 1),
                 ).fetchall()
-                # First message linked to task_key is the root report; return subsequent replies in the thread.
+                # For tickets created directly from a chat message, the root message text is already in the ticket;
+                # keep subsequent thread replies here (referenced_message_ids below always include their full root).
                 for idx, r in enumerate(t_rows):
-                    seen_uids.add(str(r["msg_uid"]))
-                    if idx == 0 and not str(r["reply_to_message_id"] or "").strip():
-                        continue
-                    thread_replies.append(
-                        {
-                            "chat_id": str(r["chat_id"]),
-                            "message_id": str(r["message_id"]),
-                            "author": str(r["author"]),
-                            "text": str(r["text"])[:240],
-                            "is_resolution_hint": bool(r["is_resolution_hint"]),
-                            "created_at": str(r["created_at"])[:20],
-                        }
-                    )
-                    if len(thread_replies) >= limit_thread:
-                        break
+                    uid = str(r["msg_uid"])
+                    if uid not in seen_uids:
+                        seen_uids.add(uid)
+                        if idx == 0 and not str(r["reply_to_message_id"] or "").strip():
+                            continue
+                        collected_rows.append(r)
+
+            ref_ids = [str(m).strip() for m in referenced_message_ids if str(m).strip()]
+            if ref_ids and pid:
+                placeholders = ",".join("?" for _ in ref_ids)
+                seed_rows = self._conn.execute(
+                    "SELECT msg_uid, platform, chat_id, message_id, reply_to_message_id, task_key, author, text, is_resolution_hint, created_at "
+                    f"FROM chat_messages WHERE project_id LIKE ? AND message_id IN ({placeholders}) "
+                    "ORDER BY created_at ASC",
+                    (proj_like, *ref_ids),
+                ).fetchall()
+                roots_to_expand: set[tuple[str, str, str]] = set()
+                for sr in seed_rows:
+                    plat = str(sr["platform"])
+                    cid = str(sr["chat_id"])
+                    cur_row: sqlite3.Row | None = sr
+                    visited_up: set[str] = set()
+                    root_mid = str(sr["message_id"])
+                    # Walk UP reply_to_message_id chain to thread root
+                    for _ in range(25):
+                        if cur_row is None:
+                            break
+                        uid = str(cur_row["msg_uid"])
+                        if uid not in seen_uids:
+                            seen_uids.add(uid)
+                            collected_rows.append(cur_row)
+                        root_mid = str(cur_row["message_id"])
+                        parent_mid = str(cur_row["reply_to_message_id"] or "").strip()
+                        if not parent_mid or parent_mid in visited_up:
+                            break
+                        visited_up.add(parent_mid)
+                        cur_row = self._conn.execute(
+                            "SELECT msg_uid, platform, chat_id, message_id, reply_to_message_id, task_key, author, text, is_resolution_hint, created_at "
+                            "FROM chat_messages WHERE msg_uid = ?",
+                            (f"{plat}:{cid}:{parent_mid}",),
+                        ).fetchone()
+                    roots_to_expand.add((plat, cid, root_mid))
+                    roots_to_expand.add((plat, cid, str(sr["message_id"])))
+
+                # Walk DOWN across all replies from discovered roots
+                for plat, cid, start_mid in sorted(roots_to_expand):
+                    frontier = {start_mid}
+                    visited_down = {start_mid}
+                    while frontier and len(collected_rows) < limit_thread:
+                        ph = ",".join("?" for _ in frontier)
+                        children = self._conn.execute(
+                            "SELECT msg_uid, platform, chat_id, message_id, reply_to_message_id, task_key, author, text, is_resolution_hint, created_at "
+                            f"FROM chat_messages WHERE platform = ? AND chat_id = ? AND reply_to_message_id IN ({ph}) "
+                            "ORDER BY created_at ASC",
+                            (plat, cid, *sorted(frontier)),
+                        ).fetchall()
+                        next_frontier: set[str] = set()
+                        for ch in children:
+                            cmid = str(ch["message_id"])
+                            if cmid in visited_down:
+                                continue
+                            visited_down.add(cmid)
+                            next_frontier.add(cmid)
+                            uid = str(ch["msg_uid"])
+                            if uid not in seen_uids:
+                                seen_uids.add(uid)
+                                collected_rows.append(ch)
+                        frontier = next_frontier
+
+            collected_rows.sort(key=lambda r: (str(r["created_at"]), str(r["message_id"])))
+            for r in collected_rows[:limit_thread]:
+                thread_replies.append(_row_to_item(r))
 
             if pid:
                 h_rows = self._conn.execute(
-                    "SELECT msg_uid, chat_id, message_id, task_key, author, text, created_at "
+                    "SELECT msg_uid, chat_id, message_id, reply_to_message_id, task_key, author, text, is_resolution_hint, created_at "
                     "FROM chat_messages "
                     "WHERE is_resolution_hint = 1 AND created_at >= ? AND project_id LIKE ? "
                     "ORDER BY created_at DESC LIMIT ?",
@@ -1557,16 +1656,7 @@ class StateStore:
                 for r in h_rows:
                     if str(r["msg_uid"]) in seen_uids:
                         continue
-                    item: dict[str, Any] = {
-                        "chat_id": str(r["chat_id"]),
-                        "message_id": str(r["message_id"]),
-                        "author": str(r["author"]),
-                        "text": str(r["text"])[:240],
-                        "created_at": str(r["created_at"])[:20],
-                    }
-                    if r["task_key"]:
-                        item["task_key"] = str(r["task_key"])
-                    recent_hints.append(item)
+                    recent_hints.append(_row_to_item(r, include_task_key=True))
                     if len(recent_hints) >= limit_hints:
                         break
 

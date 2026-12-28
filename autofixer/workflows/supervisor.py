@@ -75,6 +75,7 @@ class SupervisorEngine:
         investigator: IncidentInvestigator | None = None,
         is_run_active_fn: Callable[[dict[str, Any]], bool] | None = None,
         hosting_factory: Callable[[str], Any] | None = None,
+        runtime_deploy_hook: Callable[[str, str], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -88,6 +89,7 @@ class SupervisorEngine:
         self.investigator = investigator
         self.is_run_active_fn = is_run_active_fn
         self.hosting_factory = hosting_factory
+        self.runtime_deploy_hook = runtime_deploy_hook
 
     def _invoke_intake(
         self,
@@ -148,6 +150,7 @@ class SupervisorEngine:
             "mcp_followups": [],
             "merged_prs": [],
             "pr_conflicts": [],
+            "runtime_deploy": [],
             "unblocked_tasks": [],
             "self_repair_tickets": [],
             "notifications": [],
@@ -341,6 +344,34 @@ class SupervisorEngine:
         # 2b. Post-PR merge & conflict watchdog (strictly latest run per task).
         seen_tasks: set[tuple[str, str]] = set()
         merged_task_keys: set[tuple[str, str]] = set()
+        sr_deploy_results: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _ensure_sr_runtime_deployed(sr_pid: str, sr_key: str) -> dict[str, Any]:
+            pair = (sr_pid, sr_key)
+            if pair in sr_deploy_results:
+                return sr_deploy_results[pair]
+            if self.runtime_deploy_hook is None:
+                res = {"ok": True, "status": "disabled"}
+                sr_deploy_results[pair] = res
+                return res
+            try:
+                raw_res = self.runtime_deploy_hook(sr_pid, sr_key)
+                res = dict(raw_res) if isinstance(raw_res, dict) else {"ok": bool(raw_res)}
+            except Exception as exc:
+                res = {"ok": False, "status": "failed", "error": redact_text(str(exc))[:300]}
+            sr_deploy_results[pair] = res
+            report["runtime_deploy"].append({"project_id": sr_pid, "task_key": sr_key, **res})
+            if not res.get("ok"):
+                err_txt = str(res.get("error") or res.get("status") or "runtime deploy failed")
+                report["errors"].append(f"runtime_deploy:{sr_pid}/{sr_key}: {redact_text(err_txt)[:240]}")
+                alert_msg = (
+                    f"[Autofixer] Самопочинка {sr_key} смерджена, но обновление runtime не удалось "
+                    f"(status={res.get('status') or 'failed'}): {redact_text(err_txt)[:220]}. "
+                    "Зависимые задачи остаются заблокированы до успешной выкладки."
+                )
+                if self._notify_once(f"supervisor:runtime_deploy_failed:{sr_pid}:{sr_key}", alert_msg, apply=apply):
+                    report["notifications"].append(alert_msg)
+            return res
         for run in self.store.list_runs(limit=100):
             pid = str(run.get("project_id") or "")
             tk = str(run.get("task_key") or "")
@@ -445,6 +476,8 @@ class SupervisorEngine:
                         )
                         if moved_done and hasattr(self.store, "sync_task_board_state"):
                             self.store.sync_task_board_state(pid, tk, board_status=prof.tracker.done)
+                    if prof.mode == "self_repair" and self.runtime_deploy_hook is not None:
+                        _ensure_sr_runtime_deployed(pid, tk)
                     self.journal.emit(
                         str(uuid4()),
                         "pr_merged",
@@ -510,6 +543,41 @@ class SupervisorEngine:
                         idempotency_key=f"supervisor-pr-conflict-move-{run['run_id']}-{target_sig}",
                     )
                     moved_back = posted and moved
+                    if moved and hasattr(self.store, "sync_task_board_state"):
+                        self.store.sync_task_board_state(pid, tk, board_status=prof.tracker.todo)
+                    # Push conflicted PR to the front of the queue unless the operator explicitly held it.
+                    if hasattr(self.store, "get_task_queue_control") and hasattr(self.store, "upsert_task_queue_control"):
+                        existing_ctrl = self.store.get_task_queue_control(prof.tracker.board_id, tk)
+                        if not (existing_ctrl and existing_ctrl.get("held")):
+                            cur_prio = int(existing_ctrl.get("priority") or 0) if existing_ctrl else 0
+                            self.store.upsert_task_queue_control(
+                                board_id=prof.tracker.board_id,
+                                task_key=tk,
+                                project_id=pid,
+                                priority=max(cur_prio, 500),
+                                updated_by="supervisor:pr_conflict",
+                            )
+
+                self.store.upsert_run(
+                    run_id=run["run_id"],
+                    project_id=pid,
+                    board_id=run["board_id"],
+                    task_key=tk,
+                    task_version=run["task_version"],
+                    work_type=run["work_type"],
+                    complexity=run["complexity"],
+                    status="pr_conflict",
+                    branch=run["branch"],
+                    repos=run.get("repos") or {},
+                    pr_urls=pr_map,
+                    diff_text=run.get("diff_text") or "",
+                    summary=redact_text(
+                        f"Конфликт ветки {run['branch']} со свежей целевой веткой:\n" + "\n".join(conflict_lines)
+                    ),
+                    tokens_used=int(run.get("tokens_used", 0)),
+                    cost_usd=float(run.get("cost_usd", 0.0)),
+                    is_backlog=bool(run.get("is_backlog", False)),
+                )
 
                 self.journal.emit(
                     str(uuid4()),
@@ -604,6 +672,44 @@ class SupervisorEngine:
                         idempotency_key=f"supervisor-extpr-move-{dep['dep_id']}-{entry['blocker_status']}",
                     )
                     self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                    if hasattr(self.store, "sync_task_board_state"):
+                        self.store.sync_task_board_state(pid, blocked_key, board_status=target_col)
+                    # Auto-close stale pending approvals created for this external PR blocker and update run status.
+                    closed_approvals: list[str] = []
+                    for ap in self.store.list_approvals(status="pending"):
+                        if str(ap.get("project_id") or "") != pid:
+                            continue
+                        if str(ap.get("kind") or "") not in ("covered_by_open_pr", "open_pr_overlap"):
+                            continue
+                        ap_payload = ap.get("payload") if isinstance(ap.get("payload"), dict) else {}
+                        if str(ap_payload.get("task_key") or "").strip() != blocked_key:
+                            continue
+                        ap_id = str(ap["approval_id"])
+                        self.store.decide_approval(ap_id, "rejected", "supervisor")
+                        closed_approvals.append(ap_id)
+                        ap_run = self.store.get_run(str(ap.get("run_id") or ""))
+                        if ap_run is not None and ap_run.get("status") == "awaiting_approval":
+                            new_status = "already_done" if pr_st.merged else "rejected"
+                            self.store.upsert_run(
+                                run_id=str(ap_run["run_id"]),
+                                project_id=str(ap_run["project_id"]),
+                                board_id=str(ap_run["board_id"]),
+                                task_key=str(ap_run["task_key"]),
+                                task_version=int(ap_run.get("task_version") or 1),
+                                work_type=str(ap_run.get("work_type") or "bug"),
+                                complexity=str(ap_run.get("complexity") or "low"),
+                                status=new_status,
+                                branch=str(ap_run.get("branch") or ""),
+                                repos=ap_run.get("repos") or {},
+                                pr_urls=ap_run.get("pr_urls") or {},
+                                diff_text=str(ap_run.get("diff_text") or ""),
+                                summary=comment_txt,
+                                tokens_used=int(ap_run.get("tokens_used") or 0),
+                                cost_usd=float(ap_run.get("cost_usd") or 0.0),
+                                is_backlog=bool(ap_run.get("is_backlog")),
+                            )
+                    if closed_approvals:
+                        entry["closed_approvals"] = closed_approvals
                     self.journal.emit(
                         str(uuid4()),
                         "supervisor_unblock",
@@ -636,6 +742,10 @@ class SupervisorEngine:
                     sr_done_col = sr_prof.tracker.done.strip().lower() if (sr_prof and sr_prof.tracker.done) else ""
                     sr_st_norm = sr_status.strip().lower()
                     if sr_st_norm not in DONE_STATUSES and (not sr_done_col or sr_st_norm != sr_done_col):
+                        continue
+                if apply and self.runtime_deploy_hook is not None:
+                    dep_deploy = _ensure_sr_runtime_deployed(sr_pid, sr_key)
+                    if not dep_deploy.get("ok"):
                         continue
                 target_col = prof.tracker.todo
                 comment_txt = (

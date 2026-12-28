@@ -363,9 +363,10 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual(store.get_run("run-blocker")["status"], "merged")
                 self.assertEqual(board.get_task(t_parent.key).status, "TO DO")
 
-                # Conflicted PR detected -> card moved back to TO DO with file list comment, deduplicated on repeat sweep
+                # Conflicted PR detected -> card moved back to TO DO with file list comment, run marked pr_conflict
                 self.assertEqual(len(res["pr_conflicts"]), 1)
                 self.assertEqual(res["pr_conflicts"][0]["conflicts"], {"app": ["src/a.py"]})
+                self.assertEqual(store.get_run("run-conflict")["status"], "pr_conflict")
                 self.assertEqual(board.get_task(t_conflict.key).status, "TO DO")
                 self.assertTrue(any("src/a.py" in c for c in board.get_task(t_conflict.key).comments))
 
@@ -689,6 +690,77 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual(board_app.get_task("CHK-1").status, "TO DO")
                 self.assertEqual(store.list_dependencies(status="waiting"), [])
                 self.assertTrue(any(sr_key in c for c in board_app.comments_for("CHK-1")))
+            finally:
+                store.close()
+
+    def test_supervisor_gates_self_repair_unblock_on_runtime_deploy_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                prof_app = ProjectProfile(
+                    id="app-proj",
+                    tracker=TrackerConfig(board_id="b-app", type="memory"),
+                    repos={"app": RepoConfig("app", root / "app", edit_paths=("src/**",))},
+                )
+                prof_sr = ProjectProfile(
+                    id="autofixer-self",
+                    mode="self_repair",
+                    tracker=TrackerConfig(board_id="b-sr", type="memory"),
+                    repos={"core": RepoConfig("core", root / "sr", edit_paths=("autofixer/**",))},
+                )
+                board_app = InMemoryTracker(prof_app.tracker)
+                board_app.seed(
+                    Task(board_id="b-app", key="APP-1", version=1, title="App bug", description="Err", status="IN PROGRESS")
+                )
+                board_sr = InMemoryTracker(prof_sr.tracker)
+                board_sr.seed(
+                    Task(board_id="b-sr", key="SR-9", version=2, title="Fix engine", description="Fix", status="DONE")
+                )
+                store.add_dependency(
+                    project_id="app-proj",
+                    board_id="b-app",
+                    blocked_key="APP-1",
+                    blocker_key="self_repair:autofixer-self:SR-9",
+                    reason="self_repair_needed",
+                )
+                alerts: list[str] = []
+                deploy_calls: list[tuple[str, str]] = []
+                should_succeed = [False]
+
+                def _deploy_hook(sr_pid: str, sr_key: str) -> dict:
+                    deploy_calls.append((sr_pid, sr_key))
+                    if should_succeed[0]:
+                        return {"ok": True, "deployed": True, "status": "deployed"}
+                    return {"ok": False, "deployed": False, "status": "rolled_back", "error": "smoke check failed"}
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[prof_app, prof_sr],
+                    trackers_by_board={"b-app": board_app, "b-sr": board_sr},
+                    notify_fn=alerts.append,
+                    runtime_deploy_hook=_deploy_hook,
+                )
+
+                # 1) Deploy fails -> dependent APP-1 stays blocked and operator is alerted
+                rep_fail = sup.sweep(apply=True)
+                self.assertEqual(deploy_calls, [("autofixer-self", "SR-9")])
+                self.assertEqual(rep_fail["unblocked_tasks"], [])
+                self.assertEqual(board_app.get_task("APP-1").status, "IN PROGRESS")
+                self.assertEqual(len(store.list_dependencies(status="waiting")), 1)
+                self.assertTrue(any("SR-9" in a and "runtime" in a for a in alerts))
+
+                # 2) Next sweep deploy succeeds -> APP-1 is unblocked and returned to TO DO
+                should_succeed[0] = True
+                rep_ok = sup.sweep(apply=True)
+                self.assertEqual(len(deploy_calls), 2)
+                self.assertEqual(len(rep_ok["unblocked_tasks"]), 1)
+                self.assertEqual(board_app.get_task("APP-1").status, "TO DO")
+                self.assertEqual(store.list_dependencies(status="waiting"), [])
             finally:
                 store.close()
 

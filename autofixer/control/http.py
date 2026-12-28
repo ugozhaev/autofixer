@@ -86,6 +86,10 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/v1/health": {"get": {"summary": "Health check", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/auth/telegram": {"post": {"summary": "Verify Telegram Mini App initData and issue short-lived session token", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/status": {"get": {"summary": "System status, budgets, and shared service health", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/panel/messages": {
+                "get": {"summary": "List panel-wide dialog messages", "responses": {"200": {"description": "OK"}}},
+                "post": {"summary": "Post panel-wide dialog message (chat, note, or analyzer-routed intake)", "responses": {"200": {"description": "OK"}}},
+            },
             "/api/v1/services": {"get": {"summary": "Cached availability of external services across all projects", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/services/check": {"post": {"summary": "Run immediate read-only availability probes for services", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/projects": {"get": {"summary": "List configured projects with daily usage and last poll", "responses": {"200": {"description": "OK"}}}},
@@ -130,6 +134,7 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/v1/events/recent": {"get": {"summary": "List recent journal events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/intake": {"post": {"summary": "Submit idea or analyzer-routed ticket intake (supports create_ticket, auto_intent, dry_run, task_type, labels)", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/control/poll": {"post": {"summary": "Trigger immediate read-only board poll", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runtime/deploy": {"post": {"summary": "Preflight or execute clean runtime checkout update and restart", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/control/pause": {"post": {"summary": "Pause globally or per project", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/control/resume": {"post": {"summary": "Resume globally or per project", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/quarantine/{project_id}/{task_key}/release": {"post": {"summary": "Release task from quarantine", "responses": {"200": {"description": "OK"}}}},
@@ -298,6 +303,15 @@ class ControlHttpServer:
                     elif path.startswith("/api/v1/projects/"):
                         project_id = urllib.parse.unquote(path[len("/api/v1/projects/") :])
                         self._send_json(200, outer.service.get_project_detail(auth, project_id))
+                    elif path == "/api/v1/panel/messages":
+                        self._send_json(
+                            200,
+                            {
+                                "messages": outer.service.list_panel_messages(
+                                    auth, limit=int(qs.get("limit", ["100"])[0])
+                                )
+                            },
+                        )
                     elif path == "/api/v1/dialog-sessions":
                         self._send_json(
                             200,
@@ -560,6 +574,15 @@ class ControlHttpServer:
                             idempotency_key=idem,
                         )
                         self._send_json(200, res)
+                    elif path == "/api/v1/panel/messages":
+                        res = outer.service.post_panel_message(
+                            auth,
+                            text=str(body.get("text", "")),
+                            mode=str(body.get("mode", "note")),
+                            create_ticket=bool(body.get("create_ticket", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
                     elif path == "/api/v1/dialog-sessions":
                         res = outer.service.register_dialog_session(
                             auth,
@@ -568,6 +591,7 @@ class ControlHttpServer:
                             agent_key=str(body.get("agent_key", "shell")),
                             terminal_id=str(body.get("terminal_id", "")),
                             session_id=str(body["session_id"]) if body.get("session_id") else None,
+                            scope=str(body.get("scope", "")),
                             idempotency_key=idem,
                         )
                         self._send_json(200, res)
@@ -678,6 +702,13 @@ class ControlHttpServer:
                         res = outer.service.refill_sprint(
                             auth,
                             project_id=str(body.get("project_id", "")),
+                            dry_run=bool(body.get("dry_run", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path == "/api/v1/runtime/deploy":
+                        res = outer.service.deploy_runtime(
+                            auth,
                             dry_run=bool(body.get("dry_run", False)),
                             idempotency_key=idem,
                         )

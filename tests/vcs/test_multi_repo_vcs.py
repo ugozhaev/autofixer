@@ -2,7 +2,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from autofixer.core.models import DeliveryPolicy, FileEdit, ProjectProfile, RepoConfig, TrackerConfig
+from autofixer.core.models import DeliveryPolicy, FileEdit, PatchSet, ProjectProfile, RepoConfig, TrackerConfig
 from autofixer.core.receipts import ReceiptStore
 from autofixer.vcs.patch import apply_edits
 from autofixer.vcs.publish import check_merge_conflicts, check_patch_merge_conflicts, publish_multi_repo, resume_publication
@@ -236,6 +236,153 @@ class TestMultiRepoVcs(unittest.TestCase):
             c4 = check_merge_conflicts(repo_cfg, pub.branch, fetch=True)
             self.assertTrue(c4.already_merged)
             self.assertFalse(c4.has_conflicts)
+
+    def test_workspace_exit_tolerates_base_drift_while_explicit_verify_enforces_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = self._make_profile(root)
+            with open_multi_repo_workspace(profile, "SHOP-DRIFT", 1) as ws:
+                (profile.repos["api"].path / "README.md").write_text("external commit\n", encoding="utf-8")
+                git_run(profile.repos["api"].path, "add", "README.md")
+                git_run(profile.repos["api"].path, "commit", "-m", "advance base")
+                with self.assertRaises(ValueError) as cm:
+                    ws.verify(check_bases=True)
+                self.assertIn("base branch drifted", str(cm.exception))
+            # Exiting the context manager after base drift must not raise
+
+    def test_conflict_resolution_seed_and_fast_forward_merge_publish(self):
+        from autofixer.vcs.hosting.base import push_branch_for_pr
+        from autofixer.vcs.publish import (
+            build_conflict_resolution_seed,
+            has_conflict_markers,
+            publish_merge_resolution,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "origin.git"
+            git_run(root, "init", "--bare", str(remote))
+            local = root / "app"
+            _init_repo(local, {"src/clean.py": "C = 1\n", "src/conflict.py": "V = 1\n"}, branch="main")
+            git_run(local, "remote", "add", "origin", str(remote))
+            git_run(local, "push", "-u", "origin", "main")
+
+            repo_cfg = RepoConfig(
+                alias="app",
+                path=local,
+                base="origin/main",
+                read_paths=("src/**",),
+                edit_paths=("src/**/*.py",),
+                delivery=DeliveryPolicy(mode="draft_pr", provider="forgejo", repo="org/app", target_branch="main"),
+            )
+            profile = ProjectProfile(
+                id="cr",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": repo_cfg},
+            )
+
+            with open_multi_repo_workspace(profile, "CR-1", 1) as ws:
+                patch = apply_edits(
+                    profile,
+                    ws.files_by_repo(),
+                    [
+                        FileEdit("app", "src/clean.py", "C = 1", "C = 2"),
+                        FileEdit("app", "src/conflict.py", "V = 1", "V = 2"),
+                    ],
+                )
+                pub = publish_multi_repo(profile, ws.bases, patch, "CR-1", 1)
+                push_branch_for_pr(repo_cfg, pub.branch)
+
+            # Advance origin/main with a conflicting change on src/conflict.py
+            other = root / "other"
+            git_run(root, "clone", "-b", "main", str(remote), str(other))
+            (other / "src/conflict.py").write_text("V = 10\n", encoding="utf-8")
+            git_run(other, "add", "src/conflict.py")
+            git_run(other, "commit", "-m", "upstream conflict")
+            git_run(other, "push", "origin", "main")
+
+            with open_multi_repo_workspace(profile, "CR-1", 2) as ws2:
+                seed = build_conflict_resolution_seed(repo_cfg, pub.branch, target_sha=ws2.bases["app"])
+                self.assertIsNotNone(seed)
+                assert seed is not None
+                self.assertEqual(seed.clean_files, ("src/clean.py",))
+                self.assertEqual(seed.conflicting_files, ("src/conflict.py",))
+                self.assertEqual(seed.merged_files["src/clean.py"], "C = 2\n")
+                self.assertTrue(has_conflict_markers(seed.merged_files["src/conflict.py"]))
+                self.assertIn("+V = 2", seed.branch_diff_by_file["src/conflict.py"])
+
+                # Unresolved markers are rejected
+                bad_patch = PatchSet(files_by_repo={"app": dict(seed.merged_files)}, unified_diff="")
+                with self.assertRaises(ValueError):
+                    publish_merge_resolution(profile, pub.branch, {"app": seed.old_branch_sha}, ws2.bases, bad_patch)
+
+                # Resolved tree creates a 2-parent merge commit and fast-forward pushes to origin without --force
+                resolved_files = dict(seed.merged_files)
+                resolved_files["src/conflict.py"] = "V = 12\n"
+                good_patch = PatchSet(files_by_repo={"app": resolved_files}, unified_diff="")
+                pub2 = publish_merge_resolution(profile, pub.branch, {"app": seed.old_branch_sha}, ws2.bases, good_patch)
+                parents = git_run(local, "show", "-s", "--format=%P", pub2.commits["app"]).decode().strip().split()
+                self.assertEqual(parents, [seed.old_branch_sha, ws2.bases["app"]])
+                push_branch_for_pr(repo_cfg, pub.branch)
+
+            chk = check_merge_conflicts(repo_cfg, pub.branch, fetch=True)
+            self.assertFalse(chk.has_conflicts)
+            self.assertFalse(chk.already_merged)
+
+    def test_slashed_local_and_remote_base_branches_resolve_and_publish(self):
+        from autofixer.vcs.workspace import check_repo_clean, resolve_base_ref, resolve_target_branch_name
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "origin.git"
+            git_run(root, "init", "--bare", str(remote))
+            local = root / "app"
+            _init_repo(local, {"src/mod.py": "VAL = 1\n"}, branch="team/sub-branch")
+            git_run(local, "remote", "add", "origin", str(remote))
+            git_run(local, "push", "-u", "origin", "team/sub-branch")
+
+            # Local slashed branch must resolve to refs/heads/<branch>, not refs/remotes/team/sub-branch
+            self.assertEqual(resolve_base_ref("team/sub-branch", local), "refs/heads/team/sub-branch")
+            self.assertEqual(resolve_base_ref("origin/team/sub-branch", local), "refs/remotes/origin/team/sub-branch")
+
+            local_cfg = RepoConfig(
+                alias="app",
+                path=local,
+                base="team/sub-branch",
+                read_paths=("src/**",),
+                edit_paths=("src/**/*.py",),
+            )
+            remote_cfg = RepoConfig(
+                alias="app",
+                path=local,
+                base="origin/team/sub-branch",
+                read_paths=("src/**",),
+                edit_paths=("src/**/*.py",),
+            )
+            self.assertEqual(resolve_target_branch_name(local_cfg), "team/sub-branch")
+            self.assertEqual(resolve_target_branch_name(remote_cfg), "team/sub-branch")
+
+            profile = ProjectProfile(
+                id="slashed",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": local_cfg},
+            )
+            with open_multi_repo_workspace(profile, "SL-1", 1) as ws:
+                patch = apply_edits(
+                    profile,
+                    ws.files_by_repo(),
+                    [FileEdit("app", "src/mod.py", "VAL = 1", "VAL = 2")],
+                )
+                pub = publish_multi_repo(profile, ws.bases, patch, "SL-1", 1)
+                self.assertIn("app", pub.commits)
+                chk = check_merge_conflicts(local_cfg, pub.branch, fetch=False)
+                self.assertFalse(chk.has_conflicts)
+                self.assertFalse(chk.already_merged)
+
+            missing_cfg = RepoConfig(alias="app", path=local, base="team/does-not-exist", edit_paths=("src/**",))
+            with self.assertRaises(ValueError) as cm:
+                check_repo_clean(missing_cfg)
+            self.assertIn("refs/heads/team/does-not-exist", str(cm.exception))
 
 
 if __name__ == "__main__":

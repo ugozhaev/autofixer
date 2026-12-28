@@ -19,6 +19,12 @@ from .core.lease import KeeperLease, LocalLease
 from .core.models import MonitorConfig, ProjectProfile
 from .core.profiles import load_profile, load_profiles_dir, profile_json_schema
 from .core.receipts import ReceiptStore
+from .core.runtime_deploy import (
+    deploy_runtime_update,
+    finish_deferred_restart,
+    get_runtime_deploy_status,
+    load_runtime_deploy_config,
+)
 from .core.security import contains_secrets
 from .llm.executor import AuthorExecutor, ContainerLLMProvider
 from .llm.router import ModelCatalog, ModelRouter, TierSpec
@@ -730,9 +736,16 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--since", default="", help="Only inspect messages on or after ISO date/timestamp")
     p_imp.add_argument("--limit", type=int, default=0, help="Maximum matched messages to process (0 = unlimited)")
     p_imp.add_argument("--apply", action="store_true", help="Create ideas/tickets (default is read-only dry-run)")
+    p_imp.add_argument("--index-only", action="store_true", help="Only index messages into chat_messages without creating tickets/ideas")
     p_imp.add_argument("--reply", action="store_true", help="Opt-in: post reply messages in Telegram for created items")
     p_imp.add_argument("--state-dir", type=Path)
     p_imp.add_argument("--execution", type=Path)
+
+    p_tgmcp = sub.add_parser("telegram-mcp", help="Run strictly read-only Telegram MTProto Streamable HTTP MCP server")
+    p_tgmcp.add_argument("--config", type=Path, required=True, help="External telegram-mcp.toml config path")
+
+    p_tglogin = sub.add_parser("telegram-mcp-login", help="One-time interactive MTProto sign-in for telegram-mcp")
+    p_tglogin.add_argument("--config", type=Path, required=True, help="External telegram-mcp.toml config path")
 
     p_aud = sub.add_parser("audit", help="Run read-only pre-flight staleness audits over pending board tasks")
     p_aud.add_argument("--profile", type=Path)
@@ -762,6 +775,16 @@ def main(argv: list[str] | None = None) -> int:
     p_sup.add_argument("--state-dir", type=Path)
     p_sup.add_argument("--execution", type=Path)
 
+    p_dep = sub.add_parser("deploy-runtime", help="Update dedicated clean runtime checkout from origin/main with smoke check and rollback")
+    p_dep.add_argument("--execution", type=Path)
+    p_dep.add_argument("--profile", type=Path)
+    p_dep.add_argument("--profiles-dir", type=Path)
+    p_dep.add_argument("--state-dir", type=Path)
+    p_dep.add_argument("--dry-run", action="store_true", help="Fetch and report update readiness without mutating runtime or restarting services")
+    p_dep.add_argument("--finish-restart", action="store_true", help=argparse.SUPPRESS)
+    p_dep.add_argument("--previous-sha", default="", help=argparse.SUPPRESS)
+    p_dep.add_argument("--target-sha", default="", help=argparse.SUPPRESS)
+
     p_dt = sub.add_parser("dialog-tracker", help="Read/update the project tracker via Autofixer Control API from an interactive dialog")
     p_dt.add_argument("action", choices=("show", "list", "comment", "update", "create"))
     p_dt.add_argument("--url", default="", help="Control API base URL (defaults to AUTOFIXER_URL or http://127.0.0.1:8420)")
@@ -783,6 +806,63 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "dialog-tracker":
         return _run_dialog_tracker_cli(args)
+
+    if args.command == "telegram-mcp-login":
+        from .messengers.telegram_mcp import load_telegram_mcp_config, run_interactive_telegram_login
+
+        cfg = load_telegram_mcp_config(args.config)
+        session_path = run_interactive_telegram_login(cfg)
+        print(json.dumps({"ok": True, "session_path": str(session_path)}, ensure_ascii=False))
+        return 0
+
+    if args.command == "telegram-mcp":
+        from .messengers.telegram_mcp import (
+            TelegramMcpService,
+            TelethonReaderBackend,
+            create_telegram_mcp_http_server,
+            load_telegram_mcp_config,
+        )
+
+        cfg = load_telegram_mcp_config(args.config)
+        bearer_token = os.environ.get(cfg.token_env, "").strip()
+        if not bearer_token:
+            parser.error(f"missing bearer token env var: {cfg.token_env}")
+        api_id_raw = os.environ.get(cfg.api_id_env, "").strip()
+        api_hash = os.environ.get(cfg.api_hash_env, "").strip()
+        if not api_id_raw or not api_hash:
+            parser.error(f"missing Telegram API credentials env vars: {cfg.api_id_env}, {cfg.api_hash_env}")
+        backend = TelethonReaderBackend(
+            api_id=int(api_id_raw),
+            api_hash=api_hash,
+            session_path=cfg.session_path,
+        )
+        mcp_svc = TelegramMcpService(cfg.allowed_chats, backend)
+        httpd = create_telegram_mcp_http_server(
+            mcp_svc,
+            host=cfg.host,
+            port=cfg.port,
+            bearer_token=bearer_token,
+        )
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "service": "autofixer-telegram-mcp",
+                    "url": f"http://{cfg.host}:{cfg.port}/mcp",
+                    "allowed_chats": [c.chat_id for c in cfg.allowed_chats],
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            httpd.server_close()
+            backend.close()
+        return 0
 
     if args.command == "validate-profile":
         if args.schema:
@@ -894,6 +974,38 @@ def main(argv: list[str] | None = None) -> int:
             "moved_to": prof.tracker.todo,
         }
 
+    deploy_cfg = load_runtime_deploy_config(exec_cfg)
+    sr_forbidden_roots = tuple(
+        r.path.resolve() for p in profiles if p.mode == "self_repair" for r in p.repos.values()
+    )
+    exec_path_resolved = getattr(args, "execution", None)
+    profiles_dir_resolved = getattr(args, "profiles_dir", None)
+
+    def _runtime_deploy_status() -> dict[str, Any]:
+        return get_runtime_deploy_status(deploy_cfg, store)
+
+    def _runtime_deploy_call(
+        *,
+        dry_run: bool = False,
+        actor: str = "system",
+        trigger: str = "manual",
+        caller_unit: str = "",
+    ) -> dict[str, Any]:
+        res = deploy_runtime_update(
+            deploy_cfg,
+            store=store,
+            journal=journal,
+            state_dir=sdir,
+            execution_path=exec_path_resolved,
+            profiles_dir=profiles_dir_resolved,
+            forbidden_roots=sr_forbidden_roots,
+            dry_run=dry_run,
+            actor=actor,
+            trigger=trigger,
+            caller_unit=caller_unit,
+        )
+        return res.to_dict()
+
     def merge_post_hook(project_id: str, task_key: str, pr_urls: dict[str, str], actor: str) -> dict[str, Any]:
         prof = {p.id: p for p in profiles}.get(project_id)
         if prof is None:
@@ -901,6 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
         adapter = unique_trackers.get(prof.tracker.board_id)
         commented = False
         unblocked: list[str] = []
+        runtime_deploy_res: dict[str, Any] | None = None
         if adapter is not None:
             pr_lines = "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_urls.items()))
             commented = safe_post_comment(
@@ -957,44 +1070,58 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 store.mark_dependency_unblocked(str(dep["dep_id"]))
                 unblocked.append(blocked_key)
+        # For self_repair merges, deploy the clean runtime checkout BEFORE unblocking dependent tasks.
+        can_unblock_sr = True
+        if prof.mode == "self_repair" and deploy_cfg.enabled:
+            runtime_deploy_res = _runtime_deploy_call(
+                dry_run=False,
+                actor=actor,
+                trigger="merge_post_hook",
+                caller_unit=deploy_cfg.self_service,
+            )
+            can_unblock_sr = bool(runtime_deploy_res.get("ok"))
         # Also unblock cross-project/cross-board tasks waiting on this self-repair ticket.
         sr_blocker_key = f"self_repair:{project_id}:{task_key}"
         profiles_by_id = {p.id: p for p in profiles}
-        for dep in store.list_dependencies(status="waiting"):
-            if str(dep.get("reason") or "") != "self_repair_needed":
-                continue
-            if str(dep.get("blocker_key") or "") != sr_blocker_key:
-                continue
-            dep_pid = str(dep.get("project_id") or "")
-            dep_prof = profiles_by_id.get(dep_pid)
-            dep_adapter = unique_trackers.get(dep_prof.tracker.board_id) if dep_prof is not None else None
-            if dep_prof is None or dep_adapter is None:
-                continue
-            blocked_key = str(dep["blocked_key"])
-            safe_post_comment(
-                store,
-                dep_adapter,
-                project_id=dep_pid,
-                board_id=dep_prof.tracker.board_id,
-                task_key=blocked_key,
-                body=f"Задача самопочинки {task_key} смерджена ({actor}); возвращаю {blocked_key} в «{dep_prof.tracker.todo}» для повторного запуска.",
-                idempotency_key=f"autofixer-sr-merge-comment-{dep['dep_id']}",
-            )
-            moved_todo = safe_transition(
-                store,
-                dep_adapter,
-                project_id=dep_pid,
-                board_id=dep_prof.tracker.board_id,
-                task=None,
-                task_key=blocked_key,
-                target_column=dep_prof.tracker.todo,
-                idempotency_key=f"autofixer-sr-merge-move-{dep['dep_id']}",
-            )
-            if moved_todo and hasattr(store, "sync_task_board_state"):
-                store.sync_task_board_state(dep_pid, blocked_key, board_status=dep_prof.tracker.todo)
-            store.mark_dependency_unblocked(str(dep["dep_id"]))
-            unblocked.append(blocked_key)
-        return {"commented": commented, "unblocked": unblocked}
+        if can_unblock_sr:
+            for dep in store.list_dependencies(status="waiting"):
+                if str(dep.get("reason") or "") != "self_repair_needed":
+                    continue
+                if str(dep.get("blocker_key") or "") != sr_blocker_key:
+                    continue
+                dep_pid = str(dep.get("project_id") or "")
+                dep_prof = profiles_by_id.get(dep_pid)
+                dep_adapter = unique_trackers.get(dep_prof.tracker.board_id) if dep_prof is not None else None
+                if dep_prof is None or dep_adapter is None:
+                    continue
+                blocked_key = str(dep["blocked_key"])
+                safe_post_comment(
+                    store,
+                    dep_adapter,
+                    project_id=dep_pid,
+                    board_id=dep_prof.tracker.board_id,
+                    task_key=blocked_key,
+                    body=f"Задача самопочинки {task_key} смерджена ({actor}); возвращаю {blocked_key} в «{dep_prof.tracker.todo}» для повторного запуска.",
+                    idempotency_key=f"autofixer-sr-merge-comment-{dep['dep_id']}",
+                )
+                moved_todo = safe_transition(
+                    store,
+                    dep_adapter,
+                    project_id=dep_pid,
+                    board_id=dep_prof.tracker.board_id,
+                    task=None,
+                    task_key=blocked_key,
+                    target_column=dep_prof.tracker.todo,
+                    idempotency_key=f"autofixer-sr-merge-move-{dep['dep_id']}",
+                )
+                if moved_todo and hasattr(store, "sync_task_board_state"):
+                    store.sync_task_board_state(dep_pid, blocked_key, board_status=dep_prof.tracker.todo)
+                store.mark_dependency_unblocked(str(dep["dep_id"]))
+                unblocked.append(blocked_key)
+        out: dict[str, Any] = {"commented": commented, "unblocked": unblocked}
+        if runtime_deploy_res is not None:
+            out["runtime_deploy"] = runtime_deploy_res
+        return out
 
     receipt_stores = {p.id: ReceiptStore(sdir / "receipts" / f"{p.id}.json") for p in profiles}
     def task_sync_handler(project_id: str, task_key: str) -> dict[str, Any]:
@@ -1095,9 +1222,46 @@ def main(argv: list[str] | None = None) -> int:
         tracker_lookup=tracker_lookup,
         health_monitor=health_monitor,
         router=optional_router,
+        runtime_deploy_handler=(
+            lambda dry_run, actor: _runtime_deploy_call(
+                dry_run=dry_run,
+                actor=actor,
+                trigger="control_api",
+                caller_unit=deploy_cfg.self_service,
+            )
+        )
+        if deploy_cfg.enabled
+        else None,
+        runtime_deploy_status_handler=_runtime_deploy_status,
     )
 
     try:
+        if args.command == "deploy-runtime":
+            if getattr(args, "finish_restart", False):
+                res = finish_deferred_restart(
+                    deploy_cfg,
+                    store=store,
+                    journal=journal,
+                    state_dir=sdir,
+                    previous_sha=str(args.previous_sha or "").strip(),
+                    target_sha=str(args.target_sha or "").strip(),
+                )
+            else:
+                res = deploy_runtime_update(
+                    deploy_cfg,
+                    store=store,
+                    journal=journal,
+                    state_dir=sdir,
+                    execution_path=exec_path_resolved,
+                    profiles_dir=profiles_dir_resolved,
+                    forbidden_roots=sr_forbidden_roots,
+                    dry_run=bool(args.dry_run),
+                    actor="cli",
+                    trigger="cli",
+                )
+            print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if res.ok else 1
+
         if args.command == "status":
             data = service.get_status(AuthContext(actor="cli", scope="read"))
             print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -1286,6 +1450,7 @@ def main(argv: list[str] | None = None) -> int:
                 since=args.since,
                 limit=args.limit,
                 apply=args.apply,
+                index_only=args.index_only,
                 reply=args.reply,
                 bot_adapter=bot_for_reply,
             )
@@ -1418,6 +1583,16 @@ def main(argv: list[str] | None = None) -> int:
                 investigator=investigator,
                 is_run_active_fn=_is_run_active if lease_probe is not None else None,
                 hosting_factory=_hosting_factory,
+                runtime_deploy_hook=(
+                    lambda sr_pid, sr_key: _runtime_deploy_call(
+                        dry_run=False,
+                        actor="supervisor",
+                        trigger=f"supervisor:{sr_pid}:{sr_key}",
+                        caller_unit="",
+                    )
+                )
+                if deploy_cfg.enabled
+                else None,
             )
             res = sup.sweep(
                 apply=bool(args.apply),
