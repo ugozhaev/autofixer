@@ -57,9 +57,20 @@ edit_paths = ["src/**"]
                         "schema_version": 1,
                         "project": {"id": "demo"},
                         "tracker": {"board_id": "b1", "type": "github"},
-                        "repos": {"app": {"path": str(repo_dir), "edit_paths": ["../escape.py"]}},
+                        "repos": {"app": {"path": str(repo_dir), "read_paths": ["../escape.py"]}},
                     }
                 )
+
+            minimal = validate_profile_dict(
+                {
+                    "schema_version": 1,
+                    "project": {"id": "minimal"},
+                    "tracker": {"board_id": "b1", "type": "vibe", "project": "DEMO", "assignee": "me"},
+                    "repos": {"app": {"path": str(repo_dir)}},
+                }
+            )
+            self.assertEqual(minimal.tracker.assignee, "me")
+            self.assertEqual(minimal.repos["app"].read_paths, ("**",))
 
     def test_profiles_dir_rejects_duplicate_project_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,8 +211,8 @@ edit_paths = ["src/**"]
             dup = Path(tmp) / "dup_col.toml"
             dup.write_text(
                 'schema_version = 1\n[project]\nid = "p2"\n[tracker]\nboard_id = "b1"\ntype = "memory"\n'
-                'todo = "TO DO"\nprogress = "IN PROGRESS"\nreview = "CODE REVIEW"\nrework = "REWORK"\napproval = "TO DO"\n'
-                '[repos.app]\npath = "/tmp"\nedit_paths = ["src/**"]\n',
+                'todo = "TO DO"\nprogress = "TO DO"\nreview = "CODE REVIEW"\nrework = "REWORK"\n'
+                '[repos.app]\npath = "/tmp"\n',
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):

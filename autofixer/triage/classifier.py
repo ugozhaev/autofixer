@@ -59,9 +59,8 @@ def _format_projects_text(candidate_profiles: list[ProjectProfile]) -> str:
         for alias in sorted(p.repos):
             summary = _read_repo_summary(p.repos[alias].path)
             repo_bits.append(f"{alias} ({summary})" if summary else alias)
-        labels = f" labels={','.join(p.tracker.labels)}" if p.tracker.labels else ""
         mode = f" mode={p.mode}" if p.mode != "standard" else ""
-        lines.append(f"- {p.id}{mode}{labels}: {', '.join(repo_bits)}")
+        lines.append(f"- {p.id}{mode}: {', '.join(repo_bits)}")
     return "\n".join(lines)
 
 
@@ -113,9 +112,11 @@ class TaskClassifier:
         valid_ids = {p.id for p in candidate_profiles}
 
         prompt = (
-            "Choose the best matching project_id for this software task. Never reject a ticket before code inspection.\n"
+            "Choose which project_id should handle this task, or `skip` if it is NOT a coding/software task for any listed project "
+            "(for example: meetings, demos, acceptance reviews, organizational chores, or unrelated repositories).\n"
+            "Never skip a real bug, feature, or code task just because the ticket is brief — the coding agent can inspect the codebase itself.\n"
             "Reply in plain text with these lines:\n"
-            "project: <project_id>\n"
+            "project: <project_id or skip>\n"
             "type: bug|feature|chore\n"
             "confidence: <0.0..1.0>\n"
             "reason: <one short sentence>\n\n"
@@ -126,11 +127,23 @@ class TaskClassifier:
 
         def parse(res: Any, _cost: float) -> tuple[bool, TriageDecision]:
             kv = _parse_kv_text(res.reply)
-            chosen_project = (kv.get("project") or kv.get("project_id") or "").strip()
+            raw_project = (kv.get("project") or kv.get("project_id") or "").strip()
+            confidence = _parse_float(kv.get("confidence", ""), default=0.85)
+            rationale = (kv.get("reason") or kv.get("rationale") or "").strip()
+            if raw_project.lower() in ("skip", "none", "ignore", "null", "-"):
+                return True, TriageDecision(
+                    project_id="",
+                    work_type="manual",
+                    complexity="low",
+                    confidence=confidence,
+                    rationale=rationale or "skipped by model",
+                    needs_confirmation=False,
+                    skip=True,
+                )
+            chosen_project = raw_project
             if chosen_project not in valid_ids:
                 raw_low = kv.get("_raw", "").lower()
                 chosen_project = next((p.id for p in candidate_profiles if p.id.lower() in raw_low), "")
-            confidence = _parse_float(kv.get("confidence", ""), default=0.85)
             raw_wt = (kv.get("type") or kv.get("work_type") or "bug").strip().lower()
             work_type: WorkType = raw_wt if raw_wt in ("bug", "feature", "chore") else "bug"  # type: ignore[assignment]
             raw_cx = (kv.get("complexity") or "low").strip().lower()
@@ -143,8 +156,9 @@ class TaskClassifier:
                 work_type=work_type,
                 complexity=complexity,
                 confidence=confidence,
-                rationale=(kv.get("reason") or kv.get("rationale") or "").strip(),
+                rationale=rationale,
                 needs_confirmation=ambiguous,
+                skip=False,
             )
             return (not ambiguous), decision
 

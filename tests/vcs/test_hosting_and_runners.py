@@ -22,7 +22,6 @@ class TestHostingAndSummary(unittest.TestCase):
             alias="api",
             path=Path("/tmp/api"),
             base="main",
-            edit_paths=("src/**",),
             delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api"),
         )
         url = gh.open_draft_pr(
@@ -51,7 +50,6 @@ class TestHostingAndSummary(unittest.TestCase):
             alias="web",
             path=Path("/tmp/web"),
             base="origin/master",
-            edit_paths=("src/**",),
             delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/web", target_branch="master"),
         )
         bb = BitbucketHostingProvider(

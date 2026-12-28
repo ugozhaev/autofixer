@@ -58,10 +58,7 @@ class GitHubIssuesTracker:
             status = "closed"
         else:
             status = self.config.todo
-            candidates = (self.config.progress, self.config.review, self.config.rework) + (
-                (self.config.approval,) if self.config.approval else ()
-            )
-            for candidate in candidates:
+            for candidate in (self.config.progress, self.config.review, self.config.rework):
                 if candidate in labels:
                     status = candidate
                     break
@@ -81,6 +78,8 @@ class GitHubIssuesTracker:
 
     def list_pending(self) -> list[Task]:
         q = {"state": "open", "per_page": "50"}
+        if self.config.assignee:
+            q["assignee"] = self.config.assignee
         if self.config.labels:
             q["labels"] = ",".join(self.config.labels)
         qs = urllib.parse.urlencode(q)
@@ -134,8 +133,6 @@ class GitHubIssuesTracker:
     def transition(self, task: Task, column: str, *, idempotency_key: str) -> Task:
         num = int(task.key.removeprefix("GH-"))
         state_labels = {self.config.progress, self.config.review, self.config.rework}
-        if self.config.approval:
-            state_labels.add(self.config.approval)
         new_labels = [lbl for lbl in task.labels if lbl not in state_labels]
         done_targets = {"closed", "done", self.config.done.strip().lower()}
         closing = column.strip().lower() in done_targets

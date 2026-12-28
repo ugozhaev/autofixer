@@ -232,7 +232,7 @@ class TestWebAndMcp(unittest.TestCase):
             prof = ProjectProfile(
                 id="p1",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
-                repos={"app": RepoConfig(alias="app", path=Path(tmp), edit_paths=("src/**",))},
+                repos={"app": RepoConfig(alias="app", path=Path(tmp))},
                 models=ModelPolicy(),
             )
             service = ControlService(

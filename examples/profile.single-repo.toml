@@ -15,7 +15,7 @@ board_id = "github-main"
 type = "github"
 endpoint = "https://api.github.com"
 repo = "example-org/sample-service"
-labels = ["autofix"]
+assignee = "me"
 todo = "open"
 progress = "in-progress"
 review = "in-review"
@@ -26,19 +26,12 @@ poll_interval_s = 60
 [repos.app]
 path = "/srv/repos/sample-service"
 base = "main"
-read_paths = ["src/**", "README.md", "AGENTS.md"]
-edit_paths = ["src/**/*.py"]
 forbidden_paths = [".git/**", "tests/**", ".env*", "secrets/**"]
-max_file_bytes = 262144
-max_changed_files = 6
 candidate_image = "python:3.13-bookworm"
 verify_commands = ["python3 -m unittest discover -s tests"]
 
 [repos.app.delivery]
 mode = "local_only"
-
-[runner]
-kind = "docker"
 
 [models]
 max_attempts = 3
@@ -48,14 +41,3 @@ max_tokens_per_task = 150000
 max_cost_usd_per_task = 2.0
 daily_tokens = 1000000
 daily_cost_usd = 20.0
-
-[backlog]
-stale_after_days = 14
-skip_task_types = ["Epic"]
-
-[sprint]
-use_active_sprint = false
-refill_enabled = false
-min_active_tasks = 5
-max_active_tasks = 10
-stalled_hours = 24

@@ -26,7 +26,7 @@ class TestSupervisor(unittest.TestCase):
                 profile = ProjectProfile(
                     id="app",
                     tracker=tracker.config,
-                    repos={"svc": RepoConfig("svc", root / "repo", edit_paths=("src/**",))},
+                    repos={"svc": RepoConfig("svc", root / "repo")},
                 )
                 # Stale running run (older than 45 min, no live lease)
                 old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
@@ -113,7 +113,6 @@ class TestSupervisor(unittest.TestCase):
                         alias="svc",
                         path=repo,
                         base="main",
-                        edit_paths=("src/**",),
                         delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/svc", target_branch="main"),
                     )
                 },
@@ -178,7 +177,7 @@ class TestSupervisor(unittest.TestCase):
                 profile = ProjectProfile(
                     id="app",
                     tracker=tracker.config,
-                    repos={"svc": RepoConfig("svc", root / "repo", edit_paths=("src/**",))},
+                    repos={"svc": RepoConfig("svc", root / "repo")},
                 )
                 alerts: list[str] = []
                 state = {"fail": False}

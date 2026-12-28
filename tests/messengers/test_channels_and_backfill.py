@@ -38,7 +38,7 @@ def _sample_profile(tmp: Path, project_id: str, board_id: str) -> ProjectProfile
     repo_dir.mkdir(exist_ok=True)
     return ProjectProfile(
         id=project_id,
-        repos={"app": RepoConfig(alias="app", path=repo_dir, edit_paths=("src/**",))},
+        repos={"app": RepoConfig(alias="app", path=repo_dir)},
         tracker=TrackerConfig(board_id=board_id, type="memory", project=project_id.upper(), labels=("autofix",)),
     )
 

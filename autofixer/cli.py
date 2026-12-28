@@ -199,7 +199,7 @@ def _apply_outcome_to_board(
     *,
     store: StateStore | None = None,
 ) -> None:
-    """Post outcome summary and transition card to review, rework, or optional approval column."""
+    """Post outcome summary and transition card to review, rework, or done column."""
     if outcome.status == "awaiting_approval":
         comment = (
             f"Awaiting approval ({outcome.approval_id}): {outcome.summary}"
@@ -207,7 +207,6 @@ def _apply_outcome_to_board(
             else f"Awaiting approval: {outcome.summary}"
         )
         c_idem = f"autofixer-{claimed.key}-{claimed.version}-approval-comment"
-        t_idem = f"autofixer-{claimed.key}-{claimed.version}-approval"
         if store is not None:
             safe_post_comment(
                 store,
@@ -218,21 +217,8 @@ def _apply_outcome_to_board(
                 body=comment,
                 idempotency_key=c_idem,
             )
-            if profile.tracker.approval:
-                safe_transition(
-                    store,
-                    adapter,
-                    project_id=profile.id,
-                    board_id=profile.tracker.board_id,
-                    task=claimed,
-                    task_key=claimed.key,
-                    target_column=profile.tracker.approval,
-                    idempotency_key=t_idem,
-                )
         else:
             adapter.post_comment(claimed.key, comment, idempotency_key=c_idem)
-            if profile.tracker.approval:
-                adapter.transition(claimed, profile.tracker.approval, idempotency_key=t_idem)
         return
 
     c_idem = f"autofixer-{claimed.key}-{claimed.version}-comment"
@@ -481,15 +467,23 @@ def _run_poll_cycle(
             blocker_pairs=dep_pairs_by_board.get(bid),
         )
         for candidate in ordered_tasks:
-            profile = board_profiles[0]
-            work_type = "bug"
-            complexity = "low"
-            if len(board_profiles) > 1 or profile.tracker.shared_board:
-                decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
-                matched_profile = next((p for p in board_profiles if p.id == decision.project_id), None)
-                profile = matched_profile or board_profiles[0]
-                work_type = decision.work_type
-                complexity = decision.complexity
+            if candidate.task_type in board_profiles[0].backlog.skip_task_types:
+                continue
+            skip_flag_key = f"classifier_skip:{bid}:{candidate.key}"
+            cached_skip = store.get_flag(skip_flag_key) or ""
+            if cached_skip.startswith(f"{candidate.version}:"):
+                continue
+
+            decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
+            if decision.skip or not decision.project_id:
+                store.set_flag(skip_flag_key, f"{candidate.version}:{(decision.rationale or 'skipped')[:160]}")
+                continue
+            matched_profile = next((p for p in board_profiles if p.id == decision.project_id), None)
+            if matched_profile is None:
+                continue
+            profile = matched_profile
+            work_type = decision.work_type
+            complexity = decision.complexity
 
             if budgets.is_paused(profile.id):
                 continue

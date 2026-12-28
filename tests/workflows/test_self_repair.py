@@ -20,7 +20,7 @@ class TestSelfRepairGuard(unittest.TestCase):
                 id="self",
                 mode="self_repair",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
-                repos={"self": RepoConfig("self", live, edit_paths=("autofixer/**",), verify_commands=("bash check.sh tests",))},
+                repos={"self": RepoConfig("self", live, verify_commands=("bash check.sh tests",))},
             )
             with self.assertRaises(SelfRepairViolation):
                 guard.validate_profile(bad_profile)
@@ -29,7 +29,7 @@ class TestSelfRepairGuard(unittest.TestCase):
                 id="self",
                 mode="self_repair",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
-                repos={"self": RepoConfig("self", clone, edit_paths=("autofixer/**",), verify_commands=("bash check.sh tests",))},
+                repos={"self": RepoConfig("self", clone, verify_commands=("bash check.sh tests",))},
             )
             guard.validate_profile(ok_profile)
 

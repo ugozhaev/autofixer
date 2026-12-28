@@ -89,6 +89,7 @@ class VibeTracker:
         self._http: urllib.request.OpenerDirector | None = None
         self._headers: dict[str, str] = {}
         self._initialized = False
+        self._default_team: str | None = None
 
     def _ensure_session(self) -> None:
         if self._initialized:
@@ -246,6 +247,22 @@ class VibeTracker:
             seen_cursors.add(cursor)
             params["cursor"] = cursor
 
+    def _resolve_create_team(self) -> str:
+        if self.config.team:
+            return self.config.team
+        if self._default_team is not None:
+            return self._default_team
+        try:
+            proj = self._call("get_project", {"projectKey": self.config.project})
+            teams = proj.get("teams") or []
+            if teams and isinstance(teams[0], dict):
+                self._default_team = str(teams[0].get("name") or teams[0].get("id") or "").strip()
+                return self._default_team
+        except TrackerError:
+            pass
+        self._default_team = ""
+        return ""
+
     def list_pending(self) -> list[Task]:
         params: dict[str, Any] = {
             "projectKey": self.config.project,
@@ -253,6 +270,8 @@ class VibeTracker:
             "sort": "createdAsc",
             "limit": 100,
         }
+        if self.config.assignee:
+            params["assigneeId"] = self.config.assignee
         if self.config.team:
             params["teamId"] = self.config.team
         if self.config.labels:
@@ -316,6 +335,8 @@ class VibeTracker:
             "sort": "createdAsc",
             "limit": 100,
         }
+        if self.config.assignee:
+            params["assigneeId"] = self.config.assignee
         if self.config.team:
             params["teamId"] = self.config.team
         try:
@@ -491,8 +512,11 @@ class VibeTracker:
             "column": self.config.todo,
             "idempotencyKey": idem,
         }
-        if self.config.team:
-            params["teamId"] = self.config.team
+        team_id = self._resolve_create_team()
+        if team_id:
+            params["teamId"] = team_id
+        if self.config.assignee:
+            params["assigneeId"] = self.config.assignee
         effective_labels = list(labels or self.config.labels)
         if effective_labels:
             params["labelIds"] = effective_labels

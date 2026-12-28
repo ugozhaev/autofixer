@@ -87,7 +87,6 @@ class TestTelegramGateway(unittest.TestCase):
                             alias="api",
                             path=Path(tmp) / "missing-api",
                             base="origin/master",
-                            edit_paths=("src/**",),
                             delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/api", target_branch="master"),
                         )
                     },
@@ -238,13 +237,13 @@ class TestTelegramGateway(unittest.TestCase):
             p1 = ProjectProfile(
                 id="billing",
                 tracker=TrackerConfig(board_id="b1", type="memory", todo="TO DO", labels=("bill",)),
-                repos={"app": RepoConfig("app", r1, edit_paths=("**",))},
+                repos={"app": RepoConfig("app", r1)},
                 models=mp,
             )
             p2 = ProjectProfile(
                 id="auth",
                 tracker=TrackerConfig(board_id="b2", type="memory", todo="TO DO", labels=("auth",)),
-                repos={"app": RepoConfig("app", r2, edit_paths=("**",))},
+                repos={"app": RepoConfig("app", r2)},
                 models=mp,
             )
             t1 = InMemoryTracker(p1.tracker)

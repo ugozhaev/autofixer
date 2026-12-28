@@ -70,7 +70,6 @@ class TestWorkflowEngine(unittest.TestCase):
                         path=api_repo,
                         base="main",
                         read_paths=("src/**", "tests/**"),
-                        edit_paths=("src/**/*.py",),
                         verify_commands=("python3 -m unittest discover -s tests",),
                     ),
                     "web": RepoConfig(
@@ -78,7 +77,6 @@ class TestWorkflowEngine(unittest.TestCase):
                         path=web_repo,
                         base="main",
                         read_paths=("src/**", "tests/**"),
-                        edit_paths=("src/**/*.py",),
                         verify_commands=("python3 -m unittest discover -s tests",),
                     ),
                 },
@@ -171,7 +169,6 @@ class TestWorkflowEngine(unittest.TestCase):
                         path=repo,
                         base="main",
                         read_paths=("src/**", "tests/**"),
-                        edit_paths=("src/**/*.py",),
                         verify_commands=("python3 -m unittest discover -s tests",),
                     )
                 },
@@ -245,7 +242,6 @@ class TestWorkflowEngine(unittest.TestCase):
                         path=repo,
                         base="main",
                         read_paths=("src/**", "tests/**"),
-                        edit_paths=("src/**/*.py",),
                         verify_commands=("python3 -m unittest discover -s tests",),
                     )
                 },
@@ -328,7 +324,6 @@ class TestWorkflowEngine(unittest.TestCase):
                         path=mcp_local,
                         base="origin/main",
                         read_paths=("src/**", "tests/**"),
-                        edit_paths=("src/**/*.py", "tests/**/*.py"),
                         verify_commands=("python3 -m unittest discover -s tests",),
                         delivery=DeliveryPolicy(mode="draft_pr", provider="forgejo", repo="org/mcp", target_branch="main"),
                     ),
@@ -337,7 +332,6 @@ class TestWorkflowEngine(unittest.TestCase):
                         path=web_local,
                         base="origin/main",
                         read_paths=("src/**",),
-                        edit_paths=("src/**/*.py",),
                         delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/web", target_branch="main"),
                     ),
                 },
@@ -457,7 +451,6 @@ class TestWorkflowEngine(unittest.TestCase):
                         path=repo,
                         base="team/missing-branch",
                         read_paths=("src/**",),
-                        edit_paths=("src/**/*.py",),
                     )
                 },
             )
@@ -505,8 +498,8 @@ class TestWorkflowEngine(unittest.TestCase):
                 id="am-proj",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
                 repos={
-                    "api": RepoConfig(alias="api", path=api_repo, edit_paths=("src/**",), delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api", target_branch="main")),
-                    "web": RepoConfig(alias="web", path=web_repo, edit_paths=("src/**",), delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/web", target_branch="main")),
+                    "api": RepoConfig(alias="api", path=api_repo, delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api", target_branch="main")),
+                    "web": RepoConfig(alias="web", path=web_repo, delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/web", target_branch="main")),
                 },
                 cross_repo=CrossRepoConfig(merge_order=("api", "web")),
                 autonomy=AutonomyPolicy(auto_merge="off"),
@@ -530,13 +523,13 @@ class TestWorkflowEngine(unittest.TestCase):
                 repos={
                     "api": RepoConfig(
                         alias="api", path=api_repo, base="main",
-                        read_paths=("src/**", "tests/**"), edit_paths=("src/**/*.py",),
+                        read_paths=("src/**", "tests/**"),
                         verify_commands=("python3 -m unittest discover -s tests",),
                         delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api", target_branch="main"),
                     ),
                     "web": RepoConfig(
                         alias="web", path=web_repo, base="main",
-                        read_paths=("src/**", "tests/**"), edit_paths=("src/**/*.py",),
+                        read_paths=("src/**", "tests/**"),
                         verify_commands=("python3 -m unittest discover -s tests",),
                         delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/web", target_branch="main"),
                     ),

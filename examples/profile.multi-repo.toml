@@ -15,7 +15,7 @@ board_id = "shared-board"
 type = "forgejo"
 endpoint = "https://git.example.com"
 repo = "org/tracker"
-labels = ["autofix"]
+assignee = "me"
 todo = "todo"
 progress = "in-progress"
 review = "code-review"
@@ -26,11 +26,7 @@ poll_interval_s = 60
 [repos.api]
 path = "/srv/repos/commerce-api"
 base = "main"
-read_paths = ["src/**", "openapi.yaml", "AGENTS.md"]
-edit_paths = ["src/**/*.py"]
 forbidden_paths = [".git/**", "tests/**", "deploy/**", ".env*"]
-max_file_bytes = 262144
-max_changed_files = 6
 candidate_image = "python:3.13-bookworm"
 verify_commands = ["python3 -m unittest discover -s tests"]
 
@@ -44,11 +40,7 @@ merge_order = 1
 [repos.web]
 path = "/srv/repos/commerce-web"
 base = "main"
-read_paths = ["src/**", "package.json"]
-edit_paths = ["src/**/*.ts", "src/**/*.tsx"]
 forbidden_paths = [".git/**", "tests/**", ".env*"]
-max_file_bytes = 262144
-max_changed_files = 6
 candidate_image = "node:22-bookworm"
 verify_commands = ["npm test -- --run"]
 
@@ -63,9 +55,6 @@ merge_order = 2
 merge_order = ["api", "web"]
 integration_command = "python3 -m unittest discover -s integration"
 candidate_image = "python:3.13-bookworm"
-
-[runner]
-kind = "docker"
 
 [models]
 max_attempts = 3

@@ -36,10 +36,7 @@ class RepoConfig:
     path: Path
     base: str = "main"
     read_paths: tuple[str, ...] = ("**",)
-    edit_paths: tuple[str, ...] = ()
     forbidden_paths: tuple[str, ...] = (".git/**", ".env*", "secrets/**")
-    max_file_bytes: int = 262144
-    max_changed_files: int = 6
     candidate_image: str = "python:3.13-bookworm"
     verify_commands: tuple[str, ...] = ()
     repro_command: str = ""
@@ -138,6 +135,7 @@ class TrackerConfig:
     repo: str = ""
     project: str = ""
     team: str = ""
+    assignee: str = ""
     labels: tuple[str, ...] = ()
     task_types: tuple[str, ...] = ()
     todo: str = "TO DO"
@@ -145,10 +143,8 @@ class TrackerConfig:
     review: str = "CODE REVIEW"
     rework: str = "REWORK"
     done: str = "DONE"
-    approval: str = ""
     poll_interval_s: int = 60
     token_env: str = ""
-    shared_board: bool = False
 
 
 @dataclass(frozen=True)
@@ -236,3 +232,4 @@ class TriageDecision:
     confidence: float
     rationale: str = ""
     needs_confirmation: bool = False
+    skip: bool = False

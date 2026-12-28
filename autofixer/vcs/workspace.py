@@ -242,7 +242,7 @@ def read_approved_repo_snapshot(repo: RepoConfig, base_sha: str, *, include_test
             continue
         if not include_tests and path_matches_any(rel, repo.forbidden_paths):
             continue
-        if not path_matches_any(rel, repo.read_paths) and not path_matches_any(rel, repo.edit_paths):
+        if repo.read_paths != ("**",) and not path_matches_any(rel, repo.read_paths):
             continue
         if mode not in ("100644", "100755"):
             continue

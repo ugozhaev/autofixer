@@ -27,7 +27,7 @@ class TestSprintManagement(unittest.TestCase):
         repo.mkdir(exist_ok=True)
         return ProjectProfile(
             id="svc",
-            repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("src/**",))},
+            repos={"app": RepoConfig(alias="app", path=repo)},
             tracker=TrackerConfig(
                 board_id="b1",
                 type="memory",
@@ -35,7 +35,6 @@ class TestSprintManagement(unittest.TestCase):
                 progress="IN PROGRESS",
                 review="CODE REVIEW",
                 rework="REWORK",
-                approval="APPROVAL",
             ),
             backlog=BacklogPolicy(stale_after_days=14, skip_task_types=("Epic",)),
             sprint=SprintPolicy(
@@ -108,9 +107,9 @@ class TestSprintManagement(unittest.TestCase):
                         board_id="b1",
                         key="T-10",
                         version=1,
-                        title="Waiting approval",
+                        title="Stalled review",
                         description="D",
-                        status="APPROVAL",
+                        status="CODE REVIEW",
                         sprint_id="sp-1",
                         updated_at="2026-12-25T00:00:00Z",
                     )

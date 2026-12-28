@@ -362,7 +362,6 @@ class TestLlmRouterAndVpn(unittest.TestCase):
                     "app": RepoConfig(
                         alias="app",
                         path=wdir / "app",
-                        edit_paths=("src/**/*.php",),
                         forbidden_paths=("config/**",),
                     )
                 },
@@ -662,7 +661,7 @@ model = "m-fast"
             prof = ProjectProfile(
                 id="demo",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
-                repos={"app": RepoConfig(alias="app", path=repo, base="main", edit_paths=("src/**",))},
+                repos={"app": RepoConfig(alias="app", path=repo, base="main")},
                 models=ModelPolicy(worker="w1", reviewer="w1", fast="f1"),
             )
             cat = ModelCatalog(

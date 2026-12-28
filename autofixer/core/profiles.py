@@ -115,15 +115,12 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     rework = str(tr.get("rework", "REWORK")).strip()
     default_done = "closed" if tracker_type in ("github", "forgejo") else "DONE"
     done = str(tr.get("done", default_done)).strip()
-    approval = str(tr.get("approval", "")).strip()
     if len({todo, progress, review, rework}) != 4 or not all((todo, progress, review, rework)):
         raise ValueError("tracker columns todo, progress, review, rework must be 4 distinct non-empty strings")
     if not done:
         raise ValueError("tracker.done column must be a non-empty string")
-    if done in {todo, progress, review, rework} or (approval and done == approval):
-        raise ValueError("tracker.done column must be distinct from todo, progress, review, rework, approval")
-    if approval and approval in {todo, progress, review, rework}:
-        raise ValueError("tracker.approval column must be distinct from todo, progress, review, rework")
+    if done in {todo, progress, review, rework}:
+        raise ValueError("tracker.done column must be distinct from todo, progress, review, rework")
     tracker = TrackerConfig(
         board_id=board_id,
         type=tracker_type,
@@ -131,6 +128,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         repo=str(tr.get("repo", "")).strip(),
         project=str(tr.get("project", "")).strip(),
         team=str(tr.get("team", "")).strip(),
+        assignee=str(tr.get("assignee", "")).strip(),
         labels=tuple(str(x).strip() for x in tr.get("labels", []) if str(x).strip()),
         task_types=tuple(str(x).strip() for x in tr.get("task_types", []) if str(x).strip()),
         todo=todo,
@@ -138,10 +136,8 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         review=review,
         rework=rework,
         done=done,
-        approval=approval,
         poll_interval_s=_check_positive_int(tr.get("poll_interval_s", 60), "tracker.poll_interval_s"),
         token_env=str(tr.get("token_env", "")).strip(),
-        shared_board=bool(tr.get("shared_board", False)),
     )
 
     repos_raw = raw.get("repos")
@@ -160,7 +156,6 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         if not isinstance(base, str) or not BRANCH_RE.fullmatch(base) or ".." in base:
             raise ValueError(f"invalid repos.{alias}.base: {base!r}")
         read_paths = _check_glob_list(cfg.get("read_paths", ["**"]), f"repos.{alias}.read_paths")
-        edit_paths = _check_glob_list(cfg.get("edit_paths", []), f"repos.{alias}.edit_paths")
         forbidden_paths = _check_glob_list(
             cfg.get("forbidden_paths", [".git/**", ".env*", "secrets/**"]),
             f"repos.{alias}.forbidden_paths",
@@ -197,10 +192,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
             path=Path(raw_path).expanduser(),
             base=base,
             read_paths=read_paths,
-            edit_paths=edit_paths,
             forbidden_paths=forbidden_paths,
-            max_file_bytes=_check_positive_int(cfg.get("max_file_bytes", 262144), f"repos.{alias}.max_file_bytes"),
-            max_changed_files=_check_positive_int(cfg.get("max_changed_files", 6), f"repos.{alias}.max_changed_files"),
             candidate_image=str(cfg.get("candidate_image", "python:3.13-bookworm")).strip(),
             verify_commands=tuple(c.strip() for c in verify_raw),
             repro_command=str(cfg.get("repro_command", "")).strip(),
@@ -451,12 +443,11 @@ def profile_json_schema() -> dict[str, Any]:
                 "minProperties": 1,
                 "additionalProperties": {
                     "type": "object",
-                    "required": ["path", "edit_paths"],
+                    "required": ["path"],
                     "properties": {
                         "path": {"type": "string", "minLength": 1},
                         "base": {"type": "string", "pattern": BRANCH_RE.pattern},
                         "read_paths": {"type": "array", "items": {"type": "string"}},
-                        "edit_paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                         "forbidden_paths": {"type": "array", "items": {"type": "string"}},
                         "verify_commands": {"type": "array", "items": {"type": "string"}},
                     },

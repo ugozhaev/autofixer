@@ -36,7 +36,7 @@ class TestWorkspaceBaseRef(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "does-not-exist"
             self.assertEqual(resolve_base_ref("feature/foo", missing), "refs/heads/feature/foo")
-            repo_cfg = RepoConfig(alias="app", path=missing, base="feature/foo", edit_paths=("src/**",))
+            repo_cfg = RepoConfig(alias="app", path=missing, base="feature/foo")
             with self.assertRaises(ValueError):
                 check_repo_clean(repo_cfg)
 
@@ -54,7 +54,6 @@ class TestWorkspaceBaseRef(unittest.TestCase):
                 alias="app",
                 path=repo_dir,
                 base=branch,
-                edit_paths=("src/**",),
                 delivery=DeliveryPolicy(mode="local_only"),
             )
             self.assertEqual(check_repo_clean(local_repo), head_sha)
@@ -77,7 +76,6 @@ class TestWorkspaceBaseRef(unittest.TestCase):
                 alias="app",
                 path=repo_dir,
                 base=branch,
-                edit_paths=("src/**",),
                 delivery=DeliveryPolicy(mode="draft_pr"),
             )
             pr_profile = ProjectProfile(
@@ -114,7 +112,6 @@ class TestWorkspaceBaseRef(unittest.TestCase):
                 alias="app",
                 path=local_dir,
                 base="origin/feature/foo",
-                edit_paths=("src/**",),
                 delivery=DeliveryPolicy(mode="draft_pr"),
             )
             profile = ProjectProfile(

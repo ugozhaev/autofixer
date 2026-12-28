@@ -59,10 +59,7 @@ class ForgejoIssuesTracker:
             status = "closed"
         else:
             status = self.config.todo
-            candidates = (self.config.progress, self.config.review, self.config.rework) + (
-                (self.config.approval,) if self.config.approval else ()
-            )
-            for candidate in candidates:
+            for candidate in (self.config.progress, self.config.review, self.config.rework):
                 if candidate in labels:
                     status = candidate
                     break
@@ -82,6 +79,8 @@ class ForgejoIssuesTracker:
 
     def list_pending(self) -> list[Task]:
         q = {"state": "open", "type": "issues", "limit": "50"}
+        if self.config.assignee:
+            q["assignee"] = self.config.assignee
         if self.config.labels:
             q["labels"] = ",".join(self.config.labels)
         qs = urllib.parse.urlencode(q)

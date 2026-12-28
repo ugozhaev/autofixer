@@ -161,7 +161,7 @@ def build_sprint_summary(
     stalled: list[dict[str, Any]] = []
     ref_time = now or datetime.now(timezone.utc)
     threshold = timedelta(hours=profile.sprint.stalled_hours)
-    watch_cols = {c for c in (profile.tracker.approval, profile.tracker.review) if c}
+    watch_cols = {profile.tracker.review} if profile.tracker.review else set()
 
     for task in tasks:
         by_col[task.status] = by_col.get(task.status, 0) + 1

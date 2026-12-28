@@ -150,6 +150,8 @@ class InMemoryTracker:
             for task in self._tasks.values():
                 if task.status != self.config.todo:
                     continue
+                if self.config.assignee and task.assignee != self.config.assignee:
+                    continue
                 if self.config.labels and not any(lbl in task.labels for lbl in self.config.labels):
                     continue
                 result.append(task)
@@ -247,6 +249,7 @@ class InMemoryTracker:
                 status=self.config.todo,
                 labels=labels or self.config.labels,
                 task_type=task_type,
+                assignee=self.config.assignee,
                 sprint_id=eff_sprint,
             )
             self._tasks[key] = task

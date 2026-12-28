@@ -37,14 +37,14 @@ class TestTriageAndFormalizer(unittest.TestCase):
     def test_classifier_routes_shared_board_and_flags_low_confidence(self):
         p_bill = ProjectProfile(
             id="billing",
-            tracker=TrackerConfig(board_id="shared", type="memory", shared_board=True),
-            repos={"api": RepoConfig("api", Path("/tmp/a"), edit_paths=("src/**",))},
+            tracker=TrackerConfig(board_id="shared", type="memory"),
+            repos={"api": RepoConfig("api", Path("/tmp/a"))},
             models=ModelPolicy(worker="worker", reviewer="rev", fast="fast"),
         )
         p_auth = ProjectProfile(
             id="auth",
-            tracker=TrackerConfig(board_id="shared", type="memory", shared_board=True),
-            repos={"api": RepoConfig("api", Path("/tmp/b"), edit_paths=("src/**",))},
+            tracker=TrackerConfig(board_id="shared", type="memory"),
+            repos={"api": RepoConfig("api", Path("/tmp/b"))},
             models=ModelPolicy(worker="worker", reviewer="rev", fast="fast"),
         )
 
@@ -59,16 +59,21 @@ class TestTriageAndFormalizer(unittest.TestCase):
         dec_ok = TaskClassifier(make_router(0.92, "billing")).classify(task, [p_bill, p_auth], run_id="r1")
         self.assertEqual(dec_ok.project_id, "billing")
         self.assertFalse(dec_ok.needs_confirmation)
+        self.assertFalse(dec_ok.skip)
 
         dec_amb = TaskClassifier(make_router(0.45, "billing")).classify(task, [p_bill, p_auth], run_id="r2")
         self.assertTrue(dec_amb.needs_confirmation)
+
+        dec_skip = TaskClassifier(make_router(0.95, "skip")).classify(task, [p_bill, p_auth], run_id="r3")
+        self.assertTrue(dec_skip.skip)
+        self.assertEqual(dec_skip.project_id, "")
 
     def test_formalizer_and_llm_channel_filter(self):
         policy = ModelPolicy(worker="worker", reviewer="rev", fast="fast")
         p_auth = ProjectProfile(
             id="auth",
-            tracker=TrackerConfig(board_id="shared", type="memory", shared_board=True),
-            repos={"api": RepoConfig("api", Path("/tmp/b"), edit_paths=("src/**",))},
+            tracker=TrackerConfig(board_id="shared", type="memory"),
+            repos={"api": RepoConfig("api", Path("/tmp/b"))},
             models=policy,
         )
 
@@ -109,13 +114,13 @@ class TestTriageAndFormalizer(unittest.TestCase):
             p_bill = ProjectProfile(
                 id="billing",
                 tracker=TrackerConfig(board_id="b-bill", type="memory", labels=("billing",)),
-                repos={"api": RepoConfig("api", root / "billing-repo", edit_paths=("src/**",))},
+                repos={"api": RepoConfig("api", root / "billing-repo")},
                 models=ModelPolicy(worker="worker", reviewer="rev", fast="fast"),
             )
             p_auth = ProjectProfile(
                 id="auth",
                 tracker=TrackerConfig(board_id="b-auth", type="memory", labels=("auth",)),
-                repos={"api": RepoConfig("api", root / "auth-repo", edit_paths=("src/**",))},
+                repos={"api": RepoConfig("api", root / "auth-repo")},
                 models=ModelPolicy(worker="worker", reviewer="rev", fast="fast"),
             )
             seen_prompts: list[str] = []

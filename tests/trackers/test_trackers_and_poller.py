@@ -128,6 +128,33 @@ class TestTrackersAndPoller(unittest.TestCase):
         self.assertEqual(payload["contentFormat"], "markdown")
         self.assertEqual(payload["idempotencyKey"], "msg:telegram:-1001:55")
 
+    def test_vibe_assignee_filter_and_auto_team_resolution(self):
+        calls = []
+
+        def fake_transport(tool, args):
+            calls.append((tool, args))
+            if tool == "list_tasks":
+                return {"items": [{"key": "DEMO-1", "version": 1, "title": "My bug", "columnName": "TO DO"}]}
+            if tool == "get_project":
+                return {"key": "DEMO", "teams": [{"id": "t1", "name": "General"}]}
+            if tool == "create_task":
+                return {"task": {"key": "DEMO-2", "version": 1, "title": args["title"], "columnName": "TO DO"}}
+            return {}
+
+        vibe = VibeTracker(
+            TrackerConfig(board_id="v1", type="vibe", project="DEMO", assignee="me"),
+            transport=fake_transport,
+        )
+        tasks = vibe.list_pending()
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(calls[0], ("list_tasks", {"projectKey": "DEMO", "column": "TO DO", "sort": "createdAsc", "limit": 100, "assigneeId": "me"}))
+
+        created = vibe.create_task(title="New bug", description="Details", idempotency_key="idem-assignee-1")
+        self.assertEqual(created.key, "DEMO-2")
+        create_call = [args for tool, args in calls if tool == "create_task"][0]
+        self.assertEqual(create_call["teamId"], "General")
+        self.assertEqual(create_call["assigneeId"], "me")
+
     def test_trackers_hydrate_created_at_and_comments_on_get_task_only(self):
         vibe_calls = []
 

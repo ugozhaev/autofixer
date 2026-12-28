@@ -36,7 +36,6 @@ class TestMultiRepoVcs(unittest.TestCase):
                     path=api,
                     base="main",
                     read_paths=("src/**",),
-                    edit_paths=("src/**/*.py",),
                     forbidden_paths=(".git/**", "tests/**", ".env*"),
                 ),
                 "web": RepoConfig(
@@ -44,7 +43,6 @@ class TestMultiRepoVcs(unittest.TestCase):
                     path=web,
                     base="main",
                     read_paths=("src/**",),
-                    edit_paths=("src/**/*.ts",),
                     forbidden_paths=(".git/**", "tests/**", ".env*"),
                 ),
             },
@@ -97,7 +95,7 @@ class TestMultiRepoVcs(unittest.TestCase):
             profile = ProjectProfile(
                 id="legacy",
                 tracker=TrackerConfig(board_id="b1", type="memory"),
-                repos={"app": RepoConfig(alias="app", path=repo, read_paths=("src/**",), edit_paths=("src/**/*.py",))},
+                repos={"app": RepoConfig(alias="app", path=repo, read_paths=("src/**",))},
             )
             with open_multi_repo_workspace(profile, "LEG-1", 1) as ws:
                 files = ws.files_by_repo()["app"]
@@ -182,7 +180,6 @@ class TestMultiRepoVcs(unittest.TestCase):
                 path=local,
                 base="origin/master",
                 read_paths=("src/**",),
-                edit_paths=("src/**/*.py",),
                 delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/app", target_branch="master"),
             )
             profile = ProjectProfile(
@@ -274,7 +271,6 @@ class TestMultiRepoVcs(unittest.TestCase):
                 path=local,
                 base="origin/main",
                 read_paths=("src/**",),
-                edit_paths=("src/**/*.py",),
                 delivery=DeliveryPolicy(mode="draft_pr", provider="forgejo", repo="org/app", target_branch="main"),
             )
             profile = ProjectProfile(
@@ -352,14 +348,12 @@ class TestMultiRepoVcs(unittest.TestCase):
                 path=local,
                 base="team/sub-branch",
                 read_paths=("src/**",),
-                edit_paths=("src/**/*.py",),
             )
             remote_cfg = RepoConfig(
                 alias="app",
                 path=local,
                 base="origin/team/sub-branch",
                 read_paths=("src/**",),
-                edit_paths=("src/**/*.py",),
             )
             self.assertEqual(resolve_target_branch_name(local_cfg), "team/sub-branch")
             self.assertEqual(resolve_target_branch_name(remote_cfg), "team/sub-branch")
@@ -381,7 +375,7 @@ class TestMultiRepoVcs(unittest.TestCase):
                 self.assertFalse(chk.has_conflicts)
                 self.assertFalse(chk.already_merged)
 
-            missing_cfg = RepoConfig(alias="app", path=local, base="team/does-not-exist", edit_paths=("src/**",))
+            missing_cfg = RepoConfig(alias="app", path=local, base="team/does-not-exist")
             with self.assertRaises(ValueError) as cm:
                 check_repo_clean(missing_cfg)
             self.assertIn("refs/heads/team/does-not-exist", str(cm.exception))

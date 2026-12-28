@@ -160,14 +160,12 @@ class TestControlApi(unittest.TestCase):
                             alias="web",
                             path=Path(tmp) / "missing-web",
                             base="origin/master",
-                            edit_paths=("src/**",),
                             delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/web", target_branch="master"),
                         ),
                         "mcp": RepoConfig(
                             alias="mcp",
                             path=Path(tmp) / "missing-mcp",
                             base="origin/main",
-                            edit_paths=("src/**",),
                             delivery=DeliveryPolicy(mode="draft_pr", provider="forgejo", repo="org/mcp", target_branch="main"),
                         ),
                     },
@@ -258,7 +256,6 @@ class TestControlApi(unittest.TestCase):
                         alias="api",
                         path=Path(tmp) / "repo-api",
                         base="origin/main",
-                        edit_paths=("src/**",),
                         delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api", target_branch="main"),
                     )
                 },
@@ -272,7 +269,6 @@ class TestControlApi(unittest.TestCase):
                         alias="core",
                         path=Path(tmp) / "repo-core",
                         base="main",
-                        edit_paths=("src/**",),
                         delivery=DeliveryPolicy(mode="local_only"),
                     )
                 },
@@ -482,7 +478,6 @@ class TestControlApi(unittest.TestCase):
                         alias="api",
                         path=Path(tmp) / "repo-api",
                         base="main",
-                        edit_paths=("src/**",),
                         verify_commands=("pytest",),
                         delivery=DeliveryPolicy(mode="local_only"),
                     )
@@ -1011,12 +1006,12 @@ class TestControlApi(unittest.TestCase):
             store = StateStore(root / "state.db")
             p_sp = ProjectProfile(
                 id="proj-sp",
-                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                repos={"app": RepoConfig(alias="app", path=repo)},
                 tracker=TrackerConfig(board_id="b-sp", type="vibe", project="SP", done="Готово"),
             )
             p_no = ProjectProfile(
                 id="proj-no",
-                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                repos={"app": RepoConfig(alias="app", path=repo)},
                 tracker=TrackerConfig(board_id="b-no", type="github", repo="o/r", done="closed"),
             )
             store.upsert_board_sprints(
@@ -1108,10 +1103,10 @@ class TestControlApi(unittest.TestCase):
             repo = root / "app"
             repo.mkdir()
             store = StateStore(root / "state.db")
-            cfg = TrackerConfig(board_id="b-1", type="vibe", project="PRJ", todo="TO DO", approval="APPROVAL")
+            cfg = TrackerConfig(board_id="b-1", type="vibe", project="PRJ", todo="TO DO")
             prof = ProjectProfile(
                 id="proj-a",
-                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                repos={"app": RepoConfig(alias="app", path=repo)},
                 tracker=cfg,
             )
             board = InMemoryTracker(cfg)
@@ -1204,13 +1199,13 @@ class TestControlApi(unittest.TestCase):
             store = StateStore(root / "state.db")
             p_std = ProjectProfile(
                 id="proj-std",
-                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                repos={"app": RepoConfig(alias="app", path=repo)},
                 tracker=TrackerConfig(board_id="b-std", type="vibe", project="STD"),
             )
             p_sr = ProjectProfile(
                 id="autofixer-self",
                 mode="self_repair",
-                repos={"core": RepoConfig(alias="core", path=repo, edit_paths=("**",))},
+                repos={"core": RepoConfig(alias="core", path=repo)},
                 tracker=TrackerConfig(board_id="b-sr", type="vibe", project="SR"),
             )
             store.replace_board_queue_items("b-std", [{"task_key": "STD-1", "title": "Standard", "status": "TO DO"}])
@@ -1285,7 +1280,7 @@ class TestControlApi(unittest.TestCase):
             store = StateStore(root / "state.db")
             prof = ProjectProfile(
                 id="proj-u",
-                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                repos={"app": RepoConfig(alias="app", path=repo)},
                 tracker=TrackerConfig(board_id="b-u", type="vibe", project="PRJ", todo="TO DO", progress="IN PROGRESS"),
                 models=ModelPolicy(worker="cheap", reviewer="cheap", fast="cheap"),
                 budgets=BudgetPolicy(),
@@ -1762,13 +1757,13 @@ class TestControlApi(unittest.TestCase):
             mp = ModelPolicy(worker="fast", reviewer="fast", fast="fast")
             p_a = ProjectProfile(
                 id="proj-a",
-                repos={"app": RepoConfig(alias="app", path=repo_a, edit_paths=("**",))},
+                repos={"app": RepoConfig(alias="app", path=repo_a)},
                 tracker=TrackerConfig(board_id="b-a", type="memory", todo="TO DO", labels=("billing",)),
                 models=mp,
             )
             p_b = ProjectProfile(
                 id="proj-b",
-                repos={"app": RepoConfig(alias="app", path=repo_b, edit_paths=("**",))},
+                repos={"app": RepoConfig(alias="app", path=repo_b)},
                 tracker=TrackerConfig(board_id="b-b", type="memory", todo="TO DO", labels=("auth",)),
                 models=mp,
             )
@@ -2284,7 +2279,7 @@ class TestControlApi(unittest.TestCase):
             tcfg = TrackerConfig(board_id="b-ov", type="memory", todo="TO DO", progress="IN PROGRESS")
             prof = ProjectProfile(
                 id="proj-ov",
-                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                repos={"app": RepoConfig(alias="app", path=repo)},
                 tracker=tcfg,
             )
             tracker = InMemoryTracker(tcfg)
