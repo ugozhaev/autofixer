@@ -32,12 +32,12 @@ For repositories larger than a single prompt budget, the system SHALL support a 
 - **THEN** the exploration stage selects only a bounded subset of profile-approved files (for example up to the configured max files and total bytes) and rejects any request touching forbidden paths (`secrets`, `.env`, tests if disallowed, etc.)
 
 ### Requirement: Multi-workflow execution (bugfix, feature, chore, research, self-repair)
-The engine SHALL support distinct workflow state machines selected by triage classification: `bugfix` (reproduce, plan, test, edit, verify, review, publish), `feature` (explore, plan, mandatory human approval gate, implement, verify, review, publish), `chore`, `research` (report-only, no code publication), and `self-repair` (runs only on an isolated copy of `autofixer` with frozen safety/test gates, never auto-deploying or restarting itself).
+The engine SHALL support distinct workflow state machines selected by triage: `bugfix`, `feature`, `chore`, `research`, and `self-repair`. Autonomous `self-repair` runs SHALL operate only on an isolated copy against frozen safety, test, and deploy gates, never auto-merging or deploying unmerged code; opt-in runtime deployment SHALL occur only after explicit human merge.
 
 #### Scenario: Feature workflow pauses for human plan approval
 - **WHEN** a task is classified as `feature` and the agent finishes generating the plan
 - **THEN** the run enters `awaiting_approval`, notifies the operator via Control API and configured messengers, and does not generate or apply code edits until explicitly approved
 
 #### Scenario: Self-repair cannot auto-deploy or modify frozen safety checks
-- **WHEN** a self-repair run proposes changes to `autofixer` itself
-- **THEN** the changes are tested on an isolated copy against the frozen base test/security suite, published only as a local `repair/*` branch or draft PR, and never applied to the live running process
+- **WHEN** a self-repair run proposes changes to `autofixer` itself, including any attempt to edit `autofixer/core/runtime_deploy.py` or other frozen safety files
+- **THEN** edits to frozen safety or deploy files are rejected by `SelfRepairGuard`, valid patches are tested on an isolated copy against the frozen base test/security suite, published only as a local `repair/*` branch or PR, and never applied to the live runtime before explicit human merge

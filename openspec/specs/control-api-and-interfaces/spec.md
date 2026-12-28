@@ -56,7 +56,7 @@ The system SHALL provide an MCP server interface (`autofixer mcp`) exposing read
 - **THEN** the MCP adapter calls the corresponding Service API operation, validates arguments against its JSON Schema, and returns sanitized structured output
 
 ### Requirement: Two-step confirmed PR merge endpoint and post-merge hooks
-The Service API and HTTP Control API SHALL expose `POST /api/v1/runs/{run_id}/merge` requiring the `control` scope and supporting `Idempotency-Key`. Requests with `confirm = false` SHALL perform a non-mutating preflight check only; requests with `confirm = true` SHALL re-verify conflicts and PR mergeability, merge PRs sequentially in `merge_order`, update run status to `merged`, emit an audit event, and execute post-merge hooks (tracker comment and unblocking waiting dependent tasks).
+The Service API and HTTP Control API SHALL expose `POST /api/v1/runs/{run_id}/merge` requiring `control` scope and `Idempotency-Key`. `confirm = false` SHALL run non-mutating preflight only; `confirm = true` SHALL merge PRs in `merge_order`, mark the run `merged`, emit an audit event, and run post-merge hooks. For `self_repair` runs when runtime deploy is enabled, runtime deployment SHALL succeed before `self_repair_needed` dependents are unblocked.
 
 #### Scenario: Preflight returns readiness without merging any PR
 - **WHEN** an operator with `control` scope sends `POST /api/v1/runs/<id>/merge` with `{"confirm": false}`
@@ -69,6 +69,14 @@ The Service API and HTTP Control API SHALL expose `POST /api/v1/runs/{run_id}/me
 #### Scenario: Confirmed merge executes chain and unblocks waiting dependent tasks
 - **WHEN** an operator sends `POST /api/v1/runs/<id>/merge` with `{"confirm": true}` and all preflight checks pass
 - **THEN** all PRs merge in `merge_order`, the run status updates to `merged`, an audit event records the operator actor, a sanitized summary comment is posted to the tracker task, and any dependent tasks waiting on that blocker transition back to `todo`.
+
+#### Scenario: Confirmed merge of self-repair PR deploys runtime before unblocking dependents
+- **WHEN** an operator confirms merge of a `self_repair` run and `[runtime.deploy].enabled = true`
+- **THEN** the post-merge hook fast-forwards and smoke-checks the clean runtime checkout, schedules/runs service restarts, and unblocks `self_repair_needed` dependent tasks only when deployment succeeds.
+
+#### Scenario: Failed runtime deploy after self-repair merge keeps dependents blocked
+- **WHEN** an operator confirms merge of a `self_repair` run, `[runtime.deploy].enabled = true`, and runtime deployment fails or rolls back
+- **THEN** the PR merge status remains `merged`, the post-merge result records the deploy failure, and tasks blocked by `self_repair_needed` remain waiting rather than re-running against stale code.
 
 #### Scenario: Read-only token cannot trigger preflight or confirmed merge
 - **WHEN** a client authenticated with a `read`-scoped token sends `POST /api/v1/runs/<id>/merge`
@@ -381,3 +389,14 @@ The messenger gateway SHALL route authorized operator plain-text messages in pri
 #### Scenario: Ambiguous messenger intake offers inline project and idea buttons
 - **WHEN** analyzer-first messenger intake returns `needs_clarification` with a pending `intake_routing` approval
 - **THEN** the gateway SHALL reply with the analyzer's rationale and inline buttons to create a ticket in a chosen project or keep the item as an idea in inbox, and SHALL send a confirmation report after the operator clicks a button
+
+### Requirement: Runtime deploy status and control endpoint
+`GET /api/v1/status` (`read` scope) SHALL include a sanitized `runtime_deploy` summary (`enabled`, `runtime_dir`, `current_sha`, `last_status`, `last_deployed_at`, `last_error`). The Service API and HTTP Control API SHALL also expose `POST /api/v1/runtime/deploy` requiring the `control` scope and supporting `Idempotency-Key` and `{"dry_run": bool}` to trigger an explicit operator runtime update from the trusted remote branch.
+
+#### Scenario: Read-only token cannot invoke runtime deploy endpoint
+- **WHEN** a client authenticated with a `read` or `intake` token sends `POST /api/v1/runtime/deploy`
+- **THEN** the API returns HTTP `403` without executing any Git or service commands.
+
+#### Scenario: Control token triggers dry-run or live runtime deploy
+- **WHEN** a client authenticated with a `control` token sends `POST /api/v1/runtime/deploy` with `{"dry_run": true}`
+- **THEN** the API returns the preflight deploy status (`current_sha`, `target_sha`, `update_available`, `clean`) without mutating the runtime checkout or restarting services.

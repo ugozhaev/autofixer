@@ -14,7 +14,7 @@
 ## 3. Echelon 3 — Verification & Host Runtime Cutover
 
 - [x] 3.1 Run full Docker verification (`bash check.sh all`, including `tests/test_repo_hygiene.py`), update `STATE.md`, and validate the OpenSpec change with `openspec validate self-repair-runtime-deploy`.
-- [ ] 3.2 Perform host cutover outside this repository (only after operator confirms pushing desired `main` commits): initialize clean `~/.local/share/autofixer/runtime` clone on `origin/main`, add `[runtime.deploy]` to `~/.config/autofixer/execution.toml` and `autofixer/core/runtime_deploy.py` to `autofixer-self.toml` `forbidden_paths`, switch `~/.config/systemd/user/autofixer-*.service` to `%h/.local/share/autofixer/runtime`, reload/restart systemd services, and verify `autofixer deploy-runtime --dry-run` and `GET /api/v1/status` report `enabled: true` and active `current_sha`.
+- [x] 3.2 Perform host cutover outside this repository (only after operator confirms pushing desired `main` commits): initialize clean `~/.local/share/autofixer/runtime` clone on `origin/main`, add `[runtime.deploy]` to `~/.config/autofixer/execution.toml` and `autofixer/core/runtime_deploy.py` to `autofixer-self.toml` `forbidden_paths`, switch `~/.config/systemd/user/autofixer-*.service` to `%h/.local/share/autofixer/runtime`, reload/restart systemd services, and verify `autofixer deploy-runtime --dry-run` and `GET /api/v1/status` report `enabled: true` and active `current_sha`.
 
 ## Workflow follow-up
 
