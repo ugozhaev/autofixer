@@ -430,6 +430,26 @@ class TestSupervisor(unittest.TestCase):
                 board.transition(t_ext_merged, "APPROVAL", idempotency_key="mv-ext-m")
                 t_ext_declined = board.create_task(title="Covered by declined ext PR", description="Not merged")
                 board.transition(t_ext_declined, "APPROVAL", idempotency_key="mv-ext-d")
+                t_ext_parent = board.create_task(title="Blocked by parent branch PR", description="Wrong target")
+                board.transition(t_ext_parent, "IN PROGRESS", idempotency_key="mv-ext-p")
+                store.upsert_run(
+                    run_id="r-ext-parent",
+                    project_id="app",
+                    board_id="b-app",
+                    task_key=t_ext_parent.key,
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="awaiting_approval",
+                    summary="Overlaps parent PR",
+                )
+                store.create_approval(
+                    "ap-ext-parent",
+                    "r-ext-parent",
+                    "app",
+                    "open_pr_overlap",
+                    {"task_key": t_ext_parent.key, "pr_number": 903},
+                )
 
                 store.add_dependency(
                     project_id="app",
@@ -452,11 +472,28 @@ class TestSupervisor(unittest.TestCase):
                     blocker_key="pr:app:902|https://bitbucket.org/org/app/pull-requests/902",
                     reason="covered_by_open_pr",
                 )
+                store.add_dependency(
+                    project_id="app",
+                    board_id="b-app",
+                    blocked_key=t_ext_parent.key,
+                    blocker_key="pr:app:903|https://bitbucket.org/org/app/pull-requests/903",
+                    reason="covered_by_open_pr",
+                )
 
                 class _ExtHosting:
                     def get_pr_status(self, *, repo_cfg, pr_url):
                         if pr_url.endswith("/901"):
                             return PRStatus(state="merged", mergeable=False, merged=True, number=901, title="Ext fix")
+                        if pr_url.endswith("/903"):
+                            return PRStatus(
+                                state="open",
+                                mergeable=True,
+                                merged=False,
+                                number=903,
+                                title="Parent branch to staging",
+                                source_branch="main",
+                                target_branch="staging",
+                            )
                         return PRStatus(state="declined", mergeable=False, merged=False, number=902, title="Abandoned")
 
                 sup_dedup = SupervisorEngine(
@@ -474,7 +511,10 @@ class TestSupervisor(unittest.TestCase):
                 self.assertTrue(any("pull-requests/901" in c for c in board.get_task(t_ext_merged.key).comments))
                 self.assertEqual(board.get_task(t_ext_declined.key).status, "TO DO")
                 self.assertTrue(any("pull-requests/902" in c for c in board.get_task(t_ext_declined.key).comments))
-                self.assertEqual(len(res_dedup["unblocked_tasks"]), 3)
+                self.assertEqual(board.get_task(t_ext_parent.key).status, "TO DO")
+                self.assertEqual(store.get_approval("ap-ext-parent")["status"], "approved")
+                self.assertEqual(store.get_run("r-ext-parent")["status"], "approved")
+                self.assertEqual(len(res_dedup["unblocked_tasks"]), 4)
             finally:
                 store.close()
 

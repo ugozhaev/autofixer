@@ -15,6 +15,7 @@ from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
 from ..trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
+from ..vcs.hosting.base import is_competing_pr_branches
 from ..vcs.publish import check_merge_conflicts
 from .investigator import IncidentDiagnosis, IncidentInvestigator
 
@@ -667,20 +668,32 @@ class SupervisorEngine:
                     report["errors"].append(f"ext_pr_check:{blocker_raw}: {redact_text(str(exc))[:180]}")
                     continue
                 pr_state = (pr_st.state or "").strip().lower()
-                if not pr_st.merged and pr_state not in ("closed", "declined", "superseded"):
+                non_competing = (
+                    not pr_st.merged
+                    and pr_state not in ("closed", "declined", "superseded")
+                    and not is_competing_pr_branches(pr_st.source_branch, pr_st.target_branch, repo_cfg)
+                )
+                if not pr_st.merged and pr_state not in ("closed", "declined", "superseded") and not non_competing:
                     continue
                 target_col = prof.tracker.review if pr_st.merged else prof.tracker.todo
-                comment_txt = (
-                    f"Внешний PR {repo_alias} #{pr_st.number} смерджен ({pr_url}); перевожу {dep['blocked_key']} в «{target_col}» для проверки."
-                    if pr_st.merged
-                    else f"Внешний PR {repo_alias} #{pr_st.number} закрыт без мерджа ({pr_url}, статус: {pr_state}); возвращаю {dep['blocked_key']} в «{target_col}»."
-                )
+                if pr_st.merged:
+                    comment_txt = f"Внешний PR {repo_alias} #{pr_st.number} смерджен ({pr_url}); перевожу {dep['blocked_key']} в «{target_col}» для проверки."
+                    blocker_status = "merged"
+                elif non_competing:
+                    comment_txt = (
+                        f"PR {repo_alias} #{pr_st.number} ({pr_st.source_branch} -> {pr_st.target_branch}) "
+                        f"не конкурирует с целевой веткой ({pr_url}); снимаю блокировку и возвращаю {dep['blocked_key']} в «{target_col}»."
+                    )
+                    blocker_status = "non_competing"
+                else:
+                    comment_txt = f"Внешний PR {repo_alias} #{pr_st.number} закрыт без мерджа ({pr_url}, статус: {pr_state}); возвращаю {dep['blocked_key']} в «{target_col}»."
+                    blocker_status = pr_state
                 entry = {
                     "dep_id": dep["dep_id"],
                     "project_id": pid,
                     "blocked_key": dep["blocked_key"],
                     "blocker_key": blocker_raw,
-                    "blocker_status": "merged" if pr_st.merged else pr_state,
+                    "blocker_status": blocker_status,
                     "moved_to": target_col,
                 }
                 if apply:
@@ -718,11 +731,11 @@ class SupervisorEngine:
                         if str(ap_payload.get("task_key") or "").strip() != blocked_key:
                             continue
                         ap_id = str(ap["approval_id"])
-                        self.store.decide_approval(ap_id, "rejected", "supervisor")
+                        self.store.decide_approval(ap_id, "approved" if non_competing else "rejected", "supervisor")
                         closed_approvals.append(ap_id)
                         ap_run = self.store.get_run(str(ap.get("run_id") or ""))
                         if ap_run is not None and ap_run.get("status") == "awaiting_approval":
-                            new_status = "already_done" if pr_st.merged else "rejected"
+                            new_status = "already_done" if pr_st.merged else ("approved" if non_competing else "rejected")
                             self.store.upsert_run(
                                 run_id=str(ap_run["run_id"]),
                                 project_id=str(ap_run["project_id"]),

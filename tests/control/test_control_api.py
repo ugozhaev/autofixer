@@ -2304,6 +2304,95 @@ class TestControlApi(unittest.TestCase):
                 server.stop()
                 store.close()
 
+    def test_approving_or_unblocking_open_pr_overlap_clears_dependency_approval_and_requeues(self):
+        from autofixer.control.service import AuthContext
+        from autofixer.core.models import ProjectProfile, RepoConfig, TrackerConfig
+        from autofixer.trackers.base import InMemoryTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            tcfg = TrackerConfig(board_id="b-ov", type="memory", todo="TO DO", progress="IN PROGRESS")
+            prof = ProjectProfile(
+                id="proj-ov",
+                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                tracker=tcfg,
+            )
+            tracker = InMemoryTracker(tcfg)
+            t1 = tracker.create_task(title="Approve overlap task", description="D1")
+            t2 = tracker.create_task(title="Unblock overlap task", description="D2")
+            tracker.transition(t1, "IN PROGRESS", idempotency_key="mv-t1")
+            tracker.transition(t2, "IN PROGRESS", idempotency_key="mv-t2")
+
+            for idx, (tk, rid, apid) in enumerate([(t1.key, "r-ov-1", "ap-ov-1"), (t2.key, "r-ov-2", "ap-ov-2")], 1):
+                store.upsert_run(
+                    run_id=rid,
+                    project_id="proj-ov",
+                    board_id="b-ov",
+                    task_key=tk,
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="awaiting_approval",
+                    summary="Overlaps open PR",
+                )
+                store.sync_task_board_state("proj-ov", tk, board_status="IN PROGRESS")
+                store.create_approval(
+                    apid,
+                    rid,
+                    "proj-ov",
+                    "open_pr_overlap",
+                    {"task_key": tk, "pr_number": 941},
+                )
+                store.add_dependency(
+                    project_id="proj-ov",
+                    board_id="b-ov",
+                    blocked_key=tk,
+                    blocker_key=f"pr:app:{940 + idx}|https://git.example.com/org/app/pulls/{940 + idx}",
+                    reason="covered_by_open_pr",
+                )
+
+            def _resume(pid: str, tk: str, kind: str) -> dict:
+                t_obj = tracker.get_task(tk)
+                tracker.transition(t_obj, "TO DO", idempotency_key=f"res-{tk}-{kind}")
+                return {"resumed": True, "task_key": tk, "moved_to": "TO DO"}
+
+            service = ControlService(
+                store=store,
+                journal=journal,
+                budgets=budgets,
+                profiles=[prof],
+                approval_resume_handler=_resume,
+                tracker_lookup=lambda pid: tracker if pid == "proj-ov" else None,
+            )
+            auth = AuthContext(actor="op", scope="control")
+
+            # 1) Approving open_pr_overlap clears dependency, moves card to TO DO, and leaves effective_status=queued
+            service.decide_approval(auth, "ap-ov-1", decision="approved")
+            self.assertEqual(tracker.get_task(t1.key).status, "TO DO")
+            self.assertEqual(
+                [d for d in store.list_dependencies(status="waiting", project_id="proj-ov") if d["blocked_key"] == t1.key],
+                [],
+            )
+            d1 = service.get_task_detail(auth, "proj-ov", t1.key)
+            self.assertEqual(d1["task"]["effective_status"], "queued")
+            self.assertEqual(d1["task"]["board_status"], "TO DO")
+            self.assertIsNone(d1["pending_approval"])
+
+            # 2) Unblocking clears waiting dependency AND resolves stale pending open_pr_overlap approval
+            ures = service.unblock_task(auth, "proj-ov", t2.key)
+            self.assertEqual(ures["resolved_approvals"], ["ap-ov-2"])
+            self.assertEqual(tracker.get_task(t2.key).status, "TO DO")
+            self.assertEqual(store.get_approval("ap-ov-2")["status"], "approved")
+            d2 = service.get_task_detail(auth, "proj-ov", t2.key)
+            self.assertEqual(d2["task"]["effective_status"], "queued")
+            self.assertIsNone(d2["pending_approval"])
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

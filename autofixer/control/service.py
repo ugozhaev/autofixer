@@ -1100,6 +1100,44 @@ class ControlService:
                     self.store.mark_dependency_unblocked(str(dep["dep_id"]))
                     cleared_deps.append(str(dep["blocker_key"]))
 
+            resolved_approvals: list[str] = []
+            for ap in self.store.list_approvals(status="pending"):
+                if str(ap.get("project_id") or "") != project_id:
+                    continue
+                if str(ap.get("kind") or "") not in (
+                    "covered_by_open_pr",
+                    "open_pr_overlap",
+                    "duplicate_ticket",
+                    "in_flight_overlap",
+                ):
+                    continue
+                ap_payload = ap.get("payload") if isinstance(ap.get("payload"), dict) else {}
+                if str(ap_payload.get("task_key") or "").strip() != task_key:
+                    continue
+                ap_id = str(ap["approval_id"])
+                self.store.decide_approval(ap_id, "approved", auth.actor)
+                resolved_approvals.append(ap_id)
+                ap_run = self.store.get_run(str(ap.get("run_id") or ""))
+                if ap_run is not None and ap_run.get("status") == "awaiting_approval":
+                    self.store.upsert_run(
+                        run_id=str(ap_run["run_id"]),
+                        project_id=str(ap_run["project_id"]),
+                        board_id=str(ap_run["board_id"]),
+                        task_key=str(ap_run["task_key"]),
+                        task_version=int(ap_run.get("task_version") or 1),
+                        work_type=str(ap_run.get("work_type") or "bug"),
+                        complexity=str(ap_run.get("complexity") or "low"),
+                        status="approved",
+                        branch=str(ap_run.get("branch") or ""),
+                        repos=ap_run.get("repos") or {},
+                        pr_urls=ap_run.get("pr_urls") or {},
+                        diff_text=str(ap_run.get("diff_text") or ""),
+                        summary=f"Unblocked by {auth.actor}",
+                        tokens_used=int(ap_run.get("tokens_used") or 0),
+                        cost_usd=float(ap_run.get("cost_usd") or 0.0),
+                        is_backlog=bool(ap_run.get("is_backlog")),
+                    )
+
             adapter = self.tracker_lookup(project_id) if self.tracker_lookup is not None else None
             moved = False
             queued_outbox = False
@@ -1134,6 +1172,7 @@ class ControlService:
                     "actor": auth.actor,
                     "released_quarantine": released_q,
                     "cleared_deps": cleared_deps,
+                    "resolved_approvals": resolved_approvals,
                     "moved_to": prof.tracker.todo,
                     "queued_outbox": queued_outbox,
                 },
@@ -1146,6 +1185,7 @@ class ControlService:
                 "task_key": task_key,
                 "released_quarantine": released_q,
                 "cleared_deps": cleared_deps,
+                "resolved_approvals": resolved_approvals,
                 "board_status": prof.tracker.todo,
                 "moved": moved,
                 "queued_outbox": queued_outbox,
@@ -2427,22 +2467,30 @@ class ControlService:
                 )
 
             resumed: dict[str, Any] = {}
-            if (
-                decision == "approved"
-                and existing.get("kind") in ("feature_plan", "risk_path", "audit_confirm", "plan_review_rejected")
-                and self.approval_resume_handler is not None
-            ):
+            cleared_deps: list[str] = []
+            dedup_kinds = ("covered_by_open_pr", "open_pr_overlap", "duplicate_ticket", "in_flight_overlap")
+            resumable_kinds = ("feature_plan", "risk_path", "audit_confirm", "plan_review_rejected") + dedup_kinds
+            kind_s = str(existing.get("kind") or "")
+            if decision == "approved" and kind_s in resumable_kinds:
                 payload = existing.get("payload") or {}
                 tk = str(payload.get("task_key") or "").strip()
-                if tk:
+                pid_s = str(updated["project_id"])
+                if tk and kind_s in dedup_kinds:
+                    for dep in self.store.list_dependencies(status="waiting", project_id=pid_s):
+                        if str(dep.get("blocked_key") or "") == tk and str(dep.get("reason") or "") in (
+                            "covered_by_open_pr",
+                            "duplicate_of",
+                            "in_flight_overlap",
+                        ):
+                            self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                            cleared_deps.append(str(dep["blocker_key"]))
+                if tk and self.approval_resume_handler is not None:
                     try:
-                        resumed = self.approval_resume_handler(
-                            str(updated["project_id"]),
-                            tk,
-                            str(existing.get("kind") or ""),
-                        )
+                        resumed = self.approval_resume_handler(pid_s, tk, kind_s)
                     except Exception as exc:
                         resumed = {"error": redact_text(str(exc))}
+                if tk and isinstance(resumed, dict) and resumed.get("moved_to"):
+                    self.store.sync_task_board_state(pid_s, tk, board_status=str(resumed["moved_to"]))
 
             run = self.store.get_run(updated["run_id"])
             if run is not None:

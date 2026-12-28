@@ -83,6 +83,8 @@ class GitHubHostingProvider:
             number=pr_num,
             title=redact_text(str(res.get("title") or "")),
             draft=draft,
+            source_branch=str((res.get("head") or {}).get("ref") or ""),
+            target_branch=str((res.get("base") or {}).get("ref") or ""),
         )
 
     def merge_pr(self, *, repo_cfg: RepoConfig, pr_url: str) -> dict[str, Any]:

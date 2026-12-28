@@ -97,6 +97,8 @@ class BitbucketHostingProvider:
             number=pr_id,
             title=redact_text(str(res.get("title") or "")),
             draft=draft,
+            source_branch=str(((res.get("source") or {}).get("branch") or {}).get("name") or ""),
+            target_branch=str(((res.get("destination") or {}).get("branch") or {}).get("name") or ""),
         )
 
     def merge_pr(self, *, repo_cfg: RepoConfig, pr_url: str) -> dict[str, Any]:

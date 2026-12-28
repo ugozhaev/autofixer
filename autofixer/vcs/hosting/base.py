@@ -20,6 +20,8 @@ class PRStatus:
     number: int
     title: str = ""
     draft: bool = False
+    source_branch: str = ""
+    target_branch: str = ""
 
 
 @dataclass(frozen=True)
@@ -161,20 +163,25 @@ def _norm_branch_name(branch: str) -> str:
     return clean
 
 
-def _is_competing_pr_for_repo(pr: OpenPR, repo_cfg: RepoConfig | None) -> bool:
-    """Return True if an open PR targets the same base branch as repo_cfg (not an upstream/unrelated PR)."""
+def is_competing_pr_branches(source_branch: str, target_branch: str, repo_cfg: RepoConfig | None) -> bool:
+    """Return True if a PR with (source_branch -> target_branch) competes with PRs targeting repo_cfg."""
     if repo_cfg is None:
         return True
     expected_target = _norm_branch_name(resolve_target_branch_name(repo_cfg))
     if not expected_target:
         return True
-    src = _norm_branch_name(pr.source_branch)
-    dst = _norm_branch_name(pr.target_branch)
+    src = _norm_branch_name(source_branch)
+    dst = _norm_branch_name(target_branch)
     if src and src == expected_target:
         return False
     if dst and dst != expected_target:
         return False
     return True
+
+
+def _is_competing_pr_for_repo(pr: OpenPR, repo_cfg: RepoConfig | None) -> bool:
+    """Return True if an open PR targets the same base branch as repo_cfg (not an upstream/unrelated PR)."""
+    return is_competing_pr_branches(pr.source_branch, pr.target_branch, repo_cfg)
 
 
 def collect_open_prs(
