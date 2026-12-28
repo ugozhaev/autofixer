@@ -284,6 +284,10 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         self.assertTrue(AgyProvider._is_safe_readonly_command("cd /workspace/node3 && find module -name '*227*' 2>/dev/null"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("grep -rnE '(foo|bar)' \\\n  /workspace/mcp/src/tools/support.ts"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("cd /workspace/web; cat -A a.php | head -5; tr -d '\\r' < a.php | wc -l"))
+        # Multiline loops, quoted regexes, and workspace subshells must not false-positive
+        self.assertTrue(AgyProvider._is_safe_readonly_command("for f in \\\n  module/a.php \\\n  module/b.php; do echo \"$f\"; head -n 5 \"$f\"; done"))
+        self.assertTrue(AgyProvider._is_safe_readonly_command("cd /workspace/web && f=$(grep -rln \"class Input\" app/lib | head -1); head -n 20 \"$f\""))
+        self.assertTrue(AgyProvider._is_safe_readonly_command('find /workspace/src -type f | sort; echo "=== grep ==="; grep -rn "foo\\|bar" /workspace/src'))
         self.assertTrue(AgyProvider._is_safe_readonly_command("ls -la /tmp/.gemini/antigravity-cli/mcp/srv/"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("cat /tmp/.gemini/antigravity-cli/mcp/srv/read_tool.json"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("cat /tmp/.gemini/antigravity-cli/mcp/../secrets.json"))
@@ -588,6 +592,145 @@ ds-custom = "{proj_key}"
                 self.assertGreaterEqual(int(row["duration_ms"]), 10)
             finally:
                 store.close()
+
+    def test_catalog_defaults_and_live_runtime_model_overrides(self):
+        from autofixer.core.budgets import BudgetManager
+        from autofixer.core.profiles import load_profile
+        from autofixer.observability.store import StateStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            models_toml = root / "models.toml"
+            models_toml.write_text(
+                """
+schema_version = 1
+
+[defaults]
+worker = "strong-w"
+reviewer = "strong-r"
+reviewer_fallback = ["alt-r"]
+fast = "cheap-f"
+
+[tiers.strong-w]
+provider = "fake"
+model = "m-worker"
+
+[tiers.strong-w2]
+provider = "fake"
+model = "m-worker-2"
+
+[tiers.strong-r]
+provider = "fake"
+model = "m-reviewer"
+
+[tiers.alt-r]
+provider = "fake"
+model = "m-reviewer-2"
+
+[tiers.cheap-f]
+provider = "fake"
+model = "m-fast"
+""".strip() + "\n",
+                encoding="utf-8",
+            )
+            prof_toml = root / "proj.toml"
+            prof_toml.write_text(
+                f'schema_version = 1\n[project]\nid = "p1"\n[tracker]\nboard_id = "b1"\ntype = "memory"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            catalog = ModelCatalog.load(models_toml)
+            prof = load_profile(prof_toml)
+            store = StateStore(root / "state.db")
+            try:
+                router = ModelRouter(catalog, lambda t: FakeProvider(lambda p, s: {"ok": True}, model=t.model), budgets=BudgetManager(store))
+                self.assertEqual(router.select_executor_tier(prof.models, "low", 1, project_id="p1").name, "strong-w")
+                self.assertEqual([t.name for t in router.select_reviewer_tiers(prof.models, project_id="p1")], ["strong-r", "alt-r"])
+                self.assertEqual(router.select_triage_tier(prof.models, project_id="p1").name, "cheap-f")
+
+                # Global runtime override applies live
+                store.set_model_override(None, worker="strong-w2")
+                self.assertEqual(router.select_executor_tier(prof.models, "low", 1, project_id="p1").name, "strong-w2")
+
+                # Per-project override takes precedence over global
+                store.set_model_override("p1", worker="strong-w", reviewer="alt-r")
+                self.assertEqual(router.select_executor_tier(prof.models, "low", 1, project_id="p1").name, "strong-w")
+                self.assertEqual(router.select_reviewer_tier(prof.models, project_id="p1").name, "alt-r")
+
+                # Reset reverts to global override
+                store.set_model_override("p1", reset=True)
+                self.assertEqual(router.select_executor_tier(prof.models, "low", 1, project_id="p1").name, "strong-w2")
+            finally:
+                store.close()
+
+    def test_diff_first_edit_salvage_on_malformed_json_and_unexpected_keys(self):
+        from autofixer.core.models import BudgetPolicy, ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
+        from autofixer.llm.router import TierSpec
+        from autofixer.vcs.workspace import MultiRepoWorkspace
+        from autofixer.workflows.stages import StageController
+        import subprocess as _sp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "src").mkdir()
+            (repo / "src/app.py").write_text("x = 1\n", encoding="utf-8")
+            _sp.run(["git", "init", "-b", "main"], cwd=repo, check=True, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+            _sp.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            _sp.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            _sp.run(["git", "add", "."], cwd=repo, check=True)
+            _sp.run(["git", "commit", "-m", "init"], cwd=repo, check=True, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+
+            prof = ProjectProfile(
+                id="demo",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": RepoConfig(alias="app", path=repo, base="main", edit_paths=("src/**",))},
+                models=ModelPolicy(worker="w1", reviewer="w1", fast="f1", agentic_executor=True),
+            )
+            cat = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "w1": TierSpec("w1", "fake", "m-work"),
+                    "f1": TierSpec("f1", "fake", "m-fast"),
+                },
+            )
+
+            class _MutatingBadJsonProvider:
+                def __init__(self, tier: TierSpec):
+                    self.tier = tier
+
+                def structured(self, prompt: str, schema: dict, agentic=None):
+                    if self.tier.name == "f1":
+                        return FakeProvider(lambda p, s: {"cause": "Fixed value", "summary": "Changed x to 2"}, model="m-fast").structured(prompt, schema)
+                    # Simulate agent writing valid disk edit in /workspace, then emitting malformed JSON
+                    raise RejectedReply({"input_tokens": 50, "output_tokens": 10}, "Expecting ',' delimiter: line 1")
+
+            from autofixer.vcs.workspace import open_multi_repo_workspace
+            with open_multi_repo_workspace(prof, "T-1", 1) as ws:
+                orig_export = ws.export_sanitized_dir
+
+                def _export_and_edit(dest: Path):
+                    base = orig_export(dest)
+                    (dest / "app/src/app.py").write_text("x = 2\n", encoding="utf-8")
+                    return base
+
+                ws.export_sanitized_dir = _export_and_edit  # type: ignore[method-assign]
+                router = ModelRouter(cat, lambda tier: _MutatingBadJsonProvider(tier))
+                stages = StageController(router)
+                patch, tok, cost, model_used, reply = stages.run_agentic_edit(
+                    profile=prof,
+                    workspace=ws,
+                    run_id="r1",
+                    task=Task(board_id="b1", key="T-1", version=1, title="Fix x", description="Set x=2", status="IN PROGRESS"),
+                    complexity="low",
+                    attempt=1,
+                )
+                self.assertEqual(patch.files_by_repo["app"]["src/app.py"], "x = 2\n")
+                self.assertEqual(reply["cause"], "Fixed value")
+                self.assertEqual(reply["edited_files"], ["app/src/app.py"])
 
 
 if __name__ == "__main__":

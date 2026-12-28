@@ -200,6 +200,27 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "autofixer_list_models",
+        "description": "List available model catalog tiers, defaults, and active global/per-project runtime model overrides.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "autofixer_set_models",
+        "description": "Set or reset live runtime model overrides globally or for a specific project (requires control scope).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "worker": {"type": "string"},
+                "reviewer": {"type": "string"},
+                "fast": {"type": "string"},
+                "reset": {"type": "boolean"},
+                "idempotency_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -358,6 +379,18 @@ class McpServer:
                 priority=int(raw_prio) if raw_prio is not None and not isinstance(raw_prio, bool) else None,
                 held=bool(raw_held) if isinstance(raw_held, bool) else None,
                 reason=str(args["reason"]) if "reason" in args and args["reason"] is not None else None,
+                idempotency_key=args.get("idempotency_key"),
+            )
+        if name == "autofixer_list_models":
+            return self.service.get_models(self.auth)
+        if name == "autofixer_set_models":
+            return self.service.set_models(
+                self.auth,
+                project_id=args.get("project_id"),
+                worker=args.get("worker"),
+                reviewer=args.get("reviewer"),
+                fast=args.get("fast"),
+                reset=bool(args.get("reset", False)),
                 idempotency_key=args.get("idempotency_key"),
             )
         raise ValueError(f"unknown MCP tool: {name}")

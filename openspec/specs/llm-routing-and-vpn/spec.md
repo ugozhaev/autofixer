@@ -14,11 +14,23 @@ All LLM provider invocations (except host-bound OAuth CLI providers explicitly i
 - **THEN** the controller rejects the response, records accounting metadata without persisting unsafe raw output as accepted state, and never executes any command requested by the model
 
 ### Requirement: Per-project model routing and complexity-based escalation
-Each project profile SHALL be able to define its own model policy per workflow role and complexity tier (`low`, `medium`, `high`). Execution SHALL start with the tier matching the task's estimated complexity (avoiding maximum-cost models for simple tasks) and MAY escalate to a stronger model only on failed attempts within configured attempt and budget limits.
+`models.toml` SHALL support an optional `[defaults]` table (`worker`, `reviewer`, `reviewer_fallback`, `fast`) inherited by project profiles. Profiles SHALL support a single reliable `worker` model (alongside `reviewer` and optional `fast`) while remaining backwards-compatible with legacy `low`/`medium`/`high`/`planner`/`triage` fields. `ModelRouter` SHALL resolve live SQLite runtime overrides (per-project -> global -> profile -> catalog defaults) without service restarts.
 
 #### Scenario: Simple bug escalates only after cheaper tier fails
-- **WHEN** a project configures tier `low` -> fast/cheap model and tier `high` -> stronger model, and a `low`-complexity task fails verification on attempt 1
-- **THEN** attempt 1 runs on the `low` model and, if escalation policy allows, a subsequent attempt escalates to the next configured tier while recording provider, model, tokens, and cost per attempt
+- **WHEN** a legacy project profile defines distinct `low`/`medium`/`high` tiers without an explicit `worker` tier and `escalation = true`
+- **THEN** attempt 1 runs on the starting complexity tier and subsequent attempts escalate up the ladder while recording provider, model, tokens, and cost.
+
+#### Scenario: Single reliable worker model runs directly without weak-tier retries
+- **WHEN** a project inherits or configures `worker` (via `models.toml [defaults]`, profile `[models]`, or live runtime override)
+- **THEN** execution uses that reliable `worker` tier directly on attempt 1 without cycling through weaker tiers.
+
+#### Scenario: Live runtime model switch takes effect immediately
+- **WHEN** an operator sets a global or per-project runtime override changing `worker` or `reviewer` to another tier from `models.toml`
+- **THEN** the next LLM invocation uses the overridden tier immediately without editing TOML files or restarting services, and clearing the override reverts immediately.
+
+#### Scenario: Unknown tier in runtime override is rejected fail-closed
+- **WHEN** a runtime model override requests a tier name that does not exist in `models.toml`
+- **THEN** the Control API rejects the request with HTTP 400 and leaves existing overrides unchanged.
 
 ### Requirement: Separate stronger reviewer on unified multi-repo diff
 Before publishing changes (and after candidate verification passes), the system SHALL invoke a separate reviewer step using an independent prompt context and a reviewer model configured independently of the executor (typically a stronger model). For multi-repo changes, the reviewer SHALL receive the unified diff across all affected repositories together with the task summary and verification results.

@@ -412,6 +412,101 @@ class StateStore:
             )
             self._conn.commit()
 
+    def delete_flag(self, key: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM runtime_flags WHERE flag_key = ?", (key,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def get_model_override(self, project_id: str | None = None) -> dict[str, str]:
+        key = f"model_override:project:{project_id}" if project_id else "model_override:global"
+        raw = self.get_flag(key)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): str(v).strip() for k, v in data.items() if str(k) in ("worker", "reviewer", "fast") and str(v).strip()}
+
+    def set_model_override(
+        self,
+        project_id: str | None = None,
+        *,
+        worker: str | None = None,
+        reviewer: str | None = None,
+        fast: str | None = None,
+        reset: bool = False,
+    ) -> dict[str, str]:
+        key = f"model_override:project:{project_id}" if project_id else "model_override:global"
+        if reset:
+            self.delete_flag(key)
+            return {}
+        current = self.get_model_override(project_id)
+        for field_name, val in (("worker", worker), ("reviewer", reviewer), ("fast", fast)):
+            if val is None:
+                continue
+            cleaned = str(val).strip()
+            if not cleaned:
+                current.pop(field_name, None)
+            else:
+                current[field_name] = cleaned
+        if not current:
+            self.delete_flag(key)
+            return {}
+        self.set_flag(key, json.dumps(current, ensure_ascii=False, sort_keys=True))
+        return current
+
+    def list_model_overrides(self) -> dict[str, dict[str, str]]:
+        out: dict[str, dict[str, str]] = {"global": {}, "projects": {}}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT flag_key, flag_value FROM runtime_flags WHERE flag_key LIKE 'model_override:%'"
+            ).fetchall()
+        for row in rows:
+            fkey = str(row["flag_key"])
+            try:
+                data = json.loads(str(row["flag_value"]))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            clean = {str(k): str(v).strip() for k, v in data.items() if str(k) in ("worker", "reviewer", "fast") and str(v).strip()}
+            if fkey == "model_override:global":
+                out["global"] = clean
+            elif fkey.startswith("model_override:project:"):
+                pid = fkey[len("model_override:project:"):]
+                if pid and clean:
+                    out["projects"][pid] = clean
+        return out
+
+    def save_patch_checkpoint(self, project_id: str, task_key: str, files_by_repo: dict[str, dict[str, str]]) -> None:
+        key = f"checkpoint:{project_id}:{task_key}"
+        payload = json.dumps(files_by_repo, ensure_ascii=False, sort_keys=True)
+        if len(payload.encode("utf-8")) <= 2_000_000:
+            self.set_flag(key, payload)
+
+    def load_patch_checkpoint(self, project_id: str, task_key: str) -> dict[str, dict[str, str]]:
+        raw = self.get_flag(f"checkpoint:{project_id}:{task_key}")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, dict[str, str]] = {}
+        for repo, files in data.items():
+            if isinstance(repo, str) and isinstance(files, dict):
+                out[repo] = {str(p): str(c) for p, c in files.items() if isinstance(p, str) and isinstance(c, str)}
+        return out
+
+    def clear_patch_checkpoint(self, project_id: str, task_key: str) -> None:
+        self.delete_flag(f"checkpoint:{project_id}:{task_key}")
+
     # -- Events --
 
     def insert_event(self, row: dict[str, Any]) -> bool:

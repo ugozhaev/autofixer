@@ -31,9 +31,18 @@ class TierSpec:
 
 
 @dataclass(frozen=True)
+class ModelDefaults:
+    worker: str = ""
+    reviewer: str = ""
+    reviewer_fallback: tuple[str, ...] = ()
+    fast: str = ""
+
+
+@dataclass(frozen=True)
 class ModelCatalog:
     tiers: dict[str, TierSpec]
     network: NetworkConfig
+    defaults: ModelDefaults = ModelDefaults()
 
     @classmethod
     def load(cls, path: Path) -> "ModelCatalog":
@@ -74,11 +83,37 @@ class ModelCatalog:
             )
         if not tiers:
             raise ValueError("models catalog must define at least one tier")
-        return cls(tiers=tiers, network=network)
+        def_raw = raw.get("defaults") or {}
+        if not isinstance(def_raw, dict):
+            raise ValueError("models [defaults] must be a table")
+        raw_def_fb = def_raw.get("reviewer_fallback", [])
+        if isinstance(raw_def_fb, str):
+            def_fb = (raw_def_fb.strip(),) if raw_def_fb.strip() else ()
+        elif isinstance(raw_def_fb, list) and all(isinstance(x, str) and x.strip() for x in raw_def_fb):
+            def_fb = tuple(x.strip() for x in raw_def_fb)
+        else:
+            raise ValueError("defaults.reviewer_fallback must be a tier name or list of tier names")
+        defaults = ModelDefaults(
+            worker=str(def_raw.get("worker", "")).strip(),
+            reviewer=str(def_raw.get("reviewer", "")).strip(),
+            reviewer_fallback=def_fb,
+            fast=str(def_raw.get("fast", "")).strip(),
+        )
+        for field_name, tname in (
+            ("defaults.worker", defaults.worker),
+            ("defaults.reviewer", defaults.reviewer),
+            ("defaults.fast", defaults.fast),
+        ):
+            if tname and tname not in tiers:
+                raise ValueError(f"unknown tier {tname!r} in {field_name}")
+        for tname in defaults.reviewer_fallback:
+            if tname not in tiers:
+                raise ValueError(f"unknown tier {tname!r} in defaults.reviewer_fallback")
+        return cls(tiers=tiers, network=network, defaults=defaults)
 
 
 class ModelRouter:
-    """Selects executor/reviewer/triage tiers per project with budget enforcement and escalation."""
+    """Selects worker/reviewer/fast tiers per project with live SQLite overrides and budget enforcement."""
 
     def __init__(
         self,
@@ -86,40 +121,82 @@ class ModelRouter:
         provider_factory: Callable[[TierSpec], LLMProvider],
         *,
         budgets: BudgetManager | None = None,
+        store: Any | None = None,
     ):
         self.catalog = catalog
         self.provider_factory = provider_factory
         self.budgets = budgets
+        self._store = store if store is not None else getattr(budgets, "store", None)
 
     @staticmethod
     def _apply_policy_auth(tier: TierSpec, policy: ModelPolicy) -> TierSpec:
         override = policy.auth_path_for(provider=tier.provider, tier_name=tier.name)
         return replace(tier, auth_path=override) if override else tier
 
-    def select_planner_tier(self, policy: ModelPolicy) -> TierSpec:
+    def _runtime_override(self, role: str, project_id: str = "") -> str:
+        store = self._store
+        if store is None or not hasattr(store, "get_model_override"):
+            return ""
+        if project_id:
+            proj_ov = store.get_model_override(project_id)
+            if proj_ov.get(role):
+                return proj_ov[role]
+        glob_ov = store.get_model_override(None)
+        return glob_ov.get(role, "")
+
+    def _resolve_tier(self, tier_name: str, policy: ModelPolicy, label: str = "model") -> TierSpec:
+        if tier_name not in self.catalog.tiers:
+            raise ValueError(f"unknown {label} tier {tier_name!r} in project policy")
+        return self._apply_policy_auth(self.catalog.tiers[tier_name], policy)
+
+    def select_planner_tier(self, policy: ModelPolicy, *, project_id: str = "") -> TierSpec:
+        ov = self._runtime_override("worker", project_id)
+        if ov and ov in self.catalog.tiers:
+            return self._apply_policy_auth(self.catalog.tiers[ov], policy)
+        if policy.worker and policy.worker in self.catalog.tiers:
+            return self._apply_policy_auth(self.catalog.tiers[policy.worker], policy)
         if policy.planner and policy.planner in self.catalog.tiers:
             return self._apply_policy_auth(self.catalog.tiers[policy.planner], policy)
-        return self.select_executor_tier(policy, "low", 1)
+        return self.select_executor_tier(policy, "low", 1, project_id=project_id)
 
     def select_executor_tier(
         self,
         policy: ModelPolicy,
         complexity: ComplexityTier,
         attempt: int,
+        *,
+        project_id: str = "",
     ) -> TierSpec:
+        # 1. Live runtime override (project -> global)
+        ov = self._runtime_override("worker", project_id)
+        if ov and ov in self.catalog.tiers:
+            return self._apply_policy_auth(self.catalog.tiers[ov], policy)
+        # 2. Explicit single reliable worker in profile
+        if policy.worker:
+            return self._resolve_tier(policy.worker, policy, "worker")
+        # 3. Legacy explicit complexity ladder if profile explicitly set low/medium/high or catalog has no default worker
+        has_legacy_explicit = any(f in policy.explicit_fields for f in ("low", "medium", "high"))
+        if not has_legacy_explicit and self.catalog.defaults.worker:
+            return self._resolve_tier(self.catalog.defaults.worker, policy, "worker")
         start_idx = COMPLEXITY_LADDER.index(complexity)
         if policy.escalation and attempt > 1:
             idx = min(len(COMPLEXITY_LADDER) - 1, start_idx + (attempt - 1))
         else:
             idx = start_idx
         tier_name = getattr(policy, COMPLEXITY_LADDER[idx])
-        if tier_name not in self.catalog.tiers:
-            raise ValueError(f"unknown model tier {tier_name!r} in project policy")
-        return self._apply_policy_auth(self.catalog.tiers[tier_name], policy)
+        return self._resolve_tier(tier_name, policy, "model")
 
-    def select_reviewer_tiers(self, policy: ModelPolicy) -> list[TierSpec]:
-        names: list[str] = [policy.reviewer]
-        for item in policy.reviewer_fallback:
+    def select_reviewer_tiers(self, policy: ModelPolicy, *, project_id: str = "") -> list[TierSpec]:
+        ov = self._runtime_override("reviewer", project_id)
+        if ov and ov in self.catalog.tiers:
+            primary = ov
+        elif "reviewer" in policy.explicit_fields or not self.catalog.defaults.reviewer:
+            primary = policy.reviewer
+        else:
+            primary = self.catalog.defaults.reviewer
+        fallbacks = policy.reviewer_fallback or self.catalog.defaults.reviewer_fallback
+        names: list[str] = [primary]
+        for item in fallbacks:
             if item and item not in names:
                 names.append(item)
         tiers: list[TierSpec] = []
@@ -129,11 +206,20 @@ class ModelRouter:
             tiers.append(self._apply_policy_auth(self.catalog.tiers[name], policy))
         return tiers
 
-    def select_reviewer_tier(self, policy: ModelPolicy) -> TierSpec:
-        return self.select_reviewer_tiers(policy)[0]
+    def select_reviewer_tier(self, policy: ModelPolicy, *, project_id: str = "") -> TierSpec:
+        return self.select_reviewer_tiers(policy, project_id=project_id)[0]
 
-    def select_triage_tiers(self, policy: ModelPolicy) -> list[TierSpec]:
-        names: list[str] = [policy.triage]
+    def select_triage_tiers(self, policy: ModelPolicy, *, project_id: str = "") -> list[TierSpec]:
+        ov = self._runtime_override("fast", project_id)
+        if ov and ov in self.catalog.tiers:
+            primary = ov
+        elif policy.fast:
+            primary = policy.fast
+        elif "triage" in policy.explicit_fields or not self.catalog.defaults.fast:
+            primary = policy.triage
+        else:
+            primary = self.catalog.defaults.fast
+        names: list[str] = [primary]
         if policy.escalation:
             for item in policy.triage_escalation:
                 if item and item not in names:
@@ -145,8 +231,23 @@ class ModelRouter:
             tiers.append(self._apply_policy_auth(self.catalog.tiers[name], policy))
         return tiers
 
-    def select_triage_tier(self, policy: ModelPolicy) -> TierSpec:
-        return self.select_triage_tiers(policy)[0]
+    def select_triage_tier(self, policy: ModelPolicy, *, project_id: str = "") -> TierSpec:
+        return self.select_triage_tiers(policy, project_id=project_id)[0]
+
+    def effective_models_for_project(self, project_id: str, policy: ModelPolicy) -> dict[str, Any]:
+        worker_tier = self.select_executor_tier(policy, "medium", 1, project_id=project_id)
+        reviewer_tier = self.select_reviewer_tier(policy, project_id=project_id)
+        fast_tier = self.select_triage_tier(policy, project_id=project_id)
+        proj_ov = self._store.get_model_override(project_id) if self._store and hasattr(self._store, "get_model_override") else {}
+        return {
+            "worker": worker_tier.name,
+            "worker_model": worker_tier.model,
+            "reviewer": reviewer_tier.name,
+            "reviewer_model": reviewer_tier.model,
+            "fast": fast_tier.name,
+            "fast_model": fast_tier.model,
+            "override": proj_ov,
+        }
 
     def invoke_triage(
         self,
@@ -162,7 +263,7 @@ class ModelRouter:
         stage: str = "triage",
     ) -> Any:
         """Run triage across `triage` + `triage_escalation`, escalating on failure or unaccepted result."""
-        tiers = self.select_triage_tiers(policy)
+        tiers = self.select_triage_tiers(policy, project_id=project_id)
         last_value: Any = None
         has_value = False
         last_error: Exception | None = None

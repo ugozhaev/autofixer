@@ -306,6 +306,7 @@ class MessengerGateway:
                         "Autofixer Bot ready.\n"
                         "/app — открыть панель управления (Mini App)\n"
                         "/status — статус проектов и бюджетов\n"
+                        "/model [tier | reviewer <tier> | project <tier> | reset] — текущие модели и переключение на лету\n"
                         "/sprint [project] — статус активного спринта\n"
                         "/pause [project] | /resume [project] — пауза/запуск\n"
                         "/approve <id> | /reject <id> — подтверждение шага\n"
@@ -337,6 +338,33 @@ class MessengerGateway:
                         f"global paused: {b['global_paused']}, daily cost: ${b['global_daily_cost_usd']:.4f}"
                     )
                 )
+            if cmd == "/model":
+                toks = text.split()
+                if len(toks) == 1:
+                    info = self.service.get_models(auth)
+                    tiers_s = ", ".join(t["name"] for t in info.get("tiers") or []) or "(нет)"
+                    gov = info.get("global_override") or {}
+                    lines = [
+                        f"Глобальный override: {gov or 'нет'}",
+                        f"Доступные тиры: {tiers_s}",
+                    ]
+                    for pid, pm in sorted((info.get("projects") or {}).items()):
+                        lines.append(f"• {pid}: worker={pm.get('worker')} | reviewer={pm.get('reviewer')}")
+                    return OutgoingReply(text="\n".join(lines))
+                arg1 = toks[1].strip()
+                if arg1 == "reset":
+                    target_proj = toks[2].strip() if len(toks) >= 3 else None
+                    res = self.service.set_models(auth, project_id=target_proj, reset=True, idempotency_key=idem)
+                    return OutgoingReply(text=f"Модели сброшены ({res['scope']}).")
+                if arg1 in ("worker", "reviewer", "fast") and len(toks) >= 3:
+                    kw = {arg1: toks[2].strip()}
+                    res = self.service.set_models(auth, idempotency_key=idem, **kw)
+                    return OutgoingReply(text=f"Глобально {arg1} -> {toks[2].strip()}.")
+                if len(toks) >= 3 and arg1 in self.service.profiles:
+                    res = self.service.set_models(auth, project_id=arg1, worker=toks[2].strip(), idempotency_key=idem)
+                    return OutgoingReply(text=f"Проект {arg1}: worker -> {toks[2].strip()}.")
+                res = self.service.set_models(auth, worker=arg1, idempotency_key=idem)
+                return OutgoingReply(text=f"Глобально worker -> {arg1}.")
             if cmd == "/sprint":
                 sprint_proj = parts[1].strip() if len(parts) > 1 else ""
                 sp = self.service.get_sprint_status(auth, project_id=sprint_proj)

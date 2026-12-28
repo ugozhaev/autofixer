@@ -30,6 +30,7 @@ VALID_DELIVERY_MODES = frozenset({"local_only", "draft_pr"})
 VALID_DELIVERY_PROVIDERS = frozenset({"", "github", "forgejo", "bitbucket"})
 VALID_PROJECT_MODES = frozenset({"standard", "self_repair"})
 VALID_INTAKE_MODES = frozenset({"auto", "confirm"})
+VALID_AUTO_MERGE_MODES = frozenset({"off", "low_risk", "all"})
 
 
 def _check_glob_list(
@@ -87,6 +88,14 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     aut_raw = proj.get("autonomy", {})
     if not isinstance(aut_raw, dict):
         raise ValueError("project.autonomy must be a table")
+    auto_merge_mode = str(aut_raw.get("auto_merge", "off")).strip() or "off"
+    if auto_merge_mode not in VALID_AUTO_MERGE_MODES:
+        raise ValueError(f"invalid project.autonomy.auto_merge: {auto_merge_mode!r}")
+    req_human_paths = _check_glob_list(
+        aut_raw.get("require_human_merge_paths", []),
+        "project.autonomy.require_human_merge_paths",
+        allow_empty=True,
+    )
     autonomy = AutonomyPolicy(
         auto_bugfix=bool(aut_raw.get("auto_bugfix", True)),
         auto_mcp_readonly=bool(aut_raw.get("auto_mcp_readonly", False)),
@@ -94,6 +103,17 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         approve_ambiguous_triage=bool(aut_raw.get("approve_ambiguous_triage", True)),
         approve_monitors=bool(aut_raw.get("approve_monitors", False)),
         report_language=str(aut_raw.get("report_language", "")).strip(),
+        sanitize_tickets=bool(aut_raw.get("sanitize_tickets", False)),
+        skip_intermediate_approvals=bool(aut_raw.get("skip_intermediate_approvals", True)),
+        auto_merge=auto_merge_mode,  # type: ignore[arg-type]
+        auto_merge_max_files=_check_positive_int(
+            aut_raw.get("auto_merge_max_files", 4), "project.autonomy.auto_merge_max_files"
+        ),
+        auto_merge_max_lines=_check_positive_int(
+            aut_raw.get("auto_merge_max_lines", 200), "project.autonomy.auto_merge_max_lines"
+        ),
+        require_human_merge_paths=req_human_paths,
+        allow_auto_merge_self_repair=bool(aut_raw.get("allow_auto_merge_self_repair", False)),
     )
 
     tr = raw.get("tracker")
@@ -268,21 +288,26 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         if not expanded.is_absolute() and source_path is not None:
             expanded = source_path.parent / expanded
         parsed_auth_paths.append((key.strip(), str(expanded)))
+    explicit_model_fields = tuple(sorted(str(k) for k in mod_raw.keys()))
     models = ModelPolicy(
+        worker=str(mod_raw.get("worker", "")).strip(),
         low=str(mod_raw.get("low", "fast-default")).strip(),
         medium=str(mod_raw.get("medium", "balanced-default")).strip(),
         high=str(mod_raw.get("high", "strong-default")).strip(),
         planner=str(mod_raw.get("planner", "")).strip(),
         reviewer=str(mod_raw.get("reviewer", "strong-reviewer")).strip(),
         reviewer_fallback=reviewer_fallback,
+        fast=str(mod_raw.get("fast", "")).strip(),
         triage=str(mod_raw.get("triage", "fast-default")).strip(),
         triage_escalation=triage_escalation,
         escalation=bool(mod_raw.get("escalation", True)),
         max_attempts=_check_positive_int(mod_raw.get("max_attempts", 3), "models.max_attempts"),
         agentic_executor=bool(mod_raw.get("agentic_executor", False)),
         agentic_reviewer=bool(mod_raw.get("agentic_reviewer", False)),
-        investigate_first=bool(mod_raw.get("investigate_first", True)),
+        investigate_first=bool(mod_raw.get("investigate_first", False)),
+        plan_review=bool(mod_raw.get("plan_review", False)),
         auth_paths=tuple(parsed_auth_paths),
+        explicit_fields=explicit_model_fields,
     )
 
     bud_raw = raw.get("budgets", {})

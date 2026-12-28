@@ -110,6 +110,77 @@ class TestDockerRunner(unittest.TestCase):
             dres = docker_runner.verify(profile, {"api": b_api, "web": b_web}, patch_good)
             self.assertTrue(dres.passed)
 
+    def test_repro_steps_pass_autofixer_repro_files_and_report_unexpected_base_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b_api = _make_git_repo(
+                root / "api",
+                {
+                    "src/math_ops.py": "def add(a, b):\n    return a - b\n",
+                    "tests/test_base.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            profile = ProjectProfile(
+                id="demo",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=root / "api",
+                        base="main",
+                        edit_paths=("src/**/*.py",),
+                        repro_command="PYTHONPATH=. python3 -B -m unittest $AUTOFIXER_REPRO_FILES",
+                        verify_commands=("PYTHONPATH=. python3 -B -m unittest tests/test_base.py",),
+                    ),
+                },
+            )
+            repro = {
+                "api": {
+                    "tests/test_repro_bug.py": (
+                        "import unittest\nfrom src.math_ops import add\n"
+                        "class R(unittest.TestCase):\n    def test_repro(self): self.assertEqual(add(2, 3), 5)\n"
+                    )
+                }
+            }
+            patch_good = PatchSet(
+                files_by_repo={"api": {"src/math_ops.py": "def add(a, b):\n    return a + b\n"}},
+                repro_files_by_repo=repro,
+            )
+
+            # LocalSandboxRunner exports AUTOFIXER_REPRO_FILES so repro_command runs the new repro file
+            lres = LocalSandboxRunner().verify(profile, {"api": b_api}, patch_good)
+            self.assertTrue(lres.passed, lres.summary)
+            self.assertTrue(lres.repro_failed_before)
+            self.assertTrue(lres.repro_passed_after)
+
+            # DockerCandidateRunner passes AUTOFIXER_REPRO_FILES and reports clear diagnostics when repro_before passes unexpectedly
+            seen_cmds: list[list[str]] = []
+
+            def fake_exec(cmd, payload, env):
+                seen_cmds.append(list(cmd))
+                steps = json.loads(payload)["steps"]
+                return json.dumps(
+                    {
+                        "results": [
+                            {
+                                "name": step["name"],
+                                "passed": True,
+                                "output": "Ran 1 test in 0.001s\nOK",
+                            }
+                            for step in steps
+                        ]
+                    }
+                )
+
+            docker_runner = DockerCandidateRunner(exec_fn=fake_exec)
+            dres = docker_runner.verify(profile, {"api": b_api}, patch_good)
+            self.assertFalse(dres.passed)
+            self.assertFalse(dres.repro_failed_before)
+            self.assertTrue(dres.repro_passed_after)
+            self.assertIn("api.repro_before", dres.summary)
+            self.assertIn("tests/test_repro_bug.py", dres.summary)
+            self.assertIn("AUTOFIXER_REPRO_FILES=tests/test_repro_bug.py", seen_cmds[0])
+
 
 if __name__ == "__main__":
     unittest.main()

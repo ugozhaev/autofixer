@@ -68,7 +68,8 @@ class IndependentReviewer:
         workspace: MultiRepoWorkspace | None = None,
         spec: dict[str, Any] | None = None,
     ) -> ReviewVerdict:
-        tiers = self.router.select_reviewer_tiers(profile.models)
+        tiers = self.router.select_reviewer_tiers(profile.models, project_id=profile.id)
+        _txt = redact_text if profile.autonomy.sanitize_tickets else (lambda s: str(s))
         mcp_tools = [
             f"{srv.name}/{tname}"
             for srv in profile.mcp_servers
@@ -86,8 +87,8 @@ class IndependentReviewer:
             body: dict[str, Any] = {
                 "task": {
                     "key": task.key,
-                    "title": redact_text(task.title),
-                    "description": redact_text(task.description),
+                    "title": _txt(task.title),
+                    "description": _txt(task.description),
                     "comments": [redact_text(c) for c in task.comments[:10]],
                 },
                 "affected_repos": list(patch.affected_repos),
@@ -213,7 +214,8 @@ class IndependentReviewer:
         chat_updates: dict[str, list[dict[str, Any]]] | None = None,
     ) -> PlanReviewVerdict:
         """Fast text-only independent review of a Phase 1 plan before any code edits begin."""
-        tiers = self.router.select_reviewer_tiers(profile.models)
+        tiers = self.router.select_reviewer_tiers(profile.models, project_id=profile.id)
+        _txt = redact_text if profile.autonomy.sanitize_tickets else (lambda s: str(s))
         last_error: Exception | None = None
         tier_errors: list[str] = []
         has_chat = bool(
@@ -224,9 +226,9 @@ class IndependentReviewer:
         body: dict[str, Any] = {
             "task": {
                 "key": task.key,
-                "title": redact_text(task.title),
-                "description": redact_text(task.description),
-                "comments": [redact_text(c) for c in task.comments[:10]],
+                "title": _txt(task.title),
+                "description": _txt(task.description),
+                "comments": [_txt(c) for c in task.comments[:10]],
             },
             "repos": {
                 alias: {

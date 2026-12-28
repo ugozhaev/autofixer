@@ -167,10 +167,12 @@ class DockerCandidateRunner:
                     repro_checked = True
                     _apply_overlay(root / alias, repro_files)
                     _make_world_readable(root / alias)
+                    repro_env = {"AUTOFIXER_REPRO_FILES": " ".join(sorted(repro_files.keys()))}
                     res = self._run_steps(
                         root,
                         repo_cfg.candidate_image,
                         [{"name": f"{alias}.repro_before", "cmd": repro_cmd, "cwd": f"/work/{alias}", "timeout": self.timeout_s}],
+                        extra_env=repro_env,
                     )[0]
                     details[res["name"]] = res
                     if res["passed"]:
@@ -192,8 +194,12 @@ class DockerCandidateRunner:
                 for idx, cmd in enumerate(repo_cfg.verify_commands):
                     steps.append({"name": f"{alias}.verify_{idx}", "cmd": cmd, "cwd": f"/work/{alias}", "timeout": self.timeout_s})
                 changed_list = sorted((patch.files_by_repo.get(alias) or {}).keys())
-                step_env = {"AUTOFIXER_CHANGED_FILES": " ".join(changed_list)} if changed_list else None
-                for res in self._run_steps(root, repo_cfg.candidate_image, steps, extra_env=step_env):
+                step_env: dict[str, str] = {}
+                if changed_list:
+                    step_env["AUTOFIXER_CHANGED_FILES"] = " ".join(changed_list)
+                if repro_files:
+                    step_env["AUTOFIXER_REPRO_FILES"] = " ".join(sorted(repro_files.keys()))
+                for res in self._run_steps(root, repo_cfg.candidate_image, steps, extra_env=step_env or None):
                     details[res["name"]] = res
                     if res["name"].endswith(".repro_after") and not res["passed"]:
                         repro_passed_after = False
@@ -223,6 +229,14 @@ class DockerCandidateRunner:
                 for name, info in details.items()
                 if isinstance(info, dict) and not info.get("passed", True)
             ]
+            for name, info in details.items():
+                if name.endswith(".repro_before") and isinstance(info, dict) and info.get("passed", False):
+                    alias = name[: -len(".repro_before")]
+                    rfiles = ", ".join(sorted((patch.repro_files_by_repo.get(alias) or {}).keys()))
+                    out_snip = redact_text(str(info.get("output", "")).strip())[-300:]
+                    failed_parts.append(
+                        f"{name}: passed unexpectedly on base HEAD (repro_files=[{rfiles}]): {out_snip}"
+                    )
             summary = (
                 "offline candidate checks failed: " + " | ".join(failed_parts)
                 if failed_parts

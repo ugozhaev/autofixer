@@ -134,16 +134,13 @@ edit_paths = ["src/**"]
         self.assertEqual(nested["password"], "[REDACTED]")
         self.assertNotIn("ghp_", nested["note"])
 
-        with self.assertRaises(ValueError):
-            validate_source_text("api_key = 'secret123'")
-        # Test fixtures may use synthetic key/token literals, while real tokens remain blocked.
-        validate_source_text("api_key = 'secret123'", allow_test_literals=True)
+        # Source validation rejects only binary/null bytes, never benign code literals.
+        validate_source_text("api_key = 'secret123'")
+        validate_source_text("'token' => 'ANONYM'", context_path="web/SupportLogs.php")
+        validate_source_text("token = Path('/run/auth')\nheaders = {'Authorization': 'Bearer ' + token}\n")
         with self.assertRaises(ValueError) as cm:
-            validate_source_text("token = 'sk-1234567890abcdef'", allow_test_literals=True, context_path="core/tests/t.py")
-        self.assertIn("core/tests/t.py", str(cm.exception))
-        self.assertNotIn("sk-1234567890abcdef", str(cm.exception))
-        # Legitimate code expressions referencing env/paths or Bearer prefix must not false-positive
-        validate_source_text("token = Path('/run/auth')\nheaders = {'Authorization': 'Bearer ' + token}\nQUERY_SECRET = re.compile('x')\n")
+            validate_source_text("bad\x00binary", context_path="core/bin.dat")
+        self.assertIn("core/bin.dat", str(cm.exception))
         self.assertTrue(is_forbidden_path(".git/config"))
         self.assertTrue(is_forbidden_path("a/../b.py"))
         self.assertTrue(is_forbidden_path("config/.env.prod"))
@@ -251,6 +248,62 @@ edit_paths = ["src/**"]
                 encoding="utf-8",
             )
             self.assertEqual(load_profile(p_custom).tracker.done, "Готово")
+
+    def test_autonomy_auto_merge_sanitization_and_simplified_models_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            prof_dir = Path(tmp) / "profiles"
+            repo_dir.mkdir()
+            prof_dir.mkdir()
+            p_default = prof_dir / "def.toml"
+            p_default.write_text(
+                f'schema_version = 1\n[project]\nid = "pdef"\n[tracker]\nboard_id = "b1"\ntype = "memory"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            prof = load_profile(p_default)
+            self.assertEqual(prof.autonomy.auto_merge, "off")
+            self.assertFalse(prof.autonomy.sanitize_tickets)
+            self.assertTrue(prof.autonomy.skip_intermediate_approvals)
+            self.assertFalse(prof.models.investigate_first)
+            self.assertFalse(prof.models.plan_review)
+
+            p_full = prof_dir / "full.toml"
+            p_full.write_text(
+                f'schema_version = 1\n[project]\nid = "pfull"\n[project.autonomy]\nauto_merge = "all"\n'
+                f'auto_merge_max_files = 6\nauto_merge_max_lines = 400\nrequire_human_merge_paths = ["migrations/**"]\n'
+                f'allow_auto_merge_self_repair = true\nsanitize_tickets = false\n'
+                f'[tracker]\nboard_id = "b2"\ntype = "memory"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n'
+                f'[models]\nworker = "strong-worker"\nfast = "fast-default"\n',
+                encoding="utf-8",
+            )
+            prof_full = load_profile(p_full)
+            self.assertEqual(prof_full.autonomy.auto_merge, "all")
+            self.assertEqual(prof_full.autonomy.require_human_merge_paths, ("migrations/**",))
+            self.assertTrue(prof_full.autonomy.allow_auto_merge_self_repair)
+            self.assertEqual(prof_full.models.worker, "strong-worker")
+            self.assertEqual(prof_full.models.fast, "fast-default")
+
+            p_bad = prof_dir / "bad.toml"
+            p_bad.write_text(
+                f'schema_version = 1\n[project]\nid = "pbad"\n[project.autonomy]\nauto_merge = "always"\n'
+                f'[tracker]\nboard_id = "b3"\ntype = "memory"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_profile(p_bad)
+
+            p_bad_path = prof_dir / "bad_path.toml"
+            p_bad_path.write_text(
+                f'schema_version = 1\n[project]\nid = "pbad2"\n[project.autonomy]\nrequire_human_merge_paths = ["../escape"]\n'
+                f'[tracker]\nboard_id = "b4"\ntype = "memory"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_profile(p_bad_path)
 
             p_dup = prof_dir / "dup_done.toml"
             p_dup.write_text(

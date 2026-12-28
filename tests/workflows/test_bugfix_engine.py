@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from autofixer.core.budgets import BudgetManager
-from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
+from autofixer.core.models import AutonomyPolicy, ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
 from autofixer.core.receipts import ReceiptStore
 from autofixer.llm.executor import NetworkConfig
 from autofixer.llm.providers import FakeProvider, ProviderResult
@@ -141,12 +141,12 @@ class TestBugfixEngine(unittest.TestCase):
                 self.assertIn("model-mid", executor_models)
                 self.assertEqual(review_calls[0], 2)
 
-                # Raw secret in ticket is hard-rejected before any model call
+                # Ticket with token/PII text is NOT rejected or blocked by sanitization
                 secret_task = Task(board_id="b1", key="SUITE-8", version=1, title="Auth broken", description="Authorization: Bearer sk-1234567890abcdef", status="IN PROGRESS")
-                rejected = engine.execute(profile, secret_task)
-                self.assertEqual(rejected.status, "rejected")
+                out_secret = engine.execute(profile, secret_task, work_type="bug", complexity="low", receipt_store=ReceiptStore(root / "suite-sec.json"))
+                self.assertTrue(out_secret.success)
 
-                # Support ticket with PII (phone/email) is sanitized instead of rejected
+                # Support ticket with PII (phone/email) passes through cleanly
                 pii_task = Task(board_id="b1", key="SUITE-8B", version=1, title="Price bug for +7 999 123-45-67", description="Contact user@example.com; price(3) must return 9", status="IN PROGRESS")
                 sanitized_out = engine.execute(profile, pii_task, work_type="bug", complexity="low", receipt_store=ReceiptStore(root / "suite-pii.json"))
                 self.assertTrue(sanitized_out.success)
@@ -344,6 +344,7 @@ class TestBugfixEngine(unittest.TestCase):
                         edit_paths=("src/**/*.py",),
                     ),
                 },
+                autonomy=AutonomyPolicy(skip_intermediate_approvals=False),
                 models=ModelPolicy(
                     low="fast",
                     medium="mid",
@@ -354,6 +355,7 @@ class TestBugfixEngine(unittest.TestCase):
                     max_attempts=2,
                     agentic_executor=True,
                     investigate_first=True,
+                    plan_review=True,
                 ),
             )
             catalog = ModelCatalog(
@@ -465,6 +467,7 @@ class TestBugfixEngine(unittest.TestCase):
                         edit_paths=("src/**/*.py",),
                     ),
                 },
+                autonomy=AutonomyPolicy(skip_intermediate_approvals=False),
                 models=ModelPolicy(
                     low="fast",
                     medium="mid",
@@ -475,6 +478,7 @@ class TestBugfixEngine(unittest.TestCase):
                     max_attempts=2,
                     agentic_executor=True,
                     investigate_first=True,
+                    plan_review=True,
                 ),
             )
             catalog = ModelCatalog(
@@ -600,6 +604,7 @@ class TestBugfixEngine(unittest.TestCase):
                         edit_paths=("src/**/*.py",),
                     ),
                 },
+                autonomy=AutonomyPolicy(skip_intermediate_approvals=False),
                 models=ModelPolicy(
                     low="fast",
                     medium="mid",
@@ -610,6 +615,7 @@ class TestBugfixEngine(unittest.TestCase):
                     max_attempts=2,
                     agentic_executor=True,
                     investigate_first=True,
+                    plan_review=True,
                 ),
             )
             catalog = ModelCatalog(
@@ -762,6 +768,7 @@ class TestBugfixEngine(unittest.TestCase):
                         delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/api", target_branch="main"),
                     ),
                 },
+                autonomy=AutonomyPolicy(skip_intermediate_approvals=False),
                 models=ModelPolicy(
                     low="fast",
                     medium="mid",
@@ -772,6 +779,7 @@ class TestBugfixEngine(unittest.TestCase):
                     max_attempts=1,
                     agentic_executor=True,
                     investigate_first=True,
+                    plan_review=True,
                 ),
             )
             catalog = ModelCatalog(
@@ -1162,6 +1170,7 @@ class TestBugfixEngine(unittest.TestCase):
                     reviewer="strong-reviewer",
                     agentic_executor=True,
                     investigate_first=True,
+                    plan_review=True,
                     max_attempts=2,
                 ),
             )
@@ -1249,9 +1258,9 @@ class TestBugfixEngine(unittest.TestCase):
                             ), 0.01
                         sub2_calls[0] += 1
                         if sub2_calls[0] == 1:
-                            # First try of subtask 2 writes a real-shaped token prefix -> rejected with actionable error, retried inline
+                            # First try of subtask 2 writes a null-byte binary payload -> rejected with ValueError, retried inline
                             (agentic.workspace_dir / "api/tests/test_a.py").write_text(
-                                "import unittest\nfrom src.a import VAL\nTOK = 'sk-1234567890abcdef'\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VAL, 2)\n",
+                                "import unittest\nfrom src.a import VAL\nBAD = '\x00'\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VAL, 2)\n",
                                 encoding="utf-8",
                             )
                         else:
@@ -1512,6 +1521,7 @@ class TestBugfixEngine(unittest.TestCase):
                     reviewer="strong-reviewer",
                     agentic_executor=True,
                     investigate_first=True,
+                    plan_review=True,
                     max_attempts=2,
                 ),
             )
@@ -1689,6 +1699,139 @@ class TestBugfixEngine(unittest.TestCase):
                 self.assertTrue(bool(run_row["started_at"]))
                 self.assertTrue(bool(run_row["finished_at"]))
                 self.assertGreater(float(run_row["duration_seconds"]), 0.0)
+            finally:
+                store.close()
+
+    def test_auto_merge_policies_and_sequential_multi_repo_merge(self):
+        from autofixer.core.models import CrossRepoConfig, DeliveryPolicy, PatchSet
+        from autofixer.vcs.hosting.base import PRStatus
+        from autofixer.vcs.merge import evaluate_auto_merge_eligibility
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api_repo = root / "api"
+            web_repo = root / "web"
+            _init_repo(api_repo, {"src/a.py": "VAL = 1\n", "tests/test_a.py": "import unittest\nfrom src.a import VAL\nclass T(unittest.TestCase):\n    def test_a(self): self.assertGreaterEqual(VAL, 1)\n"})
+            _init_repo(web_repo, {"src/b.py": "VAL = 1\n", "tests/test_b.py": "import unittest\nfrom src.b import VAL\nclass T(unittest.TestCase):\n    def test_b(self): self.assertGreaterEqual(VAL, 1)\n"})
+
+            # 1) Eligibility policy unit checks: off, low_risk, all, require_human_merge_paths
+            base_prof = ProjectProfile(
+                id="am-proj",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(alias="api", path=api_repo, edit_paths=("src/**",), delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api", target_branch="main")),
+                    "web": RepoConfig(alias="web", path=web_repo, edit_paths=("src/**",), delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/web", target_branch="main")),
+                },
+                cross_repo=CrossRepoConfig(merge_order=("api", "web")),
+                autonomy=AutonomyPolicy(auto_merge="off"),
+            )
+            small_patch = PatchSet(files_by_repo={"api": {"src/a.py": "VAL = 2\n"}}, unified_diff="+VAL = 2\n-VAL = 1\n")
+            self.assertFalse(evaluate_auto_merge_eligibility(base_prof, patch=small_patch, work_type="bug", verify_passed=True, review_approved=True, pr_urls={"api": "https://example/pr/1"}).eligible)
+
+            low_prof = ProjectProfile(
+                id="am-low",
+                tracker=base_prof.tracker,
+                repos=base_prof.repos,
+                autonomy=AutonomyPolicy(auto_merge="low_risk", auto_merge_max_files=2, auto_merge_max_lines=10),
+            )
+            self.assertTrue(evaluate_auto_merge_eligibility(low_prof, patch=small_patch, work_type="bug", verify_passed=True, review_approved=True, pr_urls={"api": "https://example/pr/1"}).eligible)
+            self.assertFalse(evaluate_auto_merge_eligibility(low_prof, patch=small_patch, work_type="feature", verify_passed=True, review_approved=True, pr_urls={"api": "https://example/pr/1"}).eligible)
+
+            guarded_prof = ProjectProfile(
+                id="am-guard",
+                tracker=base_prof.tracker,
+                repos=base_prof.repos,
+                autonomy=AutonomyPolicy(auto_merge="all", require_human_merge_paths=("**/a.py",)),
+            )
+            dec_guard = evaluate_auto_merge_eligibility(guarded_prof, patch=small_patch, work_type="feature", verify_passed=True, review_approved=True, pr_urls={"api": "https://example/pr/1"})
+            self.assertFalse(dec_guard.eligible)
+            self.assertIn("api/src/a.py", dec_guard.matched_paths)
+
+            # 2) End-to-end auto_merge="all" executes sequential merge in merge_order and invokes post_merge hook
+            all_prof = ProjectProfile(
+                id="am-all",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api", path=api_repo, base="main",
+                        read_paths=("src/**", "tests/**"), edit_paths=("src/**/*.py",),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                        delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api", target_branch="main"),
+                    ),
+                    "web": RepoConfig(
+                        alias="web", path=web_repo, base="main",
+                        read_paths=("src/**", "tests/**"), edit_paths=("src/**/*.py",),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                        delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/web", target_branch="main"),
+                    ),
+                },
+                cross_repo=CrossRepoConfig(merge_order=("api", "web")),
+                autonomy=AutonomyPolicy(auto_merge="all"),
+                models=ModelPolicy(worker="w1", reviewer="rev1", fast="w1", agentic_executor=True),
+            )
+            catalog = ModelCatalog(
+                tiers={
+                    "w1": TierSpec("w1", "fake", "m-worker"),
+                    "rev1": TierSpec("rev1", "fake", "m-rev"),
+                },
+                network=NetworkConfig(),
+            )
+            merged_order: list[str] = []
+            post_hooks: list[tuple[str, str, str]] = []
+
+            class _FakeHosting:
+                def list_open_prs(self, *, repo_cfg, limit=30):
+                    return []
+
+                def open_draft_pr(self, *, repo_cfg, branch, title, body, sibling_prs=None, merge_order=()):
+                    return f"https://example.org/{repo_cfg.alias}/pull/1"
+
+                def get_pr_status(self, *, repo_cfg, pr_url):
+                    return PRStatus(number=1, state="open", merged=False, mergeable=True, draft=False)
+
+                def merge_pr(self, *, repo_cfg, pr_url):
+                    merged_order.append(repo_cfg.alias)
+                    return {"sha": "abc123"}
+
+            class _AutoMergeRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
+                    body = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = body["context"]
+                    if "approved" in schema["properties"]:
+                        return ProviderResult(reply={"context": ctx, "approved": True, "summary": "LGTM", "findings": []}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                    assert agentic is not None
+                    (agentic.workspace_dir / "api/src/a.py").write_text("VAL = 2\n", encoding="utf-8")
+                    (agentic.workspace_dir / "web/src/b.py").write_text("VAL = 2\n", encoding="utf-8")
+                    return ProviderResult(
+                        reply={"context": ctx, "cause": "VAL was 1", "summary": "Set VAL=2", "edited_files": ["api/src/a.py", "web/src/b.py"], "missing_mcp_capabilities": []},
+                        metadata={}, input_tokens=20, output_tokens=10,
+                    ), 0.01
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                engine = WorkflowEngine(
+                    router=_AutoMergeRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    hosting_factory=lambda _p: _FakeHosting(),
+                    merge_post_hook=lambda pid, tk, prs, actor: (post_hooks.append((pid, tk, actor)) or {"unblocked": []}),
+                )
+                out = engine.execute(
+                    all_prof,
+                    Task(board_id="b1", key="AM-1", version=1, title="Bump VAL", description="Update VAL to 2", status="TO DO"),
+                    work_type="feature",
+                    receipt_store=ReceiptStore(root / "am.json"),
+                )
+                self.assertEqual(out.status, "merged")
+                self.assertTrue(out.success)
+                self.assertEqual(merged_order, ["api", "web"])
+                self.assertEqual(post_hooks, [("am-all", "AM-1", "autofixer:auto_merge")])
+                run_row = store.get_run(out.run_id)
+                self.assertEqual(run_row["status"], "merged")
             finally:
                 store.close()
 

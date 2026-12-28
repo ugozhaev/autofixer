@@ -101,7 +101,7 @@ class TestTriageExplorerAndWorkflows(unittest.TestCase):
                         verify_commands=("python3 -m unittest discover -s tests",),
                     )
                 },
-                autonomy=AutonomyPolicy(approve_features=True),
+                autonomy=AutonomyPolicy(approve_features=True, skip_intermediate_approvals=False),
                 models=ModelPolicy(low="fast", medium="mid", high="strong", reviewer="rev", triage="fast"),
             )
 
@@ -257,12 +257,14 @@ class TestTriageExplorerAndWorkflows(unittest.TestCase):
                 id="billing",
                 tracker=TrackerConfig(board_id="b-bill", type="memory", labels=("billing",)),
                 repos={"api": RepoConfig("api", root / "billing-repo", edit_paths=("src/**",))},
+                autonomy=AutonomyPolicy(approve_features=True, skip_intermediate_approvals=False),
                 models=ModelPolicy(low="fast", medium="mid", high="strong", reviewer="rev", triage="fast"),
             )
             p_auth = ProjectProfile(
                 id="auth",
                 tracker=TrackerConfig(board_id="b-auth", type="memory", labels=("auth",)),
                 repos={"api": RepoConfig("api", root / "auth-repo", edit_paths=("src/**",))},
+                autonomy=AutonomyPolicy(approve_features=True, skip_intermediate_approvals=False),
                 models=ModelPolicy(low="fast", medium="mid", high="strong", reviewer="rev", triage="fast"),
             )
             seen_payloads: list[dict] = []

@@ -583,7 +583,9 @@ def _run_poll_cycle(
             complexity = "low"
             if len(board_profiles) > 1 or profile.tracker.shared_board:
                 decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
-                if decision.needs_confirmation:
+                skip_triage_approval = all(p.autonomy.skip_intermediate_approvals for p in board_profiles)
+                matched_profile = next((p for p in board_profiles if p.id == decision.project_id), None)
+                if decision.needs_confirmation and not (skip_triage_approval and matched_profile is not None):
                     approval_id = f"triage-{bid}-{candidate.key}"
                     store.create_approval(
                         approval_id,
@@ -633,6 +635,34 @@ def _run_poll_cycle(
                 continue
             claimed, lease, _ = claimed_tuple
             try:
+                def _worker_merge_post_hook(
+                    project_id: str, task_key: str, pr_urls: dict[str, str], actor: str
+                ) -> dict[str, Any]:
+                    unblocked: list[str] = []
+                    for dep in store.list_dependencies(status="waiting"):
+                        if dep.get("blocker_key") != task_key and dep.get("blocker_key") != f"self_repair:{project_id}:{task_key}":
+                            continue
+                        b_prof = next((p for p in profiles if p.id == dep["project_id"]), None)
+                        b_adapter = poller.adapters.get(dep["board_id"])
+                        if b_prof is not None and b_adapter is not None:
+                            try:
+                                b_task = b_adapter.get_task(dep["blocked_key"])
+                                safe_transition(
+                                    store,
+                                    b_adapter,
+                                    project_id=b_prof.id,
+                                    board_id=b_prof.tracker.board_id,
+                                    task=b_task,
+                                    task_key=dep["blocked_key"],
+                                    target_column=b_prof.tracker.todo,
+                                    idempotency_key=f"automerge-unblock-{dep['dep_id']}",
+                                )
+                            except Exception:
+                                pass
+                        store.resolve_dependency(dep["dep_id"])
+                        unblocked.append(str(dep["blocked_key"]))
+                    return {"unblocked": unblocked, "actor": actor, "pr_count": len(pr_urls)}
+
                 engine = WorkflowEngine(
                     router=router,
                     runner=_build_runner(profile),
@@ -643,6 +673,7 @@ def _run_poll_cycle(
                     auditor=auditor,
                     hosting_factory=_hosting_factory,
                     self_repair_guard=guard,
+                    merge_post_hook=_worker_merge_post_hook,
                 )
                 lease_key = f"{bid}:{claimed.key}"
 

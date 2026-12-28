@@ -25,6 +25,8 @@ from ..observability.journal import EventJournal
 from ..observability.store import StateStore, extract_chat_message_refs
 from ..runners.base import VerificationRunner
 from ..vcs.hosting.base import OpenPR, collect_open_prs, find_open_pr_file_overlaps, push_branch_for_pr
+from ..vcs.merge import evaluate_auto_merge_eligibility, execute_run_merge_chain
+from ..vcs.patch import validate_edit_path
 from ..vcs.publish import (
     ConflictResolutionSeed,
     PublishResult,
@@ -75,7 +77,7 @@ class WorkflowOutcome:
 
     @property
     def success(self) -> bool:
-        return self.status in ("published", "completed", "report_ready")
+        return self.status in ("published", "merged", "completed", "report_ready")
 
 
 class WorkflowEngine:
@@ -93,6 +95,7 @@ class WorkflowEngine:
         auditor: TicketAuditor | None = None,
         hosting_factory: Callable[[str], Any] | None = None,
         self_repair_guard: Any | None = None,
+        merge_post_hook: Callable[[str, str, dict[str, str], str], dict[str, Any]] | None = None,
     ):
         self.router = router
         self.runner = runner
@@ -105,6 +108,7 @@ class WorkflowEngine:
         self.auditor = auditor
         self.hosting_factory = hosting_factory
         self.self_repair_guard = self_repair_guard
+        self.merge_post_hook = merge_post_hook
 
     def execute(
         self,
@@ -146,6 +150,213 @@ class WorkflowEngine:
                 cost_usd=ledger_cost,
             )
 
+    def _prepare_ticket_context(self, profile: ProjectProfile, task: Task) -> Task:
+        """Merge operator notes into ticket comments; redact only when explicitly enabled in profile."""
+        operator_notes = [
+            f"[Operator note]: {m['content']}"
+            for m in self.store.list_dialog_messages(profile.id, task.key, limit=20)
+            if m.get("role") == "operator" and m.get("mode") in ("note", "note_and_requeue") and m.get("content")
+        ]
+        if profile.autonomy.sanitize_tickets:
+            existing_comments = tuple(redact_text(c) for c in task.comments)
+            merged_comments = existing_comments + tuple(
+                redact_text(note) for note in operator_notes[-10:] if redact_text(note) not in existing_comments
+            )
+            return replace(
+                task,
+                title=redact_text(task.title),
+                description=redact_text(task.description),
+                comments=merged_comments,
+            )
+        existing_comments = tuple(str(c) for c in task.comments)
+        merged_comments = existing_comments + tuple(
+            note for note in operator_notes[-10:] if note not in existing_comments
+        )
+        return replace(task, comments=merged_comments)
+
+    def _load_saved_checkpoint(self, profile: ProjectProfile, task_key: str) -> PatchSet | None:
+        if not hasattr(self.store, "load_patch_checkpoint"):
+            return None
+        saved = self.store.load_patch_checkpoint(profile.id, task_key)
+        if not saved:
+            return None
+        valid_files: dict[str, dict[str, str]] = {}
+        for alias, rel_map in saved.items():
+            repo_cfg = profile.repos.get(alias)
+            if repo_cfg is None:
+                continue
+            for rel, content in rel_map.items():
+                try:
+                    validate_edit_path(repo_cfg, rel)
+                    valid_files.setdefault(alias, {})[rel] = content
+                except ValueError:
+                    continue
+        if not valid_files:
+            return None
+        return PatchSet(files_by_repo=valid_files)
+
+    def _persist_checkpoint(self, profile: ProjectProfile, task_key: str, patch: PatchSet | None) -> None:
+        if patch is not None and patch.files_by_repo and hasattr(self.store, "save_patch_checkpoint"):
+            self.store.save_patch_checkpoint(profile.id, task_key, patch.files_by_repo)
+
+    def _maybe_auto_merge(
+        self,
+        *,
+        profile: ProjectProfile,
+        task: Task,
+        run_id: str,
+        work_type: WorkType,
+        complexity: ComplexityTier,
+        patch: PatchSet,
+        branch: str,
+        commits: dict[str, str],
+        pr_urls: dict[str, str],
+        summary: str,
+        attempt: int,
+        total_tokens: int,
+        total_cost: float,
+        is_backlog: bool,
+    ) -> WorkflowOutcome:
+        """Persist published state and autonomously merge PRs when profile policy and all gates allow."""
+        self.store.upsert_run(
+            run_id=run_id,
+            project_id=profile.id,
+            board_id=task.board_id,
+            task_key=task.key,
+            task_version=task.version,
+            work_type=work_type,
+            complexity=complexity,
+            status="published",
+            branch=branch,
+            repos=commits,
+            pr_urls=pr_urls,
+            diff_text=patch.unified_diff,
+            summary=summary,
+            tokens_used=total_tokens,
+            cost_usd=total_cost,
+            is_backlog=is_backlog,
+        )
+        decision = evaluate_auto_merge_eligibility(
+            profile,
+            patch=patch,
+            work_type=work_type,
+            verify_passed=True,
+            review_approved=True,
+            pr_urls=pr_urls,
+        )
+        if not decision.eligible or self.hosting_factory is None:
+            if profile.autonomy.auto_merge != "off" and pr_urls:
+                self.journal.emit(
+                    run_id,
+                    "auto_merge",
+                    "info",
+                    {"eligible": False, "reason": decision.reason, "matched_paths": list(decision.matched_paths)},
+                    project_id=profile.id,
+                    run_id=run_id,
+                    task_key=task.key,
+                    task_version=task.version,
+                    attempt=attempt,
+                )
+            return WorkflowOutcome(
+                run_id=run_id,
+                status="published",
+                summary=summary,
+                attempts=attempt,
+                branch=branch,
+                commits=commits,
+                pr_urls=pr_urls,
+                tokens_used=total_tokens,
+                cost_usd=total_cost,
+            )
+
+        chain = execute_run_merge_chain(
+            profile,
+            pr_urls=pr_urls,
+            branch=branch,
+            hosting_factory=self.hosting_factory,
+        )
+        if not chain["merged"]:
+            self.journal.emit(
+                run_id,
+                "auto_merge",
+                "rejected",
+                {"blockers": chain["blockers"], "results": chain["results"]},
+                project_id=profile.id,
+                run_id=run_id,
+                task_key=task.key,
+                task_version=task.version,
+                attempt=attempt,
+            )
+            return WorkflowOutcome(
+                run_id=run_id,
+                status="published",
+                summary=summary,
+                attempts=attempt,
+                branch=branch,
+                commits=commits,
+                pr_urls=pr_urls,
+                tokens_used=total_tokens,
+                cost_usd=total_cost,
+            )
+
+        merged_summary = f"[Автосмерджено] {summary}"
+        self.store.upsert_run(
+            run_id=run_id,
+            project_id=profile.id,
+            board_id=task.board_id,
+            task_key=task.key,
+            task_version=task.version,
+            work_type=work_type,
+            complexity=complexity,
+            status="merged",
+            branch=branch,
+            repos=commits,
+            pr_urls=pr_urls,
+            diff_text=patch.unified_diff,
+            summary=merged_summary,
+            tokens_used=total_tokens,
+            cost_usd=total_cost,
+            is_backlog=is_backlog,
+        )
+        post_merge: dict[str, Any] = {}
+        if self.merge_post_hook is not None:
+            try:
+                post_merge = self.merge_post_hook(profile.id, task.key, pr_urls, "autofixer:auto_merge")
+            except Exception as exc:
+                post_merge = {"error": redact_text(str(exc))[:200]}
+        self.journal.emit(
+            str(uuid4()),
+            "pr_merged",
+            "confirmed",
+            {
+                "actor": "autofixer:auto_merge",
+                "auto_merge": profile.autonomy.auto_merge,
+                "order": chain["order"],
+                "results": chain["results"],
+                **({"post_merge": post_merge} if post_merge else {}),
+            },
+            project_id=profile.id,
+            run_id=run_id,
+            task_key=task.key,
+            task_version=task.version,
+            attempt=attempt,
+        )
+        return WorkflowOutcome(
+            run_id=run_id,
+            status="merged",
+            summary=merged_summary,
+            attempts=attempt,
+            branch=branch,
+            commits=commits,
+            pr_urls=pr_urls,
+            tokens_used=total_tokens,
+            cost_usd=total_cost,
+        )
+
+    def _clear_checkpoint(self, profile: ProjectProfile, task_key: str) -> None:
+        if hasattr(self.store, "clear_patch_checkpoint"):
+            self.store.clear_patch_checkpoint(profile.id, task_key)
+
     def _execute_run(
         self,
         *,
@@ -173,34 +384,7 @@ class WorkflowEngine:
             is_backlog=is_backlog,
         )
 
-        # Hard-reject raw secrets/credentials; automatically redact PII (phones/emails) before touching any LLM provider
-        if contains_secrets(task.title) or contains_secrets(task.description):
-            self.journal.emit(
-                run_id, "intake_sanitize", "rejected", {"reason": "sensitive_content"},
-                project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
-            )
-            self.store.upsert_run(
-                run_id=run_id, project_id=profile.id, board_id=task.board_id,
-                task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
-                status="rejected", summary="Task rejected due to raw secrets or credentials in ticket content",
-            )
-            return WorkflowOutcome(run_id=run_id, status="rejected", summary="Task contains raw secrets or credentials")
-
-        operator_notes = [
-            f"[Operator note]: {m['content']}"
-            for m in self.store.list_dialog_messages(profile.id, task.key, limit=20)
-            if m.get("role") == "operator" and m.get("mode") in ("note", "note_and_requeue") and m.get("content")
-        ]
-        existing_comments = tuple(redact_text(c) for c in task.comments)
-        merged_comments = existing_comments + tuple(
-            note for note in operator_notes[-10:] if note not in existing_comments
-        )
-        task = replace(
-            task,
-            title=redact_text(task.title),
-            description=redact_text(task.description),
-            comments=merged_comments,
-        )
+        task = self._prepare_ticket_context(profile, task)
         self.store.upsert_run(
             run_id=run_id,
             project_id=profile.id,
@@ -797,7 +981,10 @@ class WorkflowEngine:
                             else complexity
                         )
 
+                    skip_approvals = profile.autonomy.skip_intermediate_approvals
                     run_audit = self.auditor is not None and profile.backlog.audit_required and not audit_approved
+                    if run_audit and profile.models.agentic_executor and not profile.models.investigate_first and skip_approvals:
+                        run_audit = False
                     if run_audit and profile.models.agentic_executor and not is_backlog:
                         from ..vcs.git_audit import collect_git_evidence
                         git_pre = collect_git_evidence(profile, task, ws.bases)
@@ -852,7 +1039,7 @@ class WorkflowEngine:
                                 run_id=run_id, status=v.status, summary=summary,
                                 tokens_used=total_tokens, cost_usd=total_cost,
                             )
-                        if v.status == "needs_approval":
+                        if v.status == "needs_approval" and not skip_approvals:
                             approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/audit_confirm"))
                             self.store.create_approval(
                                 approval_id,
@@ -885,7 +1072,7 @@ class WorkflowEngine:
 
                     explored_qpaths = [f"{a}/{rel}" for a, fs in files_by_repo.items() for rel in fs]
                     risk_hits = find_risk_paths(profile, explored_qpaths)
-                    if risk_hits and not risk_approved and work_type != "research":
+                    if risk_hits and not risk_approved and not skip_approvals and work_type != "research":
                         approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/risk_path"))
                         summary = f"Sensitive paths require approval: {', '.join(risk_hits)}"
                         self.store.create_approval(
@@ -938,8 +1125,8 @@ class WorkflowEngine:
                             attempts=1, tokens_used=total_tokens, cost_usd=total_cost,
                         )
 
-                    # Feature workflow pauses for human approval after generating plan unless already approved.
-                    if work_type == "feature" and profile.autonomy.approve_features and approved_plan is None:
+                    # Feature workflow pauses for human approval only when intermediate approvals are enabled.
+                    if work_type == "feature" and profile.autonomy.approve_features and not skip_approvals and approved_plan is None:
                         analysis, plan, tok, cost = self.stages.generate_plan(
                             profile=profile, run_id=run_id, task=task, files_by_repo=files_by_repo,
                             complexity=complexity, attempt=1,
@@ -975,7 +1162,7 @@ class WorkflowEngine:
                         )
 
                     max_attempts = profile.models.max_attempts
-                    last_agentic_patch: PatchSet | None = None
+                    last_agentic_patch: PatchSet | None = self._load_saved_checkpoint(profile, task.key) if profile.models.agentic_executor else None
                     phase1_investigation: dict[str, Any] | None = None
                     if profile.models.agentic_executor and profile.models.investigate_first:
                         try:
@@ -1109,8 +1296,8 @@ class WorkflowEngine:
                                 if s.get("status") not in ("merged",)
                             ]
 
-                            # Independent pre-edit plan review (with at most 1 bounded revision cycle).
-                            for plan_rev_round in range(2):
+                            # Opt-in independent pre-edit plan review (with at most 1 bounded revision cycle).
+                            for plan_rev_round in (range(2) if profile.models.plan_review else ()):
                                 try:
                                     plan_verdict = self.reviewer.review_plan(
                                         profile=profile,
@@ -1156,7 +1343,7 @@ class WorkflowEngine:
                                     attempt=plan_rev_round + 1,
                                 )
 
-                                if plan_verdict.verdict == "rejected_policy" and not plan_policy_approved:
+                                if plan_verdict.verdict == "rejected_policy" and not plan_policy_approved and not skip_approvals:
                                     approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/plan_review_rejected"))
                                     summary = plan_verdict.summary or "План отклонён проверкой политики/безопасности до правки кода."
                                     self.store.create_approval(
@@ -1253,7 +1440,7 @@ class WorkflowEngine:
                                     phase1_investigation["plan_review_notes"] = list(plan_verdict.findings)
                                 break
                             # Deterministic file-overlap gate against open external PRs before Phase 2 edits.
-                            if open_prs and not open_pr_approved and isinstance(phase1_investigation, dict):
+                            if open_prs and not open_pr_approved and not skip_approvals and isinstance(phase1_investigation, dict):
                                 target_by_repo: dict[str, list[str]] = {}
                                 for qpath in phase1_investigation.get("target_files") or []:
                                     raw_qp = str(qpath).strip().lstrip("/")
@@ -1423,10 +1610,12 @@ class WorkflowEngine:
                                                 total_tokens += tok_c
                                                 total_cost += cost_c
                                                 last_agentic_patch = step_patch
+                                                self._persist_checkpoint(profile, task.key, step_patch)
                                                 completed_subtask_idx = sidx + 1
                                                 break
                                             except PartialAgenticEditError as sub_exc:
                                                 last_agentic_patch = sub_exc.patch
+                                                self._persist_checkpoint(profile, task.key, sub_exc.patch)
                                                 raise
                                             except MissingMcpCapabilitiesError:
                                                 raise
@@ -1467,6 +1656,7 @@ class WorkflowEngine:
                                     total_cost += cost_c
                             except PartialAgenticEditError as exc:
                                 last_agentic_patch = exc.patch
+                                self._persist_checkpoint(profile, task.key, exc.patch)
                                 partial_files = sorted(f"{r}/{p}" for r, m in exc.patch.files_by_repo.items() for p in m)
                                 history.append({
                                     "attempt": attempt,
@@ -1543,6 +1733,7 @@ class WorkflowEngine:
                                 )
                                 continue
                             changed_qpaths = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
+                            self._persist_checkpoint(profile, task.key, patch)
                             self.journal.emit(
                                 run_id, "edit", "confirmed",
                                 {
@@ -1554,7 +1745,7 @@ class WorkflowEngine:
                                 project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                             )
                             agent_risk_hits = find_risk_paths(profile, changed_qpaths)
-                            if agent_risk_hits and not risk_approved:
+                            if agent_risk_hits and not risk_approved and not skip_approvals:
                                 approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/risk_path"))
                                 summary = f"Sensitive paths require approval: {', '.join(agent_risk_hits)}"
                                 self.store.create_approval(
@@ -1742,7 +1933,7 @@ class WorkflowEngine:
                             continue
 
                         # Deterministic file-overlap gate against open external PRs before publishing.
-                        if open_prs and not open_pr_approved:
+                        if open_prs and not open_pr_approved and not skip_approvals:
                             patch_by_repo = {
                                 alias: sorted(files.keys())
                                 for alias, files in patch.files_by_repo.items()
@@ -1917,23 +2108,22 @@ class WorkflowEngine:
                             file_count=changed_count,
                             pr_urls=pr_urls,
                         )
-                        self.store.upsert_run(
-                            run_id=run_id, project_id=profile.id, board_id=task.board_id,
-                            task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
-                            status="published", branch=pub.branch, repos=pub.commits, pr_urls=pr_urls,
-                            diff_text=patch.unified_diff, summary=summary,
-                            tokens_used=total_tokens, cost_usd=total_cost,
-                        )
-                        return WorkflowOutcome(
+                        self._clear_checkpoint(profile, task.key)
+                        return self._maybe_auto_merge(
+                            profile=profile,
+                            task=task,
                             run_id=run_id,
-                            status="published",
-                            summary=summary,
-                            attempts=attempt,
+                            work_type=work_type,
+                            complexity=complexity,
+                            patch=patch,
                             branch=pub.branch,
                             commits=pub.commits,
                             pr_urls=pr_urls,
-                            tokens_used=total_tokens,
-                            cost_usd=total_cost,
+                            summary=summary,
+                            attempt=attempt,
+                            total_tokens=total_tokens,
+                            total_cost=total_cost,
+                            is_backlog=is_backlog,
                         )
 
             fail_summary = f"Failed after {max_attempts} attempt(s)"

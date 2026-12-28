@@ -109,6 +109,7 @@ export default class AutofixerPanel extends View {
     // Project detail state
     this.selectedProjectId = null;
     this.projectDetail = null;
+    this.modelsData = null;
     this.sprintState = null;
 
     // Statistics tab state
@@ -359,14 +360,16 @@ export default class AutofixerPanel extends View {
         this.api("/api/v1/status"),
         this.api("/api/v1/projects"),
         this.api(this.buildTasksQuery()),
+        this.api("/api/v1/models").catch(() => null),
       ];
       if (this.activeTab === "costs") reqs.push(this.api(this.buildCostsQuery()));
-      const [status, projData, tasksData, costsData] = await Promise.all(reqs);
+      const [status, projData, tasksData, modelsData, costsData] = await Promise.all(reqs);
       this.status = status;
       this.projects = projData.projects || [];
       this.tasks = tasksData.tasks || [];
       this.statusCounts = tasksData.status_counts || this.statusCounts;
       this.archivedDoneCount = Number(tasksData.archived_done_count ?? 0);
+      if (modelsData) this.modelsData = modelsData;
       if (costsData) this.costsData = costsData;
 
       if (this.activeTab === "tasks" && this.selectedTaskRef) {
@@ -3546,6 +3549,19 @@ export default class AutofixerPanel extends View {
                 .gap(5)
                 .child(div().size(7).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
                 .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().tooltip(p.id).child(p.id))
+                .when(p.auto_merge === "all" || p.auto_merge === "low_risk", (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .px(4)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .text_size(9)
+                      .text_color(t.done)
+                      .child(p.auto_merge === "all" ? "авто-мердж" : "авто-мердж: простой")
+                  )
+                )
                 .when(Boolean(p.limits_overridden), (el) =>
                   el.child(div().flex_none().px(4).py(1).rounded(4).bg(t.background).text_size(9).text_color(t.working).child("custom"))
                 )
@@ -3715,6 +3731,19 @@ export default class AutofixerPanel extends View {
                   .gap(6)
                   .child(div().size(8).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
                   .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(p.id))
+                  .when(p.auto_merge === "all" || p.auto_merge === "low_risk", (b) =>
+                    b.child(
+                      div()
+                        .flex_none()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.background)
+                        .text_size(9.5)
+                        .text_color(t.done)
+                        .child(p.auto_merge === "all" ? "авто-мердж: всё" : "авто-мердж: простой")
+                    )
+                  )
                   .when(Boolean(p.limits_overridden), (b) =>
                     b.child(div().flex_none().px(5).py(1).rounded(4).bg(t.background).text_size(9.5).text_color(t.working).child("лимиты изменены"))
                   )
@@ -3749,6 +3778,67 @@ export default class AutofixerPanel extends View {
                   .text_color(t.muted)
                   .child(`Токены за день: ${usedTok} / ${limTok} · На задачу: ${taskLimTok}`)
               )
+              .when(Array.isArray(this.modelsData?.tiers) && this.modelsData.tiers.length > 0, (b) => {
+                const tiers = this.modelsData.tiers;
+                const eff = this.modelsData.projects?.[p.id] || p.models || {};
+                const curWorker = String(eff.worker || "");
+                const hasOv = Boolean(eff.override && Object.keys(eff.override).length);
+                return b.child(
+                  v_flex()
+                    .w_full()
+                    .min_w(0)
+                    .gap(4)
+                    .pt(4)
+                    .child(
+                      div()
+                        .text_size(10.5)
+                        .text_color(t.dim)
+                        .child(`Модели: worker=${curWorker || "-"} · reviewer=${eff.reviewer || "-"}`)
+                    )
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(4)
+                        .children(
+                          tiers.slice(0, 8).map((tr) =>
+                            this.renderBtn(
+                              t,
+                              `af-pm-${p.id}-${tr.name}`,
+                              tr.name,
+                              (_ev, clickCx) =>
+                                this.triggerAction(
+                                  clickCx,
+                                  `/api/v1/projects/${encodeURIComponent(p.id)}/models`,
+                                  { worker: tr.name }
+                                ),
+                              {
+                                primary: curWorker === tr.name,
+                                compact: true,
+                                tooltip: `Назначить worker=${tr.name} (${tr.model}) для ${p.id}`,
+                              }
+                            )
+                          )
+                        )
+                        .when(hasOv, (r) =>
+                          r.child(
+                            this.renderBtn(
+                              t,
+                              `af-pm-reset-${p.id}`,
+                              "Сброс",
+                              (_ev, clickCx) =>
+                                this.triggerAction(
+                                  clickCx,
+                                  `/api/v1/projects/${encodeURIComponent(p.id)}/models`,
+                                  { reset: true }
+                                ),
+                              { compact: true, tooltip: "Сбросить переопределение модели проекта" }
+                            )
+                          )
+                        )
+                    )
+                );
+              })
           )
           .when(Array.isArray(p.services) && p.services.length > 0, (b) =>
             b.child(

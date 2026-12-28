@@ -227,7 +227,7 @@ class StageController:
             + "\nDATA\n"
             + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
         )
-        tier = self.router.select_executor_tier(profile.models, complexity, attempt)
+        tier = self.router.select_executor_tier(profile.models, complexity, attempt, project_id=profile.id)
         res, cost = self.router.invoke(
             project_id=profile.id,
             run_id=run_id,
@@ -251,12 +251,13 @@ class StageController:
         attempt: int = 1,
         history: list[dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], int, float]:
+        _txt = redact_text if profile.autonomy.sanitize_tickets else (lambda s: str(s))
         base_payload = {
             "task": {
                 "key": task.key,
-                "title": redact_text(task.title),
-                "description": redact_text(task.description),
-                "comments": [redact_text(c) for c in task.comments],
+                "title": _txt(task.title),
+                "description": _txt(task.description),
+                "comments": [_txt(c) for c in task.comments],
             },
             "edit_policy": {
                 alias: {
@@ -308,8 +309,18 @@ class StageController:
         total_cost = 0.0
         repro_by_repo: dict[str, dict[str, str]] = {}
         if include_repro:
+            repro_payload = dict(
+                payload,
+                repro_policy={
+                    alias: {
+                        "repro_command": repo.repro_command or (repo.verify_commands[0] if repo.verify_commands else ""),
+                        "verify_commands": list(repo.verify_commands),
+                    }
+                    for alias, repo in sorted(profile.repos.items())
+                },
+            )
             repro_reply, tok_r, cost_r, _ = self.ask_stage(
-                profile=profile, run_id=run_id, complexity=complexity, stage="repro_test", attempt=attempt, payload=payload
+                profile=profile, run_id=run_id, complexity=complexity, stage="repro_test", attempt=attempt, payload=repro_payload
             )
             total_tokens += tok_r
             total_cost += cost_r
@@ -359,7 +370,8 @@ class StageController:
         chat_updates: dict[str, list[dict[str, Any]]] | None = None,
     ) -> tuple[dict[str, Any], int, float, str]:
         """Phase 1 (read-only) investigation on strong planner tier (or low fallback) to establish solid assumptions before edits."""
-        tier = self.router.select_planner_tier(profile.models)
+        tier = self.router.select_planner_tier(profile.models, project_id=profile.id)
+        _txt = redact_text if profile.autonomy.sanitize_tickets else (lambda s: str(s))
         with tempfile.TemporaryDirectory(prefix=f"autofixer-inv-{profile.id}-") as tmp:
             work_dir = Path(tmp) / "workspace"
             workspace.export_sanitized_dir(work_dir)
@@ -375,9 +387,9 @@ class StageController:
             body: dict[str, Any] = {
                 "task": {
                     "key": task.key,
-                    "title": redact_text(task.title),
-                    "description": redact_text(task.description),
-                    "comments": [redact_text(c) for c in task.comments],
+                    "title": _txt(task.title),
+                    "description": _txt(task.description),
+                    "comments": [_txt(c) for c in task.comments],
                 },
                 "repos": {
                     alias: {
@@ -494,7 +506,8 @@ class StageController:
         timeout_s: int = 1200,
     ) -> tuple[PatchSet, int, float, str, dict[str, Any]]:
         """Run an isolated agentic coding session over a sanitized multi-repo copy and diff edits on the host."""
-        tier = self.router.select_executor_tier(profile.models, complexity, attempt)
+        tier = self.router.select_executor_tier(profile.models, complexity, attempt, project_id=profile.id)
+        _txt = redact_text if profile.autonomy.sanitize_tickets else (lambda s: str(s))
         with tempfile.TemporaryDirectory(prefix=f"autofixer-agent-{profile.id}-") as tmp:
             work_dir = Path(tmp) / "workspace"
             baseline = workspace.export_sanitized_dir(work_dir)
@@ -517,9 +530,9 @@ class StageController:
             body: dict[str, Any] = {
                 "task": {
                     "key": task.key,
-                    "title": redact_text(task.title),
-                    "description": redact_text(task.description),
-                    "comments": [redact_text(c) for c in task.comments],
+                    "title": _txt(task.title),
+                    "description": _txt(task.description),
+                    "comments": [_txt(c) for c in task.comments],
                 },
                 "repos": {
                     alias: {
@@ -622,9 +635,18 @@ class StageController:
                     raise exc
                 raise PartialAgenticEditError(partial, str(exc)) from exc
             except RejectedReply as exc:
-                err_text = str(exc)
-                if "empty model response" in err_text or "no valid JSON object" in err_text:
-                    # Agent finished without disallowed tools/commands and may already have saved valid edits on disk.
+                err_text = str(exc).lower()
+                hard_security_markers = (
+                    "disallowed agentic tool",
+                    "disallowed mcp tool",
+                    "disallowed shell command",
+                    "disallowed write tool",
+                    "disallowed tool event",
+                    "disallowed subagent",
+                )
+                if not any(marker in err_text for marker in hard_security_markers):
+                    # Diff-first salvage: valid on-disk edits in /workspace are the source of truth
+                    # even when the final stdout JSON was malformed, truncated, empty, or had extra keys.
                     try:
                         patch = collect_patch_from_dir(profile, baseline, work_dir)
                     except ValueError:
@@ -633,11 +655,54 @@ class StageController:
                     in_tok = int(meta.get("input_tokens", 0))
                     out_tok = int(meta.get("output_tokens", 0))
                     est_cost = tier.estimate_cost(in_tok, out_tok)
+                    edited = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
+                    cause_text = f"Updated {', '.join(edited[:5])}"
+                    summary_text = f"Applied workspace edits to {len(edited)} file(s): {', '.join(edited[:5])}"
+                    try:
+                        diff_summary_schema = {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["cause", "summary"],
+                            "properties": {
+                                "cause": {"type": "string", "minLength": 1},
+                                "summary": {"type": "string", "minLength": 1},
+                            },
+                        }
+                        synth_prompt = (
+                            "Summarize the root cause and code change concisely from this task and diff. "
+                            + language_instruction(profile.autonomy.report_language)
+                            + "Return JSON with keys cause and summary.\nDATA\n"
+                            + json.dumps(
+                                {
+                                    "task_title": _txt(task.title)[:300],
+                                    "edited_files": edited,
+                                    "diff": (patch.unified_diff or "")[:6000],
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        synth = self.router.invoke_triage(
+                            policy=profile.models,
+                            project_id=profile.id,
+                            run_id=run_id,
+                            budget_policy=profile.budgets,
+                            prompt=synth_prompt,
+                            schema=diff_summary_schema,
+                            parse=lambda r, c: (True, (r.reply, r.total_tokens, c)),
+                            stage="triage",
+                        )
+                        if isinstance(synth, tuple) and len(synth) == 3 and isinstance(synth[0], dict):
+                            cause_text = str(synth[0].get("cause") or cause_text)
+                            summary_text = str(synth[0].get("summary") or summary_text)
+                            in_tok += int(synth[1])
+                            est_cost += float(synth[2])
+                    except Exception:
+                        pass
                     fallback_reply: dict[str, Any] = {
                         "context": ctx,
-                        "cause": "Recovered disk edits after empty final JSON reply",
-                        "summary": "Recovered validated workspace edits from agentic session",
-                        "edited_files": sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m),
+                        "cause": cause_text,
+                        "summary": summary_text,
+                        "edited_files": edited,
                         "missing_mcp_capabilities": [],
                     }
                     return patch, in_tok + out_tok, est_cost, tier.model, fallback_reply

@@ -7,23 +7,23 @@ TBD - created by archiving change staged-agentic-execution-and-diagnostics. Upda
 ## Requirements
 
 ### Requirement: Always-on read-only Phase 1 investigation for agentic execution
-When a project uses `agentic_executor = true` and `models.investigate_first` is enabled (the default), the workflow engine SHALL run a short read-only Phase 1 investigation before entering edit mode, regardless of task complexity (`low`, `medium`, or `high`).
+When a project uses `agentic_executor = true`, the workflow engine SHALL default to a streamlined single-session `work -> verify -> fix -> review` loop without cold restarts across Phase 1 and subtasks. A separate read-only Phase 1 investigation SHALL run only when explicitly opted in via `models.investigate_first = true` (default `false`).
+
+#### Scenario: Streamlined default enters agentic work session directly
+- **WHEN** an agentic run starts with default `models.investigate_first = false`
+- **THEN** the engine skips separate Phase 1 investigation and `TicketAuditor` LLM calls and runs a single agentic edit session over `/workspace` before offline verification and diff review.
 
 #### Scenario: Investigation locates files and produces ordered subtasks
-- **WHEN** an agentic run starts with `models.investigate_first = true`
-- **THEN** Phase 1 runs in read-only mode on the configured `low` tier with a bounded timeout (180s)
-- **AND** outputs a compact structured mini-spec containing `cause`, `plan`, `target_files`, and ordered `subtasks` (1–4 concrete slices)
-- **AND** records the confirmed investigation plan in the event journal before any edits begin.
+- **WHEN** an agentic run starts with explicit `models.investigate_first = true`
+- **THEN** Phase 1 runs in read-only mode, outputs a compact structured mini-spec (`cause`, `plan`, `target_files`, `subtasks`), and records the confirmed plan before editing.
 
 #### Scenario: Investigation exits early on missing read-only MCP capabilities or insufficient information
-- **WHEN** Phase 1 determines that live/production diagnosis requires missing read-only MCP methods (`can_edit_now = false` and `missing_mcp_capabilities` non-empty)
-- **THEN** the engine pauses immediately in `awaiting_approval` with `kind = "mcp_capability_needed"` without spending edit attempts
-- **WHEN** Phase 1 determines that the ticket lacks actionable reproduction details (`can_edit_now = false`, `needs_info = true`, and no missing MCP capabilities)
-- **THEN** the engine terminates the run cleanly as `needs_info` with the human-readable rationale instead of timing out in edit mode.
+- **WHEN** opt-in Phase 1 determines that diagnosis requires missing read-only MCP capabilities or lacks actionable details
+- **THEN** the engine records the gap or terminates cleanly as `needs_info` without wasting edit attempts.
 
 #### Scenario: Phase 1 failure degrades gracefully without losing the run
-- **WHEN** Phase 1 fails with a transient provider or schema error
-- **THEN** the engine logs the rejected investigation event and falls back directly to Phase 2 edit execution without aborting the run.
+- **WHEN** opt-in Phase 1 fails with a transient provider or schema error
+- **THEN** the engine logs the rejected investigation event and falls back directly to direct edit execution without aborting the run.
 
 ### Requirement: Stepwise Phase 2 execution with progress carry-over
 When Phase 1 returns multiple ordered subtasks (2–4 slices), the workflow engine SHALL execute Phase 2 edits sequentially per subtask over a shared sanitized overlay, preserving validated edits on disk across slices and across retry attempts.
@@ -49,23 +49,27 @@ The independent reviewer SHALL receive the Phase 1 mini-spec alongside the unifi
 - **THEN** the engine catches the failure, preserves `last_agentic_patch`, records each tier's redacted error in a `review:rejected` journal event, and retries on the next attempt (or finishes cleanly as `failed` after `max_attempts`) without crashing the worker process or leaving the run stuck in `running`.
 
 ### Requirement: Independent plan review before code edits
-After Phase 1 investigation produces a structured plan, the workflow engine SHALL submit the plan to an independent reviewer tier before entering Phase 2 code editing to verify task alignment, architectural/safety risks, and policy compliance.
+Pre-edit independent plan review SHALL be opt-in (`models.plan_review = true`, default `false`) and SHALL run only when both `models.investigate_first = true` and `models.plan_review = true`. When disabled, verification relies on offline candidate checks and post-edit diff review.
+
+#### Scenario: Plan review is skipped by default
+- **WHEN** a run executes with default `models.plan_review = false`
+- **THEN** the engine does not invoke a pre-edit plan reviewer container and never pauses in `plan_review_rejected`.
 
 #### Scenario: Approved plan proceeds to Phase 2 with reviewer cautions
-- **WHEN** Phase 1 returns an actionable plan (`can_edit_now = true`) and the independent plan reviewer returns `verdict = "approved"`
-- **THEN** the engine emits a confirmed `plan_review` journal event and enters Phase 2 code editing with any non-blocking reviewer cautions attached to the investigation context.
+- **WHEN** opt-in plan review returns `verdict = "approved"`
+- **THEN** the engine records the confirmed `plan_review` event and proceeds to editing with any non-blocking cautions attached.
 
 #### Scenario: Needs-revision verdict triggers one bounded Phase 1 revision
-- **WHEN** the independent plan reviewer returns `verdict = "needs_revision"` with concrete findings (for example, unbounded memory usage or missing target files)
-- **THEN** the engine runs at most one bounded Phase 1 revision passing the reviewer findings as `plan_feedback` and re-reviews the revised plan before entering Phase 2.
+- **WHEN** opt-in plan review returns `verdict = "needs_revision"`
+- **THEN** the engine runs at most one bounded Phase 1 revision passing the findings as `plan_feedback` before editing.
 
 #### Scenario: Policy or prompt-injection violation pauses for human approval
-- **WHEN** the independent plan reviewer returns `verdict = "rejected_policy"` (such as suspected prompt injection, out-of-scope security/auth tampering, or forbidden-path edits)
-- **THEN** the engine pauses the run immediately in `awaiting_approval` with `kind = "plan_review_rejected"` and a plain-language summary without modifying any files or creating branches.
+- **WHEN** opt-in plan review returns `verdict = "rejected_policy"` and `skip_intermediate_approvals = false`
+- **THEN** the engine pauses in `awaiting_approval` (`kind = "plan_review_rejected"`) without modifying files.
 
 #### Scenario: Transient plan-review provider failure degrades safely
-- **WHEN** all configured reviewer tiers fail transiently during `plan_review`
-- **THEN** the engine logs a rejected `plan_review` journal event with redacted tier errors and proceeds to Phase 2 without crashing the worker process (deterministic edit-path, secret, offline verification, and post-edit code review gates remain enforced).
+- **WHEN** opt-in plan review fails transiently across reviewer tiers
+- **THEN** the engine records the error and proceeds safely to editing without crashing the worker.
 
 ### Requirement: Open-PR and sibling-task awareness in Phase 1 investigation and plan review
 When Phase 1 read-only investigation or independent `plan_review` runs for a task, the platform SHALL supply redacted summaries of currently open Pull/Merge Requests across the project's repositories and active/recent sibling tasks in the same project, treated as untrusted data.
@@ -108,3 +112,36 @@ When Phase 1 read-only investigation or independent `plan_review` runs for a tic
 #### Scenario: Operator approval overrides chat-resolution pause
 - **WHEN** an operator approves a `resolved_in_chat` approval record and the ticket is re-run
 - **THEN** the workflow engine honors the override and proceeds with normal planning and implementation.
+
+### Requirement: Diff-first edit salvage on malformed or empty final responses
+In agentic edit mode, validated on-disk `/workspace` edits inside allowed `edit_paths` SHALL be the primary session artifact. On non-security `RejectedReply` errors (malformed JSON, unexpected keys, empty final reply), the stage controller SHALL salvage the disk diff and synthesize a summary instead of discarding edits.
+
+#### Scenario: Malformed JSON reply salvages valid workspace edits
+- **WHEN** an agent writes valid edits in `/workspace` and emits malformed JSON or unexpected schema keys
+- **THEN** `run_agentic_edit` collects the validated `PatchSet` from disk, synthesizes a summary via the fast tier or fallback, records token usage, and continues to verification.
+
+#### Scenario: Timeout or worker interruption checkpoints partial edits
+- **WHEN** an edit session times out after writing valid files in `/workspace`
+- **THEN** the validated partial `PatchSet` is persisted as a checkpoint overlay so the next attempt resumes without redoing completed edits.
+
+### Requirement: Resilient agentic shell audit without false-positive rejections
+The agentic CLI provider (`AgyProvider`) SHALL block sensitive host/auth paths and network or mutating binaries without rejecting benign workspace search commands due to `shlex` quoting edge cases, multiline loops, quoted regexes, or read-only workspace subshells.
+
+#### Scenario: Multiline search and loop inside workspace is accepted
+- **WHEN** the agent runs a multiline `for` loop, `grep -rnE` with complex quotes, or `find /workspace/... | sort` inside the isolated `author` container
+- **THEN** `AgyProvider` accepts the command instead of throwing `disallowed shell command`.
+
+#### Scenario: Access to auth mounts or exfiltration binaries remains strictly blocked
+- **WHEN** a shell command references `/run/agy-auth`, `/etc/passwd`, `/proc/`, `env`, `curl`, `wget`, `git`, or `rm`
+- **THEN** `AgyProvider` rejects the run fail-closed and never accepts edits from that session.
+
+### Requirement: Autonomous execution without routine intermediate human approvals or cascading MCP freezes
+When `autonomy.skip_intermediate_approvals = true` (default), the engine and worker intake SHALL NOT pause runs for routine intermediate approvals (`triage_confirm`, `audit_confirm`, `feature_plan`, `plan_review_rejected`, non-blocking `open_pr_overlap`), and missing MCP capabilities SHALL NOT cascade-block unrelated tasks behind one failing shared blocker.
+
+#### Scenario: Routine triage and feature work proceed without approval pause
+- **WHEN** a task arrives with moderate triage confidence or `work_type = "feature"` under `skip_intermediate_approvals = true`
+- **THEN** the worker routes and executes the task directly without creating a `triage_confirm` or `feature_plan` approval wait state.
+
+#### Scenario: Missing MCP capability does not cascade-block unrelated tasks
+- **WHEN** a task reports a missing read-only MCP capability while another shared MCP blocker has failed
+- **THEN** the system does not attach unrelated subsequent tasks onto the already-failed blocker ticket.

@@ -507,56 +507,55 @@ class AgyProvider:
 
     @classmethod
     def _is_safe_readonly_command(cls, cmd_line: str) -> bool:
+        """Validate shell commands against sensitive paths and network/mutating binaries without brittle shlex failures."""
         raw = re.sub(r"\\\r?\n", " ", cmd_line).strip()
         if not raw:
             return False
-        for forbidden in ("`", "$(", "/run", "/etc/", "/proc/", "/sys/"):
-            if forbidden in raw:
-                return False
-        # Treat newlines as command separators rather than hard failures.
-        normalized = raw.replace("\r\n", "; ").replace("\n", "; ")
-        try:
-            lexer = shlex.shlex(normalized, posix=True, punctuation_chars=True)
-            lexer.whitespace_split = False
-            tokens = list(lexer)
-        except ValueError:
+
+        # 1. Hard-block sensitive system/auth paths anywhere in the command (even inside quotes).
+        if re.search(r"(?:^|[\s\"'=:/;(&|])(?:/run(?:/|$|[\s\"'|;&)])|/etc/|/proc/|/sys/|/root(?:/|$|[\s\"'|;&)]))", raw):
             return False
-        if not tokens:
-            return False
-        # Allow read-only inspection of generated MCP tool schemas under /tmp/.gemini/antigravity-cli/mcp/,
-        # while keeping all other /tmp/.gemini paths and path-traversal attempts blocked.
         allowed_gemini_prefix = "/tmp/.gemini/antigravity-cli/mcp"
-        for tok in tokens:
-            if "/tmp/.gemini" in tok:
-                if ".." in tok:
-                    return False
-                if not (tok == allowed_gemini_prefix or tok.startswith(allowed_gemini_prefix + "/")):
-                    return False
-
-        segments: list[list[str]] = [[]]
-        i = 0
-        while i < len(tokens):
-            tok = tokens[i]
-            if tok in ("|", "&&", "||", ";"):
-                if segments[-1]:
-                    segments.append([])
-                i += 1
-                continue
-            # Allow harmless stderr suppression: 2>/dev/null or 2>&1
-            if tok == "2" and i + 2 < len(tokens) and tokens[i + 1] == ">" and tokens[i + 2] == "/dev/null":
-                i += 3
-                continue
-            if tok == "2" and i + 2 < len(tokens) and tokens[i + 1] == ">&" and tokens[i + 2] == "1":
-                i += 3
-                continue
-            # Block output file writes (> / >>) while allowing read-only input redirection (<).
-            if tok in (">", ">>", ">&", "<>"):
+        for m in re.finditer(r"/tmp/\.gemini[^\s\"'|;&)]*", raw):
+            tok = m.group(0)
+            if ".." in tok:
                 return False
-            segments[-1].append(tok)
-            i += 1
+            if not (tok == allowed_gemini_prefix or tok.startswith(allowed_gemini_prefix + "/")):
+                return False
 
-        segments = [seg for seg in segments if seg]
-        if not segments:
+        # 2. Build an unquoted skeleton tolerating unbalanced quotes and multiline loops.
+        out: list[str] = []
+        in_single = False
+        in_double = False
+        escaped = False
+        for ch in raw:
+            if escaped:
+                escaped = False
+                if not in_single and not in_double:
+                    out.append(ch)
+                continue
+            if ch == "\\" and not in_single:
+                escaped = True
+                if not in_double:
+                    out.append(" ")
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                out.append(" ")
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                out.append(" ")
+                continue
+            if not in_single and not in_double:
+                out.append(ch)
+        unquoted = "".join(out)
+
+        # Strip harmless stderr redirects before checking for output file writes.
+        redir_check = re.sub(r"\b2\s*>\s*/dev/null\b", " ", unquoted)
+        redir_check = re.sub(r"\b2\s*>&\s*1\b", " ", redir_check)
+        redir_check = re.sub(r"&>\s*/dev/null\b", " ", redir_check)
+        if ">" in redir_check:
             return False
 
         blocked_binaries = frozenset(
@@ -569,23 +568,42 @@ class AgyProvider:
         forbidden_find_flags = frozenset(
             {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"}
         )
+
+        # Split unquoted skeleton into command segments across pipes, chains, subshells, and control keywords.
+        normalized_seg = re.sub(r"\$\(|[`()]", ";", redir_check)
+        segments = re.split(r"(?:\|\||&&|[|;\r\n])", normalized_seg)
         for seg in segments:
-            first = seg[0].rsplit("/", 1)[-1]
+            words = seg.strip().split()
+            if not words:
+                continue
+            # Skip shell loop/conditional prefixes and leading VAR=val assignments.
+            idx = 0
+            while idx < len(words):
+                w = words[idx]
+                if w in ("for", "while", "until", "if", "elif"):
+                    idx = len(words)
+                    break
+                if w in ("do", "then", "else", "done", "fi", "!", "time"):
+                    idx += 1
+                    continue
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w):
+                    idx += 1
+                    continue
+                break
+            if idx >= len(words):
+                continue
+            cmd_words = words[idx:]
+            first = cmd_words[0].rsplit("/", 1)[-1]
             if first in blocked_binaries:
                 return False
             if first == "cd":
-                if len(seg) != 2 or ".." in seg[1] or (seg[1].startswith("/") and not seg[1].startswith("/workspace")):
-                    return False
+                if len(cmd_words) >= 2:
+                    dest = cmd_words[1]
+                    if ".." in dest or (dest.startswith("/") and not dest.startswith("/workspace")):
+                        return False
                 continue
-            if first == "find" and any(arg in forbidden_find_flags for arg in seg[1:]):
+            if first == "find" and any(w in forbidden_find_flags for w in cmd_words[1:]):
                 return False
-            for arg in seg[1:]:
-                if arg.startswith(("/run", "/etc", "/proc", "/sys", "/root")):
-                    return False
-                if arg.startswith("/tmp/.gemini") and not (
-                    arg == allowed_gemini_prefix or arg.startswith(allowed_gemini_prefix + "/")
-                ):
-                    return False
         return True
 
     def __init__(

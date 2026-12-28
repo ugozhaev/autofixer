@@ -254,6 +254,83 @@ class SupervisorEngine:
                     task_version=run["task_version"],
                 )
 
+        # 1b. Auto-resolve stale intermediate approvals when project has skip_intermediate_approvals enabled.
+        _AUTO_CLEAR_APPROVAL_KINDS = frozenset(
+            {"triage_confirm", "audit_confirm", "feature_plan", "plan_review_rejected"}
+        )
+        if not self.budgets.is_paused(None):
+            for ap in self.store.list_approvals(status="pending"):
+                kind = str(ap.get("kind") or "")
+                if kind not in _AUTO_CLEAR_APPROVAL_KINDS:
+                    continue
+                pid = str(ap.get("project_id") or "")
+                prof = self.profiles.get(pid)
+                if prof is None or not prof.autonomy.skip_intermediate_approvals:
+                    continue
+                payload = ap.get("payload") or {}
+                tk = str(payload.get("task_key") or "").strip()
+                entry_ap = {
+                    "project_id": pid,
+                    "task_key": tk,
+                    "approval_id": ap["approval_id"],
+                    "kind": kind,
+                    "action": "auto_clear_intermediate_approval",
+                }
+                if apply:
+                    self.store.decide_approval(
+                        ap["approval_id"],
+                        "approved",
+                        "supervisor:skip_intermediate_approvals",
+                    )
+                    ap_run = self.store.get_run(ap["run_id"])
+                    if ap_run is not None and ap_run.get("status") == "awaiting_approval":
+                        self.store.upsert_run(
+                            run_id=ap_run["run_id"],
+                            project_id=ap_run["project_id"],
+                            board_id=ap_run["board_id"],
+                            task_key=ap_run["task_key"],
+                            task_version=ap_run["task_version"],
+                            work_type=ap_run["work_type"],
+                            complexity=ap_run["complexity"],
+                            status="approved",
+                            summary=f"Auto-approved intermediate {kind} by supervisor (skip_intermediate_approvals)",
+                            tokens_used=int(ap_run.get("tokens_used", 0)),
+                            cost_usd=float(ap_run.get("cost_usd", 0.0)),
+                            is_backlog=bool(ap_run.get("is_backlog", False)),
+                        )
+                    tracker = self.trackers_by_board.get(prof.tracker.board_id)
+                    if tk and tracker is not None:
+                        try:
+                            cur_task = tracker.get_task(tk)
+                            terminal_or_ready = {
+                                c.lower()
+                                for c in (prof.tracker.todo, prof.tracker.done, prof.tracker.review)
+                                if c
+                            }
+                            if str(cur_task.status or "").strip().lower() not in terminal_or_ready:
+                                safe_transition(
+                                    self.store,
+                                    tracker,
+                                    project_id=pid,
+                                    board_id=prof.tracker.board_id,
+                                    task=cur_task,
+                                    task_key=tk,
+                                    target_column=prof.tracker.todo,
+                                    idempotency_key=f"supervisor-clear-ap-{ap['approval_id']}",
+                                )
+                                entry_ap["moved_to"] = prof.tracker.todo
+                        except Exception as exc:
+                            report["errors"].append(f"clear_ap:{tk}: {redact_text(str(exc))}")
+                    self.journal.emit(
+                        str(uuid4()),
+                        "supervisor_unblock",
+                        "confirmed",
+                        entry_ap,
+                        project_id=pid,
+                        task_key=tk,
+                    )
+                report["unblocked_tasks"].append(entry_ap)
+
         # 2. Level-1 auto follow-up for read-only MCP capability gaps (consolidated per project).
         if not self.budgets.is_paused(None) and self.intake_handler is not None:
             pending_mcp_by_project: dict[str, list[dict[str, Any]]] = {}
@@ -271,7 +348,24 @@ class SupervisorEngine:
                     d for d in self.store.list_dependencies(status="waiting", project_id=pid)
                     if d.get("reason") == "mcp_capability_needed"
                 ]
-                existing_blocker = existing_deps[0]["blocker_key"] if existing_deps else ""
+                # Never cascade unrelated tasks onto an already-failed or saturated shared MCP blocker.
+                existing_blocker = ""
+                if existing_deps:
+                    blocker_counts: dict[str, int] = {}
+                    for dep in existing_deps:
+                        bk = str(dep.get("blocker_key") or "").strip()
+                        if bk:
+                            blocker_counts[bk] = blocker_counts.get(bk, 0) + 1
+                    latest_by_task: dict[str, str] = {}
+                    for r in self.store.list_runs(project_id=pid, limit=100):
+                        tk_r = str(r.get("task_key") or "")
+                        if tk_r and tk_r not in latest_by_task:
+                            latest_by_task[tk_r] = str(r.get("status") or "")
+                    for cand_bk, cnt in blocker_counts.items():
+                        st_bk = latest_by_task.get(cand_bk, "")
+                        if st_bk not in ("failed", "budget_exhausted", "rejected", "needs_info") and cnt < 2:
+                            existing_blocker = cand_bk
+                            break
                 parent_keys: list[str] = []
                 caps: list[str] = []
                 for ap in approvals:

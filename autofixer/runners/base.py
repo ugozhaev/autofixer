@@ -31,9 +31,17 @@ def _apply_overlay(dest: Path, files: dict[str, str]) -> None:
         target.write_text(content, encoding="utf-8")
 
 
-def _run_shell_cmd(command: str, cwd: Path, timeout_s: int) -> tuple[bool, str]:
+def _run_shell_cmd(
+    command: str,
+    cwd: Path,
+    timeout_s: int,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[bool, str]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         ["sh", "-c", command],
         cwd=cwd,
@@ -77,7 +85,8 @@ class LocalSandboxRunner:
                 if repro_files and repro_cmd:
                     repro_checked = True
                     _apply_overlay(root / alias, repro_files)
-                    ok_before, out_before = _run_shell_cmd(repro_cmd, root / alias, self.timeout_s)
+                    repro_env = {"AUTOFIXER_REPRO_FILES": " ".join(sorted(repro_files.keys()))}
+                    ok_before, out_before = _run_shell_cmd(repro_cmd, root / alias, self.timeout_s, extra_env=repro_env)
                     details[f"{alias}.repro_before"] = {"passed": ok_before, "output": out_before}
                     if ok_before:
                         repro_failed_before = False
@@ -91,13 +100,21 @@ class LocalSandboxRunner:
                 repo_cfg = profile.repos[alias]
                 repro_files = patch.repro_files_by_repo.get(alias) or {}
                 repro_cmd = repo_cfg.repro_command or (repo_cfg.verify_commands[0] if repo_cfg.verify_commands else "")
+                changed_list = sorted((patch.files_by_repo.get(alias) or {}).keys())
+                step_env: dict[str, str] = {}
+                if changed_list:
+                    step_env["AUTOFIXER_CHANGED_FILES"] = " ".join(changed_list)
+                if repro_files:
+                    step_env["AUTOFIXER_REPRO_FILES"] = " ".join(sorted(repro_files.keys()))
                 if repro_files and repro_cmd:
-                    ok_after, out_after = _run_shell_cmd(repro_cmd, root / alias, self.timeout_s)
+                    ok_after, out_after = _run_shell_cmd(
+                        repro_cmd, root / alias, self.timeout_s, extra_env=step_env or None
+                    )
                     details[f"{alias}.repro_after"] = {"passed": ok_after, "output": out_after}
                     if not ok_after:
                         repro_passed_after = False
                 for idx, cmd in enumerate(repo_cfg.verify_commands):
-                    ok, out = _run_shell_cmd(cmd, root / alias, self.timeout_s)
+                    ok, out = _run_shell_cmd(cmd, root / alias, self.timeout_s, extra_env=step_env or None)
                     details[f"{alias}.verify_{idx}"] = {"passed": ok, "output": out}
                     if not ok:
                         regression_passed = False

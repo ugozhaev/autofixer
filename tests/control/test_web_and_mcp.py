@@ -52,6 +52,7 @@ class TestWebAndMcp(unittest.TestCase):
                     self.assertIn("/api/v1/services/check", js)
                     self.assertIn("/api/v1/tasks", js)
                     self.assertIn("/api/v1/projects", js)
+                    self.assertIn("/api/v1/models", js)
                     self.assertIn("/api/v1/sprints", js)
                     self.assertIn("/api/v1/stats", js)
                     self.assertIn("formatDuration", js)
@@ -85,6 +86,8 @@ class TestWebAndMcp(unittest.TestCase):
                 tool_names = {t["name"] for t in tools}
                 self.assertIn("autofixer_status", tool_names)
                 self.assertIn("autofixer_stats", tool_names)
+                self.assertIn("autofixer_list_models", tool_names)
+                self.assertIn("autofixer_set_models", tool_names)
                 self.assertIn("autofixer_submit_intake", tool_names)
                 self.assertIn("autofixer_pause", tool_names)
 
@@ -202,6 +205,87 @@ class TestWebAndMcp(unittest.TestCase):
             finally:
                 os.environ.clear()
                 os.environ.update(old_env)
+                server.stop()
+                store.close()
+
+    def test_runtime_model_switching_across_http_mcp_and_messenger(self):
+        import urllib.error
+        from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig
+        from autofixer.llm.executor import NetworkConfig
+        from autofixer.llm.providers import FakeProvider
+        from autofixer.llm.router import ModelCatalog, ModelDefaults, ModelRouter, TierSpec
+        from autofixer.messengers.base import IncomingMessage, MessengerGateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            budgets = BudgetManager(store)
+            cat = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "base": TierSpec("base", "fake", "m-base"),
+                    "strong": TierSpec("strong", "fake", "m-strong"),
+                    "rev": TierSpec("rev", "fake", "m-rev"),
+                },
+                defaults=ModelDefaults(worker="base", reviewer="rev", fast="base"),
+            )
+            router = ModelRouter(cat, lambda t: FakeProvider(lambda p, s: {"ok": True}, model=t.model), budgets=budgets)
+            prof = ProjectProfile(
+                id="p1",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": RepoConfig(alias="app", path=Path(tmp), edit_paths=("src/**",))},
+                models=ModelPolicy(explicit_fields=()),
+            )
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=budgets,
+                profiles=[prof],
+                router=router,
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            try:
+                def _req(method: str, path: str, body: dict | None = None, tok: str = "t-ctrl"):
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    req = urllib.request.Request(
+                        f"http://{host}:{port}{path}",
+                        data=data,
+                        method=method,
+                        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                m0 = _req("GET", "/api/v1/models", tok="t-read")
+                self.assertEqual(m0["projects"]["p1"]["worker"], "base")
+
+                # Global switch
+                m1 = _req("POST", "/api/v1/models", {"worker": "strong"})
+                self.assertEqual(m1["global_override"]["worker"], "strong")
+                self.assertEqual(m1["projects"]["p1"]["worker"], "strong")
+
+                # Unknown tier rejected 400
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    _req("POST", "/api/v1/models", {"worker": "nonexistent"})
+                self.assertEqual(cm.exception.code, 400)
+
+                # Per-project switch & reset via MCP
+                ctrl_mcp = McpServer(service, AuthContext(actor="mcp", scope="control"))
+                set_res = ctrl_mcp.handle_request({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": "autofixer_set_models", "arguments": {"project_id": "p1", "worker": "base"}},
+                })
+                self.assertFalse(set_res["result"]["isError"])
+                self.assertEqual(set_res["result"]["structuredContent"]["projects"]["p1"]["worker"], "base")
+
+                # Telegram /model command
+                gw = MessengerGateway(service, allowed_user_ids={"u1"})
+                r_show = gw.handle(IncomingMessage(platform="telegram", user_id="u1", chat_id="c1", text="/model"))
+                self.assertIn("base", r_show)
+                r_set = gw.handle(IncomingMessage(platform="telegram", user_id="u1", chat_id="c1", text="/model p1 strong"))
+                self.assertIn("strong", r_set)
+                self.assertEqual(service.get_models(AuthContext("t", "read"))["projects"]["p1"]["worker"], "strong")
+            finally:
                 server.stop()
                 store.close()
 

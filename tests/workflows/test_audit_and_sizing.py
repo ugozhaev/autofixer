@@ -6,6 +6,7 @@ import unittest
 from autofixer.cli import _apply_outcome_to_board
 from autofixer.core.budgets import BudgetManager
 from autofixer.core.models import (
+    AutonomyPolicy,
     BacklogPolicy,
     ModelPolicy,
     ProjectProfile,
@@ -120,6 +121,7 @@ class TestAuditAndSizing(unittest.TestCase):
                     id="demo",
                     repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("src/**",))},
                     tracker=TrackerConfig(board_id="b1", type="memory"),
+                    autonomy=AutonomyPolicy(skip_intermediate_approvals=False),
                     backlog=BacklogPolicy(audit_required=True, skip_task_types=("Epic",)),
                 )
 
@@ -222,6 +224,7 @@ class TestAuditAndSizing(unittest.TestCase):
                     id="risk-proj",
                     repos={"db": RepoConfig(alias="db", path=risk_repo, edit_paths=("db/**",))},
                     tracker=TrackerConfig(board_id="b1", type="memory"),
+                    autonomy=AutonomyPolicy(skip_intermediate_approvals=False),
                     backlog=BacklogPolicy(audit_required=False, risk_paths=("**/migrations/**",)),
                 )
                 dummy_router = ModelRouter(_catalog(), lambda _t: FakeProvider(lambda p, s: {}), budgets=budgets)
@@ -244,11 +247,20 @@ class TestAuditAndSizing(unittest.TestCase):
                 _init_repo(bug_repo, {"src/calc.py": "def add(a, b):\n    return a + b\n"})
                 bug_profile = ProjectProfile(
                     id="bug-proj",
-                    repos={"app": RepoConfig(alias="app", path=bug_repo, edit_paths=("src/**",))},
+                    repos={
+                        "app": RepoConfig(
+                            alias="app",
+                            path=bug_repo,
+                            edit_paths=("src/**",),
+                            repro_command="python3 -B -m unittest $AUTOFIXER_REPRO_FILES",
+                            verify_commands=("python3 -B -m unittest tests/test_base.py",),
+                        )
+                    },
                     tracker=TrackerConfig(board_id="b2", type="memory"),
                     models=ModelPolicy(max_attempts=3),
                     backlog=BacklogPolicy(audit_required=False),
                 )
+                repro_payloads: list[dict] = []
 
                 def stage_handler(prompt, _schema):
                     body = json.loads(prompt.split("\nDATA\n", 1)[1])
@@ -258,6 +270,7 @@ class TestAuditAndSizing(unittest.TestCase):
                     if stage == "plan":
                         return {"context": body["context"], "plan": "fix add", "paths": ["app/src/calc.py"]}
                     if stage == "repro_test":
+                        repro_payloads.append(body["payload"])
                         return {"context": body["context"], "files": [{"repo": "app", "path": "tests/test_r.py", "content": "assert True\n"}]}
                     return {
                         "context": body["context"],
@@ -279,6 +292,10 @@ class TestAuditAndSizing(unittest.TestCase):
                 )
                 self.assertEqual(out_bug.status, "not_reproducible")
                 self.assertEqual(out_bug.attempts, 1)
+                self.assertEqual(
+                    repro_payloads[0]["repro_policy"]["app"]["repro_command"],
+                    "python3 -B -m unittest $AUTOFIXER_REPRO_FILES",
+                )
             finally:
                 store.close()
 

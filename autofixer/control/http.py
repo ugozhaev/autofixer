@@ -160,6 +160,11 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/v1/projects": {"get": {"summary": "List configured projects with daily usage and last poll", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/projects/{project_id}": {"get": {"summary": "Get detailed project configuration, usage, repos, and recent events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/projects/{project_id}/limits": {"post": {"summary": "Set or reset runtime project budget and concurrency limit overrides", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/models": {
+                "get": {"summary": "List catalog model tiers, global defaults, and active runtime model overrides", "responses": {"200": {"description": "OK"}}},
+                "post": {"summary": "Set or reset global runtime model overrides (worker, reviewer, fast)", "responses": {"200": {"description": "OK"}}},
+            },
+            "/api/v1/projects/{project_id}/models": {"post": {"summary": "Set or reset per-project runtime model overrides", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/projects/{project_id}/messages": {
                 "get": {"summary": "List project dialog messages", "responses": {"200": {"description": "OK"}}},
                 "post": {"summary": "Post project dialog message (chat, note, or scoped intake)", "responses": {"200": {"description": "OK"}}},
@@ -582,6 +587,8 @@ class ControlHttpServer:
                                 include_zero_cost_runs=(path == "/api/v1/stats"),
                             ),
                         )
+                    elif path == "/api/v1/models":
+                        self._send_json(200, outer.service.get_models(auth))
                     elif path == "/api/v1/sprints":
                         self._send_json(
                             200,
@@ -814,6 +821,28 @@ class ControlHttpServer:
                         self._send_json(200, res)
                     elif path == "/api/v1/control/resume":
                         res = outer.service.resume(auth, project_id=body.get("project_id"), idempotency_key=idem)
+                        self._send_json(200, res)
+                    elif path == "/api/v1/models":
+                        res = outer.service.set_models(
+                            auth,
+                            worker=body.get("worker"),
+                            reviewer=body.get("reviewer"),
+                            fast=body.get("fast"),
+                            reset=bool(body.get("reset", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/projects/") and path.endswith("/models"):
+                        project_id = urllib.parse.unquote(path[len("/api/v1/projects/") : -len("/models")])
+                        res = outer.service.set_models(
+                            auth,
+                            project_id=project_id,
+                            worker=body.get("worker"),
+                            reviewer=body.get("reviewer"),
+                            fast=body.get("fast"),
+                            reset=bool(body.get("reset", False)),
+                            idempotency_key=idem,
+                        )
                         self._send_json(200, res)
                     elif path.startswith("/api/v1/projects/") and path.endswith("/limits"):
                         project_id = urllib.parse.unquote(path[len("/api/v1/projects/") : -len("/limits")])

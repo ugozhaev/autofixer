@@ -856,6 +856,93 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_supervisor_does_not_cascade_new_mcp_gap_onto_failed_blocker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                prof = ProjectProfile(
+                    id="app",
+                    repos={"svc": RepoConfig(alias="svc", path=root, edit_paths=("src/**",))},
+                    tracker=TrackerConfig(board_id="b-app", type="memory"),
+                    autonomy=AutonomyPolicy(auto_mcp_readonly=True),
+                )
+                # Existing failed blocker APP-OLD already blocks APP-1
+                store.upsert_run(run_id="r-old", project_id="app", board_id="b-app", task_key="APP-OLD", task_version=1, status="failed")
+                store.add_dependency(project_id="app", board_id="b-app", blocked_key="APP-1", blocker_key="APP-OLD", reason="mcp_capability_needed")
+                store.upsert_run(run_id="r-new", project_id="app", board_id="b-app", task_key="APP-2", task_version=1, status="awaiting_approval")
+                store.create_approval("ap-new", "r-new", "app", "mcp_capability_needed", {"task_key": "APP-2", "missing_mcp_capabilities": ["read_other_metric"]})
+
+                created_tickets: list[str] = []
+
+                def fake_intake(source: str, actor: str, project_id: str, text: str, **kwargs):
+                    tk = f"APP-NEW-{len(created_tickets) + 1}"
+                    created_tickets.append(tk)
+                    return {"ticket_key": tk}
+
+                sup = SupervisorEngine(
+                    profiles=[prof],
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    trackers_by_board={},
+                    intake_handler=fake_intake,
+                )
+                rep = sup.sweep(apply=True)
+                self.assertEqual(len(created_tickets), 1)
+                self.assertEqual(rep["mcp_followups"][0]["reused_blocker"], "")
+                self.assertEqual(rep["mcp_followups"][0]["ticket_key"], "APP-NEW-1")
+            finally:
+                store.close()
+
+    def test_supervisor_auto_clears_intermediate_triage_approval_and_returns_to_todo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tr_cfg = TrackerConfig(board_id="b-app", type="memory", todo="TO DO", approval="APPROVAL")
+                tracker = InMemoryTracker(tr_cfg)
+                tracker.seed(
+                    Task(
+                        board_id="b-app",
+                        key="APP-807",
+                        version=3,
+                        title="Filter bug",
+                        description="Desc",
+                        status="APPROVAL",
+                    )
+                )
+                prof = ProjectProfile(
+                    id="app",
+                    repos={"svc": RepoConfig(alias="svc", path=root, edit_paths=("src/**",))},
+                    tracker=tr_cfg,
+                    autonomy=AutonomyPolicy(skip_intermediate_approvals=True),
+                )
+                store.create_approval(
+                    "triage-b-app-APP-807",
+                    "triage-b-app-APP-807",
+                    "app",
+                    "triage_confirm",
+                    {"task_key": "APP-807", "decision": "app", "work_type": "bug", "confidence": 0.7},
+                )
+                sup = SupervisorEngine(
+                    profiles=[prof],
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    trackers_by_board={"b-app": tracker},
+                )
+                rep = sup.sweep(apply=True)
+                self.assertEqual(store.get_approval("triage-b-app-APP-807")["status"], "approved")
+                self.assertEqual(tracker.get_task("APP-807").status, "TO DO")
+                self.assertTrue(any(u.get("task_key") == "APP-807" and u.get("moved_to") == "TO DO" for u in rep["unblocked_tasks"]))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ from typing import Any, Literal
 WorkType = Literal["bug", "feature", "chore", "research", "needs_info", "manual"]
 ComplexityTier = Literal["low", "medium", "high"]
 DeliveryMode = Literal["local_only", "draft_pr"]
+AutoMergeMode = Literal["off", "low_risk", "all"]
 RunnerKind = Literal["docker", "plugin", "remote"]
 ProjectMode = Literal["standard", "self_repair"]
 IntakeMode = Literal["auto", "confirm"]
@@ -28,6 +29,13 @@ class AutonomyPolicy:
     approve_ambiguous_triage: bool = True
     approve_monitors: bool = False
     report_language: str = ""
+    sanitize_tickets: bool = False
+    skip_intermediate_approvals: bool = True
+    auto_merge: AutoMergeMode = "off"
+    auto_merge_max_files: int = 4
+    auto_merge_max_lines: int = 200
+    require_human_merge_paths: tuple[str, ...] = ()
+    allow_auto_merge_self_repair: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,20 +97,24 @@ class McpServerConfig:
 
 @dataclass(frozen=True)
 class ModelPolicy:
+    worker: str = ""
     low: str = "fast-default"
     medium: str = "balanced-default"
     high: str = "strong-default"
     planner: str = ""
     reviewer: str = "strong-reviewer"
     reviewer_fallback: tuple[str, ...] = ()
+    fast: str = ""
     triage: str = "fast-default"
     triage_escalation: tuple[str, ...] = ()
     escalation: bool = True
     max_attempts: int = 3
     agentic_executor: bool = False
     agentic_reviewer: bool = False
-    investigate_first: bool = True
+    investigate_first: bool = False
+    plan_review: bool = False
     auth_paths: tuple[tuple[str, str], ...] = ()
+    explicit_fields: tuple[str, ...] = ()
 
     def auth_path_for(self, *, provider: str, tier_name: str = "") -> str:
         """Resolve per-project auth path override (tier name takes precedence over provider name)."""

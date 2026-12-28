@@ -17,6 +17,7 @@ from ..observability.store import TERMINAL_BOARD_STATUSES, StateStore
 from ..trackers.outbox import safe_post_comment, safe_transition
 from ..triage.classifier import TaskClassifier
 from ..triage.formalizer import TicketFormalizer
+from ..vcs.merge import execute_run_merge_chain, preflight_run_merge_chain
 from ..vcs.publish import check_merge_conflicts
 from .dialog_usage import collect_session_usage_delta, session_marker
 from .health import ServiceHealthMonitor
@@ -396,6 +397,17 @@ class ControlService:
             "sprint_enabled": bool(p.sprint.use_active_sprint),
             "messages_count": int((msg_counts or {}).get((p.id, ""), 0)),
             "services": self.health_monitor.services_for_project(p.id) if self.health_monitor is not None else [],
+            "auto_merge": p.autonomy.auto_merge,
+            "models": (
+                self.router.effective_models_for_project(p.id, p.models)
+                if self.router is not None and hasattr(self.router, "effective_models_for_project")
+                else {
+                    "worker": p.models.worker or p.models.medium,
+                    "reviewer": p.models.reviewer,
+                    "fast": p.models.fast or p.models.triage,
+                    "override": self.store.get_model_override(p.id),
+                }
+            ),
         }
         if include_detail:
             item["sprint_config"] = {
@@ -420,6 +432,104 @@ class ControlService:
             self._serialize_project(p, day=day, active_by_project=active_by_project, polls=polls, msg_counts=msg_counts)
             for p in self.profiles.values()
         ]
+
+    def get_models(self, auth: AuthContext) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        tiers: list[dict[str, Any]] = []
+        defaults: dict[str, Any] = {"worker": "", "reviewer": "", "reviewer_fallback": [], "fast": ""}
+        if self.router is not None and hasattr(self.router, "catalog"):
+            cat = self.router.catalog
+            for name, spec in sorted(cat.tiers.items()):
+                tiers.append(
+                    {
+                        "name": name,
+                        "provider": spec.provider,
+                        "model": spec.model,
+                        "effort": spec.effort,
+                        "cost_per_1k_input_usd": spec.cost_per_1k_input_usd,
+                        "cost_per_1k_output_usd": spec.cost_per_1k_output_usd,
+                    }
+                )
+            cat_def = getattr(cat, "defaults", None)
+            if cat_def is not None:
+                defaults = {
+                    "worker": cat_def.worker,
+                    "reviewer": cat_def.reviewer,
+                    "reviewer_fallback": list(cat_def.reviewer_fallback),
+                    "fast": cat_def.fast,
+                }
+        overrides = self.store.list_model_overrides()
+        projects_map: dict[str, dict[str, Any]] = {}
+        for pid, prof in sorted(self.profiles.items()):
+            if self.router is not None and hasattr(self.router, "effective_models_for_project"):
+                projects_map[pid] = self.router.effective_models_for_project(pid, prof.models)
+            else:
+                projects_map[pid] = {
+                    "worker": prof.models.worker or prof.models.medium,
+                    "worker_model": prof.models.worker or prof.models.medium,
+                    "reviewer": prof.models.reviewer,
+                    "reviewer_model": prof.models.reviewer,
+                    "fast": prof.models.fast or prof.models.triage,
+                    "fast_model": prof.models.fast or prof.models.triage,
+                    "override": overrides["projects"].get(pid, {}),
+                }
+        return {
+            "tiers": tiers,
+            "defaults": defaults,
+            "global_override": overrides["global"],
+            "projects": projects_map,
+        }
+
+    def set_models(
+        self,
+        auth: AuthContext,
+        *,
+        project_id: str | None = None,
+        worker: str | None = None,
+        reviewer: str | None = None,
+        fast: str | None = None,
+        reset: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        pid = (project_id or "").strip() or None
+        if pid is not None and pid not in self.profiles:
+            raise NotFoundError(f"project not found: {pid}")
+        catalog_tiers = (
+            set(self.router.catalog.tiers.keys())
+            if self.router is not None and hasattr(self.router, "catalog")
+            else set()
+        )
+        if not reset:
+            for role_name, val in (("worker", worker), ("reviewer", reviewer), ("fast", fast)):
+                if val is None:
+                    continue
+                cleaned = str(val).strip()
+                if cleaned and catalog_tiers and cleaned not in catalog_tiers:
+                    raise ValueError(f"unknown tier {cleaned!r} for {role_name}")
+
+        def _do() -> dict[str, Any]:
+            saved = self.store.set_model_override(
+                pid,
+                worker=worker,
+                reviewer=reviewer,
+                fast=fast,
+                reset=reset,
+            )
+            op_id = str(uuid4())
+            self.journal.emit(
+                op_id,
+                "models_updated",
+                "confirmed",
+                {"scope": pid or "global", "override": saved, "reset": bool(reset), "actor": auth.actor},
+                project_id=pid or "",
+            )
+            res = self.get_models(auth)
+            res["scope"] = pid or "global"
+            res["override"] = saved
+            return res
+
+        return self._run_idempotent(f"set_models:{pid or 'global'}", idempotency_key, _do)
 
     def get_project_detail(self, auth: AuthContext, project_id: str) -> dict[str, Any]:
         self._require_scope(auth, "read")
@@ -2571,66 +2681,13 @@ class ControlService:
             if self.hosting_factory is None:
                 raise ValueError("PR hosting provider is not configured on this control server")
 
-            order = [a for a in prof.cross_repo.merge_order if a in pr_urls] + [
-                a for a in sorted(pr_urls) if a not in prof.cross_repo.merge_order
-            ]
             branch = str(run.get("branch") or "")
-            repos_info: dict[str, dict[str, Any]] = {}
-            blockers: list[str] = []
-
-            for alias in order:
-                repo_cfg = prof.repos.get(alias)
-                url = pr_urls[alias]
-                if repo_cfg is None:
-                    blockers.append(f"{alias}: unknown repository in profile")
-                    repos_info[alias] = {"url": url, "error": "unknown repository"}
-                    continue
-                if not repo_cfg.delivery.provider:
-                    blockers.append(f"{alias}: missing delivery provider")
-                    repos_info[alias] = {"url": url, "error": "missing delivery provider"}
-                    continue
-
-                conflict_files: list[str] = []
-                has_conflicts = False
-                local_merged = False
-                if branch and repo_cfg.path.expanduser().is_dir():
-                    try:
-                        mc = check_merge_conflicts(repo_cfg, branch, fetch=True)
-                        has_conflicts = mc.has_conflicts
-                        local_merged = mc.already_merged
-                        conflict_files = list(mc.conflicting_files)
-                    except Exception:
-                        pass
-
-                try:
-                    provider = self.hosting_factory(repo_cfg.delivery.provider)
-                    st = provider.get_pr_status(repo_cfg=repo_cfg, pr_url=url)
-                except Exception as exc:
-                    err = redact_text(str(exc))[:200]
-                    blockers.append(f"{alias}: failed to query PR status ({err})")
-                    repos_info[alias] = {"url": url, "error": err}
-                    continue
-
-                is_merged = bool(st.merged or local_merged)
-                if not is_merged:
-                    if has_conflicts:
-                        files_s = ", ".join(conflict_files) or "merge conflict"
-                        blockers.append(f"{alias}: merge conflict ({files_s})")
-                    if st.draft:
-                        blockers.append(f"{alias}: PR #{st.number} is still marked draft/WIP")
-                    if not st.mergeable:
-                        blockers.append(f"{alias}: PR #{st.number} is not mergeable (state={st.state})")
-
-                repos_info[alias] = {
-                    "url": url,
-                    "number": st.number,
-                    "state": "merged" if is_merged else st.state,
-                    "merged": is_merged,
-                    "mergeable": bool(st.mergeable and not has_conflicts),
-                    "draft": bool(st.draft),
-                    "has_conflicts": has_conflicts,
-                    "conflicting_files": conflict_files,
-                }
+            order, repos_info, blockers = preflight_run_merge_chain(
+                prof,
+                pr_urls=pr_urls,
+                branch=branch,
+                hosting_factory=self.hosting_factory,
+            )
             return run, prof, pr_urls, order, repos_info, blockers
 
         if not confirm:
@@ -2649,8 +2706,29 @@ class ControlService:
             }
 
         def _do() -> dict[str, Any]:
-            run, prof, pr_urls, order, repos_info, blockers = _preflight()
-            if blockers:
+            run, prof, pr_urls, _, _, _ = _preflight()
+            assert self.hosting_factory is not None
+            chain = execute_run_merge_chain(
+                prof,
+                pr_urls=pr_urls,
+                branch=str(run.get("branch") or ""),
+                hosting_factory=self.hosting_factory,
+            )
+            order = chain["order"]
+            repos_info = chain["repos"]
+            merge_results = chain["results"]
+            if not chain["merged"]:
+                if chain.get("failed_repo"):
+                    self.journal.emit(
+                        str(uuid4()),
+                        "pr_merge",
+                        "rejected",
+                        {"repo": chain["failed_repo"], "actor": auth.actor, "error": chain.get("error", ""), "results": merge_results},
+                        project_id=prof.id,
+                        run_id=run["run_id"],
+                        task_key=run["task_key"],
+                        task_version=run["task_version"],
+                    )
                 return {
                     "confirmed": True,
                     "merged": False,
@@ -2661,45 +2739,9 @@ class ControlService:
                     "branch": run.get("branch") or "",
                     "order": order,
                     "repos": repos_info,
-                    "blockers": blockers,
+                    "results": merge_results,
+                    "blockers": chain["blockers"],
                 }
-
-            assert self.hosting_factory is not None
-            merge_results: dict[str, dict[str, Any]] = {}
-            for alias in order:
-                info = repos_info[alias]
-                if info.get("merged"):
-                    merge_results[alias] = {"status": "already_merged", "url": pr_urls[alias]}
-                    continue
-                repo_cfg = prof.repos[alias]
-                try:
-                    provider = self.hosting_factory(repo_cfg.delivery.provider)
-                    mres = provider.merge_pr(repo_cfg=repo_cfg, pr_url=pr_urls[alias])
-                    merge_results[alias] = {"status": "merged", "url": pr_urls[alias], **mres}
-                except Exception as exc:
-                    err = redact_text(str(exc))[:240]
-                    merge_results[alias] = {"status": "failed", "url": pr_urls[alias], "error": err}
-                    self.journal.emit(
-                        str(uuid4()),
-                        "pr_merge",
-                        "rejected",
-                        {"repo": alias, "actor": auth.actor, "error": err, "results": merge_results},
-                        project_id=prof.id,
-                        run_id=run["run_id"],
-                        task_key=run["task_key"],
-                        task_version=run["task_version"],
-                    )
-                    return {
-                        "confirmed": True,
-                        "merged": False,
-                        "ready": False,
-                        "run_id": run["run_id"],
-                        "project_id": prof.id,
-                        "task_key": run["task_key"],
-                        "order": order,
-                        "results": merge_results,
-                        "blockers": [f"{alias}: merge failed ({err})"],
-                    }
 
             self.store.upsert_run(
                 run_id=run["run_id"],

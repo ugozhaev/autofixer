@@ -100,6 +100,7 @@
     mergeState: {},
     selectedProjectId: null,
     projectDetail: null,
+    models: null,
     sprintCache: {},
     costs: { period: "7d", projectId: "", dim: "project", metric: "cost", data: null },
     modal: null, // { type: "limits"|"task"|"project", projectId, taskKey, title, messages, busy, error, notice, draft, createTicket }
@@ -1236,9 +1237,97 @@
     }
   }
 
+  function formatAutoMergeLabel(mode) {
+    if (mode === "all") return "авто-мердж: всё";
+    if (mode === "low_risk") return "авто-мердж: простой";
+    return "";
+  }
+
+  function renderModelControls(scopeProjectId) {
+    const mdata = state.models;
+    const tiers = Array.isArray(mdata?.tiers) ? mdata.tiers : [];
+    if (!tiers.length) return null;
+    const projModels = scopeProjectId ? (mdata?.projects?.[scopeProjectId] || {}) : null;
+    const activeWorker = scopeProjectId
+      ? String(projModels?.override?.worker || "")
+      : String(mdata?.global_override?.worker || "");
+    const effectiveWorker = scopeProjectId
+      ? String(projModels?.worker || "")
+      : String(mdata?.global_override?.worker || mdata?.defaults?.worker || "");
+    const activeReviewer = scopeProjectId
+      ? String(projModels?.override?.reviewer || "")
+      : String(mdata?.global_override?.reviewer || "");
+    const effectiveReviewer = scopeProjectId
+      ? String(projModels?.reviewer || "")
+      : String(mdata?.global_override?.reviewer || mdata?.defaults?.reviewer || "");
+
+    const makeSelect = (role, activeVal, effVal) => {
+      const sel = h("select", {
+        class: "btn-sm",
+        onchange: async (ev) => {
+          const val = String(ev.target.value || "");
+          try {
+            const url = scopeProjectId
+              ? `/api/v1/projects/${encodeURIComponent(scopeProjectId)}/models`
+              : "/api/v1/models";
+            await api(url, "POST", { [role]: val });
+            await refreshAll();
+          } catch (err) {
+            showError(err);
+          }
+        },
+      });
+      sel.append(h("option", { value: "" }, scopeProjectId ? `по умолчанию (${effVal || "-"})` : `из конфига (${effVal || "-"})`));
+      for (const tier of tiers) {
+        const opt = h("option", { value: tier.name }, `${tier.name} (${tier.model})`);
+        if (activeVal === tier.name) opt.selected = true;
+        sel.append(opt);
+      }
+      return sel;
+    };
+
+    const hasOverride = Boolean(activeWorker || activeReviewer);
+    return h(
+      "div",
+      { class: "action-box", style: { marginBottom: "8px" } },
+      h(
+        "div",
+        { class: "card-row wrap", style: { gap: "6px" } },
+        h("strong", {}, scopeProjectId ? "Модели проекта:" : "Модели (глобально):"),
+        h("span", { class: "muted" }, "Worker:"),
+        makeSelect("worker", activeWorker, effectiveWorker),
+        h("span", { class: "muted" }, "Reviewer:"),
+        makeSelect("reviewer", activeReviewer, effectiveReviewer),
+        hasOverride
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm btn-secondary",
+                onclick: async () => {
+                  try {
+                    const url = scopeProjectId
+                      ? `/api/v1/projects/${encodeURIComponent(scopeProjectId)}/models`
+                      : "/api/v1/models";
+                    await api(url, "POST", { reset: true });
+                    await refreshAll();
+                  } catch (err) {
+                    showError(err);
+                  }
+                },
+              },
+              "Сбросить"
+            )
+          : null
+      )
+    );
+  }
+
   function renderProjectList() {
     const pane = $("projectListPane");
     pane.innerHTML = "";
+    const globalModels = renderModelControls("");
+    if (globalModels) pane.append(globalModels);
     if (!state.projects.length) {
       pane.append(h("div", { class: "empty-state" }, "Нет настроенных проектов"));
       return;
@@ -1261,6 +1350,7 @@
             { class: "card-row" },
             h("span", { class: "dot " + (p.paused ? "dot-danger" : "dot-done") }),
             h("span", { class: "card-key-trunc", title: p.id }, p.id),
+            formatAutoMergeLabel(p.auto_merge) ? h("span", { class: "pill pill-done" }, formatAutoMergeLabel(p.auto_merge)) : null,
             p.limits_overridden ? h("span", { class: "pill pill-active" }, "custom") : null,
             h(
               "button",
@@ -1391,6 +1481,7 @@
           h("span", { class: "dot " + (p.paused ? "dot-danger" : "dot-done") }),
           h("h2", {}, p.id),
           h("span", { class: "pill " + (p.paused ? "pill-problem" : "pill-done") }, p.paused ? "paused" : "active"),
+          formatAutoMergeLabel(p.auto_merge) ? h("span", { class: "pill pill-done" }, formatAutoMergeLabel(p.auto_merge)) : null,
           p.limits_overridden ? h("span", { class: "pill pill-active" }, "лимиты изменены") : null
         ),
         h(
@@ -1403,6 +1494,9 @@
         )
       )
     );
+
+    const projModelBox = renderModelControls(p.id);
+    if (projModelBox) pane.append(projModelBox);
 
     pane.append(
       h("h3", {}, "Дневной бюджет"),
@@ -2446,14 +2540,15 @@
 
   async function refreshAll() {
     try {
-      const reqs = [api("/api/v1/status"), api("/api/v1/projects"), api(buildTasksQuery())];
+      const reqs = [api("/api/v1/status"), api("/api/v1/projects"), api(buildTasksQuery()), api("/api/v1/models").catch(() => null)];
       if (state.activeTab === "costs") reqs.push(api(buildCostsQuery()));
-      const [status, projData, tasksData, costsData] = await Promise.all(reqs);
+      const [status, projData, tasksData, modelsData, costsData] = await Promise.all(reqs);
       state.status = status;
       state.projects = projData.projects || [];
       state.tasks = tasksData.tasks || [];
       state.statusCounts = tasksData.status_counts || state.statusCounts;
       state.archivedDoneCount = Number(tasksData.archived_done_count ?? 0);
+      if (modelsData) state.models = modelsData;
       if (costsData) state.costs.data = costsData;
 
       if (state.selectedTask) {
