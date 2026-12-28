@@ -171,6 +171,7 @@ class TrackerConfig:
     progress: str = "IN PROGRESS"
     review: str = "CODE REVIEW"
     rework: str = "REWORK"
+    done: str = "DONE"
     approval: str = ""
     poll_interval_s: int = 60
     token_env: str = ""

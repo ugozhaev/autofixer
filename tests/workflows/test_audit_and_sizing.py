@@ -314,6 +314,16 @@ class TestAuditAndSizing(unittest.TestCase):
             self.assertEqual(updated.status, "APPROVAL")
             self.assertIn("ap-123", board.comments_for("DEMO-10")[0])
 
+            # already_done and obsolete transition directly to configured done column (not rework)
+            t_done = Task(board_id="b1", key="DEMO-11", version=1, title="Old", description="D", status="IN PROGRESS")
+            t_obs = Task(board_id="b1", key="DEMO-12", version=1, title="Obs", description="D", status="IN PROGRESS")
+            board.seed(t_done)
+            board.seed(t_obs)
+            _apply_outcome_to_board(board, profile, t_done, WorkflowOutcome(run_id="r2", status="already_done", summary="Already fixed"))
+            _apply_outcome_to_board(board, profile, t_obs, WorkflowOutcome(run_id="r3", status="obsolete", summary="Obsolete"))
+            self.assertEqual(board.get_task("DEMO-11").status, "DONE")
+            self.assertEqual(board.get_task("DEMO-12").status, "DONE")
+
 
 if __name__ == "__main__":
     unittest.main()

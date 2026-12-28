@@ -255,27 +255,43 @@ class VibeTracker:
         seen = {t.key for t in active_tasks}
         return active_tasks + [t for t in all_tasks if t.key not in seen]
 
-    def get_active_sprint(self) -> SprintInfo | None:
-        params: dict[str, Any] = {"projectKey": self.config.project, "status": ["active"], "limit": 10}
+    def list_sprints(
+        self,
+        *,
+        statuses: tuple[str, ...] = ("active", "closed"),
+        limit: int = 20,
+    ) -> list[SprintInfo]:
+        params: dict[str, Any] = {
+            "projectKey": self.config.project,
+            "status": list(statuses),
+            "limit": limit,
+        }
         if self.config.team:
             params["teamId"] = self.config.team
         data = self._call("list_sprints", params)
-        items = data.get("items") or []
-        if not items:
-            return None
-        sp = items[0]
-        counts = sp.get("taskCounts") or {}
-        return SprintInfo(
-            id=str(sp.get("id", "")),
-            name=str(sp.get("name", "")),
-            status=str(sp.get("status", "active")),
-            start_day=str(sp.get("startDay") or sp.get("startDate") or ""),
-            end_day=str(sp.get("endDay") or sp.get("endDate") or ""),
-            todo_count=int(counts.get("todo", 0)),
-            in_progress_count=int(counts.get("inProgress", 0)),
-            done_count=int(counts.get("done", 0)),
-            total_count=int(counts.get("total", 0)),
-        )
+        out: list[SprintInfo] = []
+        for sp in data.get("items") or []:
+            if not isinstance(sp, dict):
+                continue
+            counts = sp.get("taskCounts") or {}
+            out.append(
+                SprintInfo(
+                    id=str(sp.get("id", "")),
+                    name=str(sp.get("name", "")),
+                    status=str(sp.get("status", "")),
+                    start_day=str(sp.get("startDay") or sp.get("startDate") or ""),
+                    end_day=str(sp.get("endDay") or sp.get("endDate") or ""),
+                    todo_count=int(counts.get("todo", 0)),
+                    in_progress_count=int(counts.get("inProgress", 0)),
+                    done_count=int(counts.get("done", 0)),
+                    total_count=int(counts.get("total", 0)),
+                )
+            )
+        return out
+
+    def get_active_sprint(self) -> SprintInfo | None:
+        items = self.list_sprints(statuses=("active",), limit=10)
+        return items[0] if items else None
 
     def list_active_sprint_tasks(self) -> list[Task]:
         params: dict[str, Any] = {
@@ -388,19 +404,52 @@ class VibeTracker:
         self._call("save_task_comment", {"taskKey": key, "content": content, "idempotencyKey": idempotency_key})
 
     def transition(self, task: Task, column: str, *, idempotency_key: str) -> Task:
-        ack = self._call(
-            "update_task",
-            {
-                "taskKey": task.key,
-                "expectedVersion": task.version,
-                "column": column,
-                "idempotencyKey": idempotency_key,
-            },
-        )
+        return self.update_task(task, column=column, idempotency_key=idempotency_key)
+
+    def update_task(
+        self,
+        task: Task,
+        *,
+        description: str | None = None,
+        column: str | None = None,
+        idempotency_key: str,
+    ) -> Task:
+        params: dict[str, Any] = {
+            "taskKey": task.key,
+            "expectedVersion": task.version,
+            "idempotencyKey": idempotency_key,
+        }
+        if description is not None:
+            params["description"] = description
+            params["contentFormat"] = "markdown"
+        if column:
+            params["column"] = column
+        if "description" not in params and "column" not in params:
+            return task
+        ack = self._call("update_task", params)
         updated = ack.get("task") or {}
         if updated.get("key") != task.key or int(updated.get("version", 0)) <= task.version:
-            raise TrackerError("unconfirmed transition")
-        return self._merge_updated(task, updated, fallback_status=column)
+            raise TrackerError("unconfirmed task update")
+        merged = self._merge_updated(task, updated, fallback_status=column or task.status)
+        if description is not None and not merged.description:
+            merged = Task(
+                board_id=merged.board_id,
+                key=merged.key,
+                version=merged.version,
+                title=merged.title,
+                description=description,
+                status=merged.status,
+                labels=merged.labels,
+                task_type=merged.task_type,
+                assignee=merged.assignee,
+                url=merged.url,
+                created_at=merged.created_at,
+                updated_at=merged.updated_at,
+                sprint_id=merged.sprint_id,
+                comments=merged.comments,
+                metadata=merged.metadata,
+            )
+        return merged
 
     def create_task(
         self,

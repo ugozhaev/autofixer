@@ -93,6 +93,101 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "autofixer_list_tracker_tasks",
+        "description": "List active/pending board tasks for a project through its configured tracker adapter.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "autofixer_get_tracker_task",
+        "description": "Read full live ticket details, description, status, labels, and comments from the project tracker.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "task_key"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "task_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "autofixer_post_tracker_comment",
+        "description": "Post a sanitized comment/finding to a tracker ticket and record it in Autofixer dialog history (requires control scope).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "task_key", "text"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "task_key": {"type": "string"},
+                "text": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "autofixer_update_tracker_task",
+        "description": "Update a tracker ticket description (replace or append), transition its column, or requeue it in Autofixer (requires control scope).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "task_key"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "task_key": {"type": "string"},
+                "description": {"type": "string"},
+                "append_description": {"type": "string"},
+                "column": {"type": "string"},
+                "requeue": {"type": "boolean"},
+                "idempotency_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "autofixer_create_tracker_task",
+        "description": "Create a new ticket on a project's tracker board (requires control scope).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "title"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "title": {"type": "string"},
+                "description": {"type": "string"},
+                "task_type": {"type": "string"},
+                "labels": {"type": "array", "items": {"type": "string"}},
+                "idempotency_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "autofixer_set_task_queue",
+        "description": "Reorder a task in the worker execution queue (top/up/down/bottom/reset) or exclude/re-include it via hold/unhold (requires control scope).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "task_key"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "task_key": {"type": "string"},
+                "action": {"type": "string", "enum": ["top", "up", "down", "bottom", "reset", "hold", "unhold"]},
+                "priority": {"type": "integer", "minimum": -1000, "maximum": 1000},
+                "held": {"type": "boolean"},
+                "reason": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -190,6 +285,61 @@ class McpServer:
                 self.auth,
                 str(args["approval_id"]),
                 decision=args["decision"],
+                idempotency_key=args.get("idempotency_key"),
+            )
+        if name == "autofixer_list_tracker_tasks":
+            return self.service.list_tracker_tasks(
+                self.auth,
+                str(args["project_id"]),
+                query=str(args.get("query", "")),
+                limit=int(args.get("limit", 50)),
+            )
+        if name == "autofixer_get_tracker_task":
+            return self.service.get_tracker_task(
+                self.auth,
+                str(args["project_id"]),
+                str(args["task_key"]),
+            )
+        if name == "autofixer_post_tracker_comment":
+            return self.service.post_tracker_comment(
+                self.auth,
+                str(args["project_id"]),
+                str(args["task_key"]),
+                text=str(args["text"]),
+                idempotency_key=args.get("idempotency_key"),
+            )
+        if name == "autofixer_update_tracker_task":
+            return self.service.update_tracker_task(
+                self.auth,
+                str(args["project_id"]),
+                str(args["task_key"]),
+                description=str(args["description"]) if "description" in args and args["description"] is not None else None,
+                append_description=str(args["append_description"]) if "append_description" in args and args["append_description"] is not None else None,
+                column=str(args["column"]) if args.get("column") else None,
+                requeue=bool(args.get("requeue", False)),
+                idempotency_key=args.get("idempotency_key"),
+            )
+        if name == "autofixer_create_tracker_task":
+            return self.service.create_tracker_task(
+                self.auth,
+                str(args["project_id"]),
+                title=str(args["title"]),
+                description=str(args.get("description", "")),
+                task_type=str(args.get("task_type", "Task")),
+                labels=list(args.get("labels") or []),
+                idempotency_key=args.get("idempotency_key"),
+            )
+        if name == "autofixer_set_task_queue":
+            raw_prio = args.get("priority")
+            raw_held = args.get("held")
+            return self.service.set_task_queue(
+                self.auth,
+                str(args["project_id"]),
+                str(args["task_key"]),
+                action=str(args.get("action", "")),
+                priority=int(raw_prio) if raw_prio is not None and not isinstance(raw_prio, bool) else None,
+                held=bool(raw_held) if isinstance(raw_held, bool) else None,
+                reason=str(args["reason"]) if "reason" in args and args["reason"] is not None else None,
                 idempotency_key=args.get("idempotency_key"),
             )
         raise ValueError(f"unknown MCP tool: {name}")

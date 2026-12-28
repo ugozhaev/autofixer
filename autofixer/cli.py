@@ -6,15 +6,20 @@ from pathlib import Path
 import time
 import tomllib
 from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 from uuid import uuid4
 
+from .control.health import ServiceHealthMonitor
 from .control.http import ControlHttpServer
 from .control.service import AuthContext, ControlService, TokenScope
-from .core.budgets import BudgetManager, GlobalLimits, is_task_stale, order_tasks_fresh_first
+from .core.budgets import BudgetManager, GlobalLimits, is_task_stale, order_tasks_fresh_first, order_tasks_with_queue_controls
 from .core.lease import KeeperLease, LocalLease
 from .core.models import MonitorConfig, ProjectProfile
 from .core.profiles import load_profile, load_profiles_dir, profile_json_schema
 from .core.receipts import ReceiptStore
+from .core.security import contains_secrets
 from .llm.executor import AuthorExecutor, ContainerLLMProvider
 from .llm.router import ModelCatalog, ModelRouter, TierSpec
 from .monitors.base import LogMonitorSource
@@ -199,6 +204,8 @@ def make_intake_handler(
         task_type: str = "",
         idempotency_key: str = "",
     ) -> dict[str, Any]:
+        if contains_secrets(text):
+            raise ValueError("intake text contains a secret")
         profile = by_id.get(project_id)
         if profile is None:
             raise ValueError(f"unknown project_id for ticket creation: {project_id!r}")
@@ -206,7 +213,7 @@ def make_intake_handler(
         if tracker is None:
             raise ValueError(f"tracker not configured for board: {profile.tracker.board_id!r}")
         draft = formalizer.from_message(profile, text, run_id=str(uuid4()))
-        merged_labels = tuple(dict.fromkeys([*labels, *draft.labels])) if labels else (draft.labels or profile.tracker.labels)
+        merged_labels = tuple(dict.fromkeys([*profile.tracker.labels, *labels, *draft.labels]))
         eff_type = task_type or _WORK_TYPE_TO_TASK_TYPE.get(draft.work_type, "Bug")
         description = f"Source: `{source}` (`{actor}`)\n\n{draft.description}"
         if isinstance(tracker, VibeTracker):
@@ -224,7 +231,14 @@ def make_intake_handler(
                 labels=merged_labels,
                 task_type=eff_type,
             )
-        return {"ticket_key": created.key, "project_id": profile.id, "ticket_url": created.url}
+        return {
+            "ticket_key": created.key,
+            "project_id": profile.id,
+            "ticket_url": created.url,
+            "title": draft.title,
+            "task_type": eff_type,
+            "board_status": profile.tracker.todo,
+        }
 
     return _handle
 
@@ -294,7 +308,12 @@ def _apply_outcome_to_board(
 
     c_idem = f"autofixer-{claimed.key}-{claimed.version}-comment"
     t_idem = f"autofixer-{claimed.key}-{claimed.version}-finish"
-    target_col = profile.tracker.review if outcome.success else profile.tracker.rework
+    if outcome.status in ("already_done", "obsolete", "merged") and profile.tracker.done:
+        target_col = profile.tracker.done
+    elif outcome.success:
+        target_col = profile.tracker.review
+    else:
+        target_col = profile.tracker.rework
     if store is not None:
         safe_post_comment(
             store,
@@ -305,7 +324,7 @@ def _apply_outcome_to_board(
             body=outcome.summary,
             idempotency_key=c_idem,
         )
-        safe_transition(
+        moved = safe_transition(
             store,
             adapter,
             project_id=profile.id,
@@ -315,6 +334,13 @@ def _apply_outcome_to_board(
             target_column=target_col,
             idempotency_key=t_idem,
         )
+        if moved and hasattr(store, "sync_task_board_state"):
+            store.sync_task_board_state(
+                profile.id,
+                claimed.key,
+                board_status=target_col,
+                sprint_id=str(getattr(claimed, "sprint_id", "") or ""),
+            )
     else:
         adapter.post_comment(claimed.key, outcome.summary, idempotency_key=c_idem)
         adapter.transition(claimed, target_col, idempotency_key=t_idem)
@@ -364,6 +390,32 @@ def _run_poll_cycle(
 
     for bid, tasks in pending.items():
         board_profiles = by_board[bid]
+        store.replace_board_queue_items(
+            bid,
+            [
+                {
+                    "task_key": t.key,
+                    "title": t.title,
+                    "status": t.status,
+                    "ticket_url": t.url,
+                    "task_type": t.task_type,
+                    "sprint_id": t.sprint_id,
+                    "created_at": t.created_at,
+                    "board_position": idx,
+                }
+                for idx, t in enumerate(tasks)
+            ],
+        )
+        for p in board_profiles:
+            for t in tasks:
+                store.sync_task_board_state(
+                    p.id,
+                    t.key,
+                    board_status=t.status,
+                    task_title=t.title,
+                    ticket_url=t.url,
+                    sprint_id=t.sprint_id,
+                )
         summary["boards"][bid] = {
             "projects": [p.id for p in board_profiles],
             "pending": len(tasks),
@@ -376,6 +428,71 @@ def _run_poll_cycle(
             {"board_id": bid, "pending": len(tasks), "keys": [t.key for t in tasks[:20]]},
             project_id=board_profiles[0].id,
         )
+
+    # Sync live tracker board_status + titles for non-running tracked tasks (batched & 5-min throttled across processes)
+    now_ts = time.time()
+    last_sync_raw = store.get_flag("sync:board_state:last_ts") or "0"
+    try:
+        last_sync_ts = float(last_sync_raw)
+    except ValueError:
+        last_sync_ts = 0.0
+    if now_ts - last_sync_ts >= 300.0 and pending:
+        store.set_flag("sync:board_state:last_ts", str(int(now_ts)))
+        profiles_by_id = {p.id: p for p in profiles}
+        sync_targets = list(dict.fromkeys(store.list_tasks_for_board_sync(limit=40) + store.list_tasks_missing_title(limit=20)))
+        grouped_by_board: dict[str, list[tuple[str, str]]] = {}
+        for pid, tk in sync_targets[:50]:
+            prof = profiles_by_id.get(pid)
+            if prof is None or prof.tracker.board_id not in pending:
+                continue
+            grouped_by_board.setdefault(prof.tracker.board_id, []).append((pid, tk))
+        for bid, pairs in grouped_by_board.items():
+            sync_adapter = poller.adapters.get(bid)
+            if sync_adapter is None:
+                continue
+            batch_fn = getattr(sync_adapter, "get_tasks_batch", None)
+            if callable(batch_fn):
+                try:
+                    batch_map = batch_fn([tk for _, tk in pairs])
+                    for pid, tk in pairs:
+                        task_obj = batch_map.get(tk)
+                        if task_obj is not None:
+                            store.sync_task_board_state(
+                                pid,
+                                tk,
+                                board_status=task_obj.status,
+                                task_title=task_obj.title,
+                                ticket_url=task_obj.url,
+                                sprint_id=task_obj.sprint_id,
+                            )
+                except Exception:
+                    continue
+            else:
+                for pid, tk in pairs:
+                    try:
+                        task_obj = sync_adapter.get_task(tk)
+                        store.sync_task_board_state(
+                            pid,
+                            tk,
+                            board_status=task_obj.status,
+                            task_title=task_obj.title,
+                            ticket_url=task_obj.url,
+                            sprint_id=task_obj.sprint_id,
+                        )
+                    except Exception:
+                        continue
+        # Sync active + closed sprint metadata once per healthy sprint-enabled board (throttled to 5 min)
+        for bid in pending:
+            sp_adapter = poller.adapters.get(bid)
+            if sp_adapter is None or not getattr(sp_adapter.capabilities, "supports_sprints", False):
+                continue
+            list_sp_fn = getattr(sp_adapter, "list_sprints", None)
+            if callable(list_sp_fn):
+                try:
+                    sprints = list_sp_fn(statuses=("active", "closed"), limit=20)
+                    store.upsert_board_sprints(bid, sprints)
+                except Exception:
+                    continue
 
     for bid, health in poller.health.items():
         if bid not in summary["boards"]:
@@ -423,13 +540,37 @@ def _run_poll_cycle(
     auditor = TicketAuditor(router)
     guard = SelfRepairGuard()
 
-    for bid, tasks in pending.items():
+    waiting_deps = store.list_dependencies(status="waiting")
+    blocked_by_board: dict[str, set[str]] = {}
+    dep_pairs_by_board: dict[str, list[tuple[str, str]]] = {}
+    for dep in waiting_deps:
+        dbid = str(dep.get("board_id") or "")
+        bkey = str(dep.get("blocked_key") or "")
+        blkr = str(dep.get("blocker_key") or "")
+        if dbid and bkey:
+            blocked_by_board.setdefault(dbid, set()).add(bkey)
+            if blkr and ":" not in blkr:
+                dep_pairs_by_board.setdefault(dbid, []).append((blkr, bkey))
+
+    # Prioritize self_repair boards strictly ahead of standard project boards.
+    ordered_boards = sorted(
+        pending.items(),
+        key=lambda item: (0 if any(p.mode == "self_repair" for p in by_board[item[0]]) else 1, item[0]),
+    )
+    for bid, tasks in ordered_boards:
         board_profiles = by_board[bid]
         if not tasks or all(budgets.is_paused(p.id) for p in board_profiles):
             continue
         adapter = poller.adapters[bid]
         stale_days = min(p.backlog.stale_after_days for p in board_profiles)
-        ordered_tasks = order_tasks_fresh_first(tasks, stale_days)
+        board_controls = store.get_queue_controls_for_board(bid)
+        ordered_tasks = order_tasks_with_queue_controls(
+            tasks,
+            stale_days,
+            board_controls,
+            blocked_keys=blocked_by_board.get(bid),
+            blocker_pairs=dep_pairs_by_board.get(bid),
+        )
         for candidate in ordered_tasks:
             profile = board_profiles[0]
             work_type = "bug"
@@ -621,8 +762,27 @@ def main(argv: list[str] | None = None) -> int:
     p_sup.add_argument("--state-dir", type=Path)
     p_sup.add_argument("--execution", type=Path)
 
+    p_dt = sub.add_parser("dialog-tracker", help="Read/update the project tracker via Autofixer Control API from an interactive dialog")
+    p_dt.add_argument("action", choices=("show", "list", "comment", "update", "create"))
+    p_dt.add_argument("--url", default="", help="Control API base URL (defaults to AUTOFIXER_URL or http://127.0.0.1:8420)")
+    p_dt.add_argument("--project", default="", help="Project ID (defaults to AUTOFIXER_PROJECT_ID)")
+    p_dt.add_argument("--task", default="", help="Task key (defaults to AUTOFIXER_TASK_KEY)")
+    p_dt.add_argument("--query", default="", help="Optional filter for list")
+    p_dt.add_argument("--limit", type=int, default=30)
+    p_dt.add_argument("--text", default="", help="Comment text (for comment)")
+    p_dt.add_argument("--title", default="", help="Ticket title (for create)")
+    p_dt.add_argument("--description", default=None, help="Full description (for create or replace in update)")
+    p_dt.add_argument("--append-description", default=None, help="Append markdown section to description (for update)")
+    p_dt.add_argument("--column", default="", help="Target board column (for update)")
+    p_dt.add_argument("--requeue", action="store_true", help="Release quarantine and move task back to TODO (for update)")
+    p_dt.add_argument("--type", dest="task_type", default="Task", help="Ticket type (for create)")
+    p_dt.add_argument("--label", action="append", default=[], help="Optional ticket label (repeatable, for create)")
+
     args = parser.parse_args(argv)
     configure_logging(os.environ.get("AUTOFIXER_LOG_LEVEL", "INFO"))
+
+    if args.command == "dialog-tracker":
+        return _run_dialog_tracker_cli(args)
 
     if args.command == "validate-profile":
         if args.schema:
@@ -752,6 +912,19 @@ def main(argv: list[str] | None = None) -> int:
                 body=f"Все PR по задаче смерджены оператором ({actor}):\n{pr_lines}",
                 idempotency_key=f"autofixer-{task_key}-merged-{actor}",
             )
+            if prof.tracker.done:
+                moved_done = safe_transition(
+                    store,
+                    adapter,
+                    project_id=project_id,
+                    board_id=prof.tracker.board_id,
+                    task=None,
+                    task_key=task_key,
+                    target_column=prof.tracker.done,
+                    idempotency_key=f"autofixer-{task_key}-merged-done-{actor}",
+                )
+                if moved_done and hasattr(store, "sync_task_board_state"):
+                    store.sync_task_board_state(project_id, task_key, board_status=prof.tracker.done)
             for dep in store.list_dependencies(status="waiting", project_id=project_id):
                 if str(dep.get("blocker_key") or "") != task_key:
                     continue
@@ -784,9 +957,127 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 store.mark_dependency_unblocked(str(dep["dep_id"]))
                 unblocked.append(blocked_key)
+        # Also unblock cross-project/cross-board tasks waiting on this self-repair ticket.
+        sr_blocker_key = f"self_repair:{project_id}:{task_key}"
+        profiles_by_id = {p.id: p for p in profiles}
+        for dep in store.list_dependencies(status="waiting"):
+            if str(dep.get("reason") or "") != "self_repair_needed":
+                continue
+            if str(dep.get("blocker_key") or "") != sr_blocker_key:
+                continue
+            dep_pid = str(dep.get("project_id") or "")
+            dep_prof = profiles_by_id.get(dep_pid)
+            dep_adapter = unique_trackers.get(dep_prof.tracker.board_id) if dep_prof is not None else None
+            if dep_prof is None or dep_adapter is None:
+                continue
+            blocked_key = str(dep["blocked_key"])
+            safe_post_comment(
+                store,
+                dep_adapter,
+                project_id=dep_pid,
+                board_id=dep_prof.tracker.board_id,
+                task_key=blocked_key,
+                body=f"Задача самопочинки {task_key} смерджена ({actor}); возвращаю {blocked_key} в «{dep_prof.tracker.todo}» для повторного запуска.",
+                idempotency_key=f"autofixer-sr-merge-comment-{dep['dep_id']}",
+            )
+            moved_todo = safe_transition(
+                store,
+                dep_adapter,
+                project_id=dep_pid,
+                board_id=dep_prof.tracker.board_id,
+                task=None,
+                task_key=blocked_key,
+                target_column=dep_prof.tracker.todo,
+                idempotency_key=f"autofixer-sr-merge-move-{dep['dep_id']}",
+            )
+            if moved_todo and hasattr(store, "sync_task_board_state"):
+                store.sync_task_board_state(dep_pid, blocked_key, board_status=dep_prof.tracker.todo)
+            store.mark_dependency_unblocked(str(dep["dep_id"]))
+            unblocked.append(blocked_key)
         return {"commented": commented, "unblocked": unblocked}
 
     receipt_stores = {p.id: ReceiptStore(sdir / "receipts" / f"{p.id}.json") for p in profiles}
+    def task_sync_handler(project_id: str, task_key: str) -> dict[str, Any]:
+        prof = {p.id: p for p in profiles}.get(project_id)
+        if prof is None:
+            return {"synced": False, "reason": f"unknown project {project_id}"}
+        adapter = unique_trackers.get(prof.tracker.board_id)
+        if adapter is None:
+            return {"synced": False, "reason": "tracker not available"}
+        task_obj = adapter.get_task(task_key)
+        store.sync_task_board_state(
+            project_id,
+            task_key,
+            board_status=task_obj.status,
+            task_title=task_obj.title,
+            ticket_url=task_obj.url,
+            sprint_id=task_obj.sprint_id,
+        )
+        return {"synced": True, "board_status": task_obj.status, "task_title": task_obj.title}
+
+    def task_comment_handler(project_id: str, task_key: str, text: str, requeue: bool) -> dict[str, Any]:
+        prof = {p.id: p for p in profiles}.get(project_id)
+        if prof is None:
+            return {"commented": False, "requeued": False, "reason": f"unknown project {project_id}"}
+        adapter = unique_trackers.get(prof.tracker.board_id)
+        if adapter is None:
+            return {"commented": False, "requeued": False, "reason": "tracker not available"}
+        posted = safe_post_comment(
+            store,
+            adapter,
+            project_id=project_id,
+            board_id=prof.tracker.board_id,
+            task_key=task_key,
+            body=f"Дополнительная информация от оператора:\n{text}",
+            idempotency_key=f"op-note-{project_id}-{task_key}-{uuid4().hex[:8]}",
+        )
+        board_status = ""
+        requeued = False
+        moved = True
+        if requeue:
+            moved = safe_transition(
+                store,
+                adapter,
+                project_id=project_id,
+                board_id=prof.tracker.board_id,
+                task=None,
+                task_key=task_key,
+                target_column=prof.tracker.todo,
+                idempotency_key=f"op-requeue-{project_id}-{task_key}-{uuid4().hex[:8]}",
+            )
+            board_status = prof.tracker.todo
+            requeued = moved
+        return {
+            "commented": posted,
+            "requeued": requeued,
+            "queued": not posted or (requeue and not moved),
+            "board_status": board_status,
+        }
+
+    def tracker_lookup(project_id: str) -> Any:
+        prof = {p.id: p for p in profiles}.get(project_id)
+        if prof is None:
+            return None
+        return unique_trackers.get(prof.tracker.board_id)
+
+    obs_cfg = exec_cfg.get("observability") or {}
+    ch_cfg = obs_cfg.get("clickhouse") or {}
+    ch_endpoint = str(ch_cfg.get("endpoint") or "").strip() if bool(ch_cfg.get("enabled")) else ""
+    proxy_url = ""
+    if optional_router is not None:
+        net = optional_router.catalog.network
+        if net.mode == "proxy" and net.proxy_url:
+            proxy_url = net.proxy_url
+    health_monitor = (
+        ServiceHealthMonitor(
+            profiles,
+            proxy_url=proxy_url,
+            clickhouse_endpoint=ch_endpoint,
+        )
+        if profiles
+        else None
+    )
+
     service = ControlService(
         store=store,
         journal=journal,
@@ -799,6 +1090,11 @@ def main(argv: list[str] | None = None) -> int:
         approval_resume_handler=approval_resume_handler,
         hosting_factory=_hosting_factory,
         merge_post_hook=merge_post_hook,
+        task_sync_handler=task_sync_handler,
+        task_comment_handler=task_comment_handler,
+        tracker_lookup=tracker_lookup,
+        health_monitor=health_monitor,
+        router=optional_router,
     )
 
     try:
@@ -853,7 +1149,41 @@ def main(argv: list[str] | None = None) -> int:
                         time.sleep(max(10, args.poll_interval))
 
                 threading.Thread(target=_bg_poll, daemon=True).start()
-            server = ControlHttpServer(service, tokens=tokens, host=host, port=port)
+            import threading as _bg_threading
+
+            def _bg_dialog_meter() -> None:
+                meter_auth = AuthContext(actor="dialog-meter", scope="control")
+                while True:
+                    try:
+                        service.sync_active_dialog_sessions(meter_auth)
+                    except Exception:
+                        pass
+                    time.sleep(15)
+
+            _bg_threading.Thread(target=_bg_dialog_meter, daemon=True).start()
+            if health_monitor is not None:
+                def _bg_health() -> None:
+                    while True:
+                        try:
+                            health_monitor.refresh()
+                        except Exception:
+                            pass
+                        time.sleep(60)
+
+                _bg_threading.Thread(target=_bg_health, daemon=True).start()
+            tg_allowed = {
+                u.strip()
+                for u in os.environ.get("AUTOFIXER_TELEGRAM_ALLOWED_USERS", "").split(",")
+                if u.strip()
+            }
+            server = ControlHttpServer(
+                service,
+                tokens=tokens,
+                host=host,
+                port=port,
+                telegram_bot_token=os.environ.get("AUTOFIXER_TELEGRAM_BOT_TOKEN", "").strip(),
+                telegram_allowed_users=tg_allowed,
+            )
             server.serve_forever()
             return 0
 
@@ -908,6 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_user_ids=allowed_users,
                 allowed_chat_ids=allowed_chats,
                 channel_matcher=matcher,
+                webapp_url=os.environ.get("AUTOFIXER_TELEGRAM_WEBAPP_URL", "").strip(),
             )
             bot = TelegramBotAdapter(gateway)
             if args.once:
@@ -1102,6 +1433,108 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         store.close()
     return 0
+
+
+def _load_local_control_token() -> str:
+    for key in ("AUTOFIXER_CONTROL_TOKEN", "AUTOFIXER_READ_TOKEN"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    env_file = Path(os.environ.get("AUTOFIXER_CONTROL_ENV_FILE", "~/.config/autofixer/control.env")).expanduser()
+    if env_file.is_file() and not env_file.is_symlink():
+        parsed: dict[str, str] = {}
+        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            k, v = line.split("=", 1)
+            parsed[k.strip()] = v.strip().strip('"').strip("'")
+        for key in ("AUTOFIXER_CONTROL_TOKEN", "AUTOFIXER_READ_TOKEN"):
+            if parsed.get(key):
+                return parsed[key]
+    return ""
+
+
+def _run_dialog_tracker_cli(args: argparse.Namespace) -> int:
+    base_url = (str(args.url or os.environ.get("AUTOFIXER_URL") or "http://127.0.0.1:8420")).rstrip("/")
+    project_id = str(args.project or os.environ.get("AUTOFIXER_PROJECT_ID") or "").strip()
+    task_key = str(args.task or os.environ.get("AUTOFIXER_TASK_KEY") or "").strip()
+    if not project_id:
+        print(json.dumps({"error": "missing --project or AUTOFIXER_PROJECT_ID"}, ensure_ascii=False))
+        return 2
+    token = _load_local_control_token()
+    if not token:
+        print(json.dumps({"error": "missing control token (AUTOFIXER_CONTROL_TOKEN or ~/.config/autofixer/control.env)"}, ensure_ascii=False))
+        return 2
+
+    method = "GET"
+    payload: dict[str, Any] | None = None
+    enc_pid = urllib.parse.quote(project_id, safe="")
+    enc_tk = urllib.parse.quote(task_key, safe="")
+
+    if args.action == "list":
+        qs = urllib.parse.urlencode({"q": str(args.query or ""), "limit": int(args.limit or 30)})
+        path = f"/api/v1/projects/{enc_pid}/tracker/tasks?{qs}"
+    elif args.action == "show":
+        if not task_key:
+            print(json.dumps({"error": "missing --task or AUTOFIXER_TASK_KEY"}, ensure_ascii=False))
+            return 2
+        path = f"/api/v1/tasks/{enc_pid}/{enc_tk}/tracker"
+    elif args.action == "comment":
+        if not task_key:
+            print(json.dumps({"error": "missing --task or AUTOFIXER_TASK_KEY"}, ensure_ascii=False))
+            return 2
+        method = "POST"
+        path = f"/api/v1/tasks/{enc_pid}/{enc_tk}/tracker/comment"
+        payload = {"text": str(args.text or "")}
+    elif args.action == "update":
+        if not task_key:
+            print(json.dumps({"error": "missing --task or AUTOFIXER_TASK_KEY"}, ensure_ascii=False))
+            return 2
+        method = "POST"
+        path = f"/api/v1/tasks/{enc_pid}/{enc_tk}/tracker/update"
+        payload = {"requeue": bool(args.requeue)}
+        if args.description is not None:
+            payload["description"] = str(args.description)
+        if args.append_description is not None:
+            payload["append_description"] = str(args.append_description)
+        if args.column:
+            payload["column"] = str(args.column)
+    elif args.action == "create":
+        method = "POST"
+        path = f"/api/v1/projects/{enc_pid}/tracker/tasks"
+        payload = {
+            "title": str(args.title or ""),
+            "description": str(args.description or ""),
+            "task_type": str(args.task_type or "Task"),
+            "labels": list(args.label or []),
+        }
+    else:
+        print(json.dumps({"error": f"unsupported action: {args.action}"}, ensure_ascii=False))
+        return 2
+
+    headers = {"Authorization": f"Bearer {token}"}
+    data: bytes | None = None
+    if method == "POST":
+        headers["Content-Type"] = "application/json"
+        headers["Idempotency-Key"] = f"cli-{uuid4().hex[:12]}"
+        data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+
+    req = urllib.request.Request(f"{base_url}{path}", data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8")
+            print(raw)
+            return 0
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        print(err_body or json.dumps({"error": f"HTTP {exc.code}"}, ensure_ascii=False))
+        return 1
+    except urllib.error.URLError as exc:
+        print(json.dumps({"error": str(exc.reason)}, ensure_ascii=False))
+        return 1
 
 
 if __name__ == "__main__":

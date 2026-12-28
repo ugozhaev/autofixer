@@ -110,10 +110,13 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual(len(alerts), 1)
                 self.assertIn("ap-risk-1", alerts[0])
 
-                # Dependencies recorded for both APP-1 and APP-2 on mcp_key
+                # Dependencies recorded for both APP-1 and APP-2 on mcp_key (plus self-repair blocker)
                 deps = store.list_dependencies(status="waiting", project_id="app")
-                self.assertEqual({d["blocked_key"] for d in deps}, {"APP-1", "APP-2"})
-                self.assertTrue(all(d["blocker_key"] == mcp_key for d in deps))
+                mcp_deps = [d for d in deps if d["reason"] == "mcp_capability_needed"]
+                sr_deps = [d for d in deps if d["reason"] == "self_repair_needed"]
+                self.assertEqual({d["blocked_key"] for d in mcp_deps}, {"APP-1", "APP-2"})
+                self.assertTrue(all(d["blocker_key"] == mcp_key for d in mcp_deps))
+                self.assertEqual({d["blocked_key"] for d in sr_deps}, {"APP-1", "APP-2"})
 
                 # Second sweep does not duplicate self-repair ticket or repeat alert
                 res2 = sup.sweep(apply=True)
@@ -128,7 +131,11 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual({u["blocked_key"] for u in res3["unblocked_tasks"]}, {"APP-1", "APP-2"})
                 self.assertEqual(board_app.get_task("APP-1").status, "TO DO")
                 self.assertEqual(board_app.get_task("APP-2").status, "TO DO")
-                self.assertEqual(store.list_dependencies(status="waiting", project_id="app"), [])
+                remaining_mcp = [
+                    d for d in store.list_dependencies(status="waiting", project_id="app")
+                    if d["reason"] == "mcp_capability_needed"
+                ]
+                self.assertEqual(remaining_mcp, [])
             finally:
                 store.close()
 
@@ -467,6 +474,221 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual(board.get_task(t_ext_declined.key).status, "TO DO")
                 self.assertTrue(any("pull-requests/902" in c for c in board.get_task(t_ext_declined.key).comments))
                 self.assertEqual(len(res_dedup["unblocked_tasks"]), 3)
+            finally:
+                store.close()
+
+    def test_supervisor_transitions_merged_pr_to_done_and_never_overrides_newer_already_done(self):
+        import subprocess
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "repair/m-1-v1"], cwd=repo, check=True, capture_output=True)
+            (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "fix"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "merge", "--no-ff", "repair/m-1-v1", "-m", "merge fix"], cwd=repo, check=True, capture_output=True)
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                cfg = TrackerConfig(board_id="b-m", type="memory", done="DONE")
+                prof = ProjectProfile(
+                    id="app",
+                    repos={"app": RepoConfig(alias="app", path=repo, base="main", edit_paths=("**",))},
+                    tracker=cfg,
+                )
+                board = InMemoryTracker(cfg)
+                t1 = Task(board_id="b-m", key="M-1", version=1, title="Merged PR", description="D", status="CODE REVIEW")
+                t2 = Task(board_id="b-m", key="M-2", version=1, title="Already done", description="D", status="IN PROGRESS")
+                board.seed(t1)
+                board.seed(t2)
+
+                # Case 1: latest run is published & branch already merged -> supervisor marks merged + moves ticket to DONE
+                store.upsert_run(
+                    run_id="r-m1",
+                    project_id="app",
+                    board_id="b-m",
+                    task_key="M-1",
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="published",
+                    branch="repair/m-1-v1",
+                    pr_urls={"app": "https://example.test/pr/1"},
+                )
+
+                # Case 2: older published run + newer already_done run -> supervisor must NOT emit late pr_merged,
+                # only reconcile open board card to DONE without touching run status.
+                store.upsert_run(
+                    run_id="r-m2-old",
+                    project_id="app",
+                    board_id="b-m",
+                    task_key="M-2",
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="published",
+                    branch="repair/m-1-v1",
+                    pr_urls={"app": "https://example.test/pr/2"},
+                )
+                time.sleep(0.02)
+                store.upsert_run(
+                    run_id="r-m2-new",
+                    project_id="app",
+                    board_id="b-m",
+                    task_key="M-2",
+                    task_version=2,
+                    work_type="bug",
+                    complexity="low",
+                    status="already_done",
+                    summary="Audit verdict=already_done",
+                )
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[prof],
+                    trackers_by_board={"b-m": board},
+                )
+                rep = sup.sweep(apply=True)
+                self.assertEqual([x["task_key"] for x in rep["merged_prs"]], ["M-1"])
+                self.assertEqual(board.get_task("M-1").status, "DONE")
+                self.assertEqual(board.get_task("M-2").status, "DONE")
+                self.assertEqual(store.get_run("r-m2-old")["status"], "published")
+                self.assertEqual(store.get_run("r-m2-new")["status"], "already_done")
+                m2_merge_events = [e for e in store.list_events(project_id="app", limit=20) if e["task_key"] == "M-2" and e["stage"] == "pr_merged"]
+                self.assertEqual(m2_merge_events, [])
+            finally:
+                store.close()
+
+    def test_self_repair_quota_ignores_closed_tickets_and_unblocks_affected_tasks_cross_board(self):
+        from autofixer.workflows.investigator import IncidentDiagnosis
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_repo = root / "app"
+            sr_repo = root / "sr"
+            app_repo.mkdir()
+            sr_repo.mkdir()
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+
+                tr_app = TrackerConfig(board_id="b-app", type="memory", todo="TO DO", progress="IN PROGRESS", done="DONE")
+                tr_sr = TrackerConfig(board_id="b-sr", type="memory", todo="TO DO", progress="IN PROGRESS", done="DONE")
+                prof_app = ProjectProfile(
+                    id="checker",
+                    repos={"app": RepoConfig(alias="app", path=app_repo, edit_paths=("**",))},
+                    tracker=tr_app,
+                )
+                prof_sr = ProjectProfile(
+                    id="autofixer-self",
+                    mode="self_repair",
+                    repos={"core": RepoConfig(alias="core", path=sr_repo, edit_paths=("**",))},
+                    tracker=tr_sr,
+                )
+                board_app = InMemoryTracker(tr_app)
+                board_sr = InMemoryTracker(tr_sr)
+                t_aff = Task(board_id="b-app", key="CHK-1", version=1, title="Bug", description="D", status="IN PROGRESS")
+                board_app.seed(t_aff)
+
+                # Seed 3 already-closed self-repair fingerprints within 24h -> must NOT exhaust quota!
+                for idx in (1, 2, 3):
+                    tk = f"OLD-{idx}"
+                    store.upsert_run(
+                        run_id=f"r-old-{idx}",
+                        project_id="autofixer-self",
+                        board_id="b-sr",
+                        task_key=tk,
+                        task_version=1,
+                        work_type="bug",
+                        complexity="low",
+                        status="failed",
+                    )
+                    store.sync_task_board_state("autofixer-self", tk, board_status="closed")
+                    store.upsert_fingerprint(
+                        fingerprint=f"supervisor:sr:old{idx}",
+                        project_id="autofixer-self",
+                        monitor_name="supervisor",
+                        count_delta=2,
+                        cooldown_until=9999999999.0,
+                        status="ticketed",
+                        ticket_key=tk,
+                    )
+
+                # Seed crashed running task on checker board (old updated_at)
+                store.upsert_run(
+                    run_id="r-chk-1",
+                    project_id="checker",
+                    board_id="b-app",
+                    task_key="CHK-1",
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="running",
+                )
+                old_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'r-chk-1'", (old_ts,))
+                store._conn.commit()
+
+                class _FakeInv:
+                    def diagnose(self, **kwargs):
+                        return IncidentDiagnosis(
+                            summary="Crash in workspace.py",
+                            root_cause="Slash in branch name",
+                            suspected_file="autofixer/vcs/workspace.py",
+                            recommended_action="Fix resolve_base_ref",
+                            is_engine_bug=True,
+                            model="test",
+                        )
+
+                def fake_intake(source, actor, project_id, text, **kwargs):
+                    created = board_sr.create_task(title="Fix resolve_base_ref", description=text)
+                    return {"ticket_key": created.key, "project_id": project_id, "ticket_url": ""}
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[prof_app, prof_sr],
+                    trackers_by_board={"b-app": board_app, "b-sr": board_sr},
+                    intake_handler=fake_intake,
+                    investigator=_FakeInv(),  # type: ignore[arg-type]
+                    is_run_active_fn=lambda _r: False,
+                )
+                rep1 = sup.sweep(apply=True, max_self_repair_per_day=3)
+                self.assertEqual(len(rep1["self_repair_tickets"]), 1)
+                sr_key = rep1["self_repair_tickets"][0]["ticket_key"]
+                deps = store.list_dependencies(status="waiting")
+                self.assertEqual(len(deps), 1)
+                self.assertEqual(deps[0]["blocked_key"], "CHK-1")
+                self.assertEqual(deps[0]["blocker_key"], f"self_repair:autofixer-self:{sr_key}")
+
+                # Before self-repair ticket is DONE, CHK-1 stays IN PROGRESS
+                rep2 = sup.sweep(apply=True)
+                self.assertEqual(rep2["unblocked_tasks"], [])
+                self.assertEqual(board_app.get_task("CHK-1").status, "IN PROGRESS")
+
+                # Once self-repair ticket moves to DONE on board_sr, CHK-1 on board_app auto-returns to TO DO
+                board_sr.transition(board_sr.get_task(sr_key), "DONE", idempotency_key="sr-done-1")
+                rep3 = sup.sweep(apply=True)
+                self.assertEqual(len(rep3["unblocked_tasks"]), 1)
+                self.assertEqual(board_app.get_task("CHK-1").status, "TO DO")
+                self.assertEqual(store.list_dependencies(status="waiting"), [])
+                self.assertTrue(any(sr_key in c for c in board_app.comments_for("CHK-1")))
             finally:
                 store.close()
 

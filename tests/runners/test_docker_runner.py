@@ -28,6 +28,7 @@ class TestDockerRunner(unittest.TestCase):
         self.assertIn("docker/candidate.compose.yaml", cmd)
         compose_text = (Path(__file__).resolve().parents[2] / "docker/candidate.compose.yaml").read_text(encoding="utf-8")
         self.assertIn("network_mode: none", compose_text)
+        self.assertIn("PYTHONDONTWRITEBYTECODE", compose_text)
         for key in env:
             self.assertFalse(key.upper().endswith("_PROXY"))
             self.assertNotIn("VPN", key.upper())

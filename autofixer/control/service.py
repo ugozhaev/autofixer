@@ -1,20 +1,90 @@
 """Unified Command/Query Service API backing CLI, HTTP/SSE, Web UI, Herdr mod, messengers, and MCP."""
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import inspect
+import os
+from pathlib import Path
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
-from ..core.budgets import BudgetManager
-from ..core.models import ProjectProfile
+from ..core.budgets import BudgetManager, enforce_dependency_order, is_task_stale
+from ..core.models import BudgetPolicy, ProjectProfile, Task
 from ..core.receipts import ReceiptStore
-from ..core.security import redact_text
+from ..core.security import contains_secrets, redact_text
 from ..core.summary import format_approval_summary, format_run_summary
 from ..observability.journal import EventJournal
-from ..observability.store import StateStore
+from ..observability.store import TERMINAL_BOARD_STATUSES, StateStore
+from ..trackers.outbox import safe_post_comment, safe_transition
+from ..triage.classifier import TaskClassifier
+from ..triage.formalizer import TicketFormalizer
 from ..vcs.publish import check_merge_conflicts
+from .dialog_usage import collect_session_usage_delta, session_marker
+from .health import ServiceHealthMonitor
 
 TokenScope = Literal["read", "intake", "control"]
 SCOPE_ORDER = {"read": 1, "intake": 2, "control": 3}
+
+_ACTIVE_STATUSES = {"running"}
+_ATTENTION_STATUSES = {"awaiting_approval", "published"}
+_PROBLEM_STATUSES = {
+    "failed",
+    "rejected",
+    "needs_info",
+    "needs_human",
+    "budget_exhausted",
+    "paused",
+    "error",
+    "timed_out",
+}
+_DONE_STATUSES = {"merged", "already_done", "obsolete", "skipped_type"}
+
+
+def _format_blocker_badge(reason: str, label: str) -> str:
+    r = str(reason or "").strip().lower()
+    if r == "mcp_capability_needed":
+        return f"ждёт MCP {label}"
+    if r == "self_repair_needed":
+        return f"ждёт самопочинку {label}"
+    if r == "duplicate_of":
+        return f"дубль {label}"
+    return f"ждёт {label}"
+
+
+def _format_blocker_label(blocker_key: str) -> str:
+    raw = str(blocker_key or "").strip()
+    if raw.startswith("self_repair:"):
+        parts = raw.split(":", 2)
+        if len(parts) == 3 and parts[2].strip():
+            return parts[2].strip()
+    if raw.startswith("pr:"):
+        spec = raw.partition("|")[0]
+        parts = spec.split(":")
+        if len(parts) >= 3:
+            return f"PR {parts[1]} #{parts[2]}"
+    return raw
+
+
+def classify_status_group(status: str, *, has_pending_approval: bool = False) -> str:
+    if has_pending_approval:
+        return "attention"
+    s = str(status or "").lower()
+    if s in _ACTIVE_STATUSES:
+        return "active"
+    if s in _ATTENTION_STATUSES:
+        return "attention"
+    if s in _DONE_STATUSES:
+        return "done"
+    if s in _PROBLEM_STATUSES:
+        return "problem"
+    return "problem"
+
+
+def _extract_fallback_title(summary: str) -> str:
+    for line in str(summary or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Задача:"):
+            return stripped[len("Задача:") :].strip()[:200]
+    return ""
 
 
 class ForbiddenError(PermissionError):
@@ -48,6 +118,12 @@ class ControlService:
         approval_resume_handler: Callable[[str, str, str], dict[str, Any]] | None = None,
         hosting_factory: Callable[[str], Any] | None = None,
         merge_post_hook: Callable[[str, str, dict[str, str], str], dict[str, Any]] | None = None,
+        task_sync_handler: Callable[[str, str], dict[str, Any]] | None = None,
+        task_comment_handler: Callable[[str, str, str, bool], dict[str, Any]] | None = None,
+        tracker_lookup: Callable[[str], Any] | None = None,
+        usage_home: Path | None = None,
+        health_monitor: ServiceHealthMonitor | None = None,
+        router: Any | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -60,6 +136,12 @@ class ControlService:
         self.approval_resume_handler = approval_resume_handler
         self.hosting_factory = hosting_factory
         self.merge_post_hook = merge_post_hook
+        self.task_sync_handler = task_sync_handler
+        self.task_comment_handler = task_comment_handler
+        self.tracker_lookup = tracker_lookup
+        self.usage_home = usage_home
+        self.health_monitor = health_monitor
+        self.router = router
 
     @staticmethod
     def _require_scope(auth: AuthContext, required: TokenScope) -> None:
@@ -105,28 +187,1480 @@ class ControlService:
             ],
             "pending_approvals": len(pending_approvals),
             "recent_runs": len(runs),
+            "services": self.health_monitor.summary_services() if self.health_monitor is not None else [],
         }
+
+    def get_services(self, auth: AuthContext) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        if self.health_monitor is None:
+            return {"services": [], "by_project": {}, "checked_at": ""}
+        return self.health_monitor.snapshot()
+
+    def check_services(self, auth: AuthContext, *, project_id: str | None = None) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        if project_id and project_id not in self.profiles:
+            raise NotFoundError(f"project not found: {project_id}")
+        if self.health_monitor is None:
+            return {"services": [], "by_project": {}, "checked_at": ""}
+        return self.health_monitor.refresh(project_id=project_id or None)
+
+    def resolve_effective_task_state(
+        self,
+        *,
+        project_id: str,
+        last_run_status: str,
+        board_status: str,
+        has_pending_approval: bool,
+        held: bool = False,
+        waiting_blockers: list[str] | None = None,
+    ) -> tuple[str, str]:
+        st = str(last_run_status or "").strip().lower()
+        bs = str(board_status or "").strip().lower()
+        prof = self.profiles.get(project_id)
+        todo_col = prof.tracker.todo.strip().lower() if prof else ""
+        review_col = prof.tracker.review.strip().lower() if prof else ""
+        done_col = prof.tracker.done.strip().lower() if (prof and prof.tracker.done) else ""
+
+        if st == "running":
+            return "running", "active"
+        if bs and (bs in TERMINAL_BOARD_STATUSES or (done_col and bs == done_col)):
+            return (st if st in ("merged", "already_done", "obsolete") else "closed_externally"), "done"
+        if st in ("merged", "already_done", "obsolete", "skipped_type"):
+            return st, "done"
+        if waiting_blockers:
+            return "blocked", "problem"
+        if held:
+            return "held", "queued"
+        if has_pending_approval or st == "awaiting_approval":
+            return "awaiting_approval", "attention"
+        if st == "published":
+            return "published", "attention"
+        if review_col and bs == review_col:
+            return "in_review", "attention"
+        if st == "budget_exhausted":
+            has_headroom = self.budgets.has_daily_headroom(project_id, prof.budgets) if prof else True
+            if not has_headroom:
+                return "budget_exhausted", "problem"
+            if not bs or not todo_col or bs == todo_col:
+                return "queued", "queued"
+            return "budget_exhausted", "problem"
+        if todo_col and bs == todo_col:
+            return "queued", "queued"
+        if st == "approved":
+            return "queued", "queued"
+        return (st or "failed"), "problem"
+
+    def _board_stale_days(self, board_id: str) -> int:
+        matching = [p.backlog.stale_after_days for p in self.profiles.values() if p.tracker.board_id == board_id]
+        return min(matching) if matching else 14
+
+    def _compute_board_queue_order(
+        self,
+        board_id: str,
+        controls: dict[str, dict[str, Any]],
+        *,
+        extra_queued_keys: list[str] | None = None,
+    ) -> tuple[list[str], dict[str, int]]:
+        """Return (ordered_runnable_keys, {task_key: 1-based position}) for a board."""
+        snap = self.store.list_board_queue_items(board_id=board_id)
+        stale_days = self._board_stale_days(board_id)
+        entries: list[tuple[int, int, int, str]] = []
+        seen: set[str] = set()
+        for idx, row in enumerate(snap):
+            tk = str(row["task_key"])
+            if tk in seen:
+                continue
+            seen.add(tk)
+            ctrl = controls.get(tk) or {}
+            if bool(ctrl.get("held")):
+                continue
+            prio = int(ctrl.get("priority") or 0)
+            t_stub = Task(
+                board_id=board_id,
+                key=tk,
+                version=1,
+                title="",
+                description="",
+                status=str(row.get("status") or ""),
+                created_at=str(row.get("created_at") or ""),
+            )
+            stale_rank = 1 if is_task_stale(t_stub, stale_days) else 0
+            entries.append((-prio, stale_rank, int(row.get("board_position", idx)), tk))
+        for extra_idx, tk in enumerate(extra_queued_keys or []):
+            if tk in seen:
+                continue
+            seen.add(tk)
+            ctrl = controls.get(tk) or {}
+            if bool(ctrl.get("held")):
+                continue
+            prio = int(ctrl.get("priority") or 0)
+            entries.append((-prio, 0, len(snap) + extra_idx, tk))
+        entries.sort(key=lambda x: (x[0], x[1], x[2]))
+        dep_pairs = [
+            (str(d["blocker_key"]), str(d["blocked_key"]))
+            for d in self.store.list_dependencies(status="waiting")
+            if str(d.get("board_id") or "") == board_id and ":" not in str(d.get("blocker_key") or "")
+        ]
+        ordered = enforce_dependency_order([x[3] for x in entries], dep_pairs)
+        return ordered, {tk: pos + 1 for pos, tk in enumerate(ordered)}
+
+    @staticmethod
+    def _workspace_root(p: ProjectProfile) -> str:
+        paths = [str(r.path.expanduser()) for r in p.repos.values()]
+        if not paths:
+            return ""
+        if len(paths) == 1:
+            return paths[0]
+        try:
+            common = os.path.commonpath(paths)
+            return common if common not in ("", "/") else paths[0]
+        except ValueError:
+            return paths[0]
+
+    def _serialize_project(
+        self,
+        p: ProjectProfile,
+        *,
+        day: str,
+        active_by_project: dict[str, int],
+        polls: dict[str, dict[str, Any]],
+        msg_counts: dict[tuple[str, str], int] | None = None,
+        include_detail: bool = False,
+    ) -> dict[str, Any]:
+        daily_tokens, daily_cost = self.store.get_daily_usage(day, project_id=p.id)
+        eff_pol = self.budgets.effective_policy(p.id, p.budgets)
+        eff_conc = self.budgets.effective_concurrency(p.id, p.max_concurrency)
+        overrides = self.budgets.get_project_limit_overrides(p.id)
+        item: dict[str, Any] = {
+            "id": p.id,
+            "mode": p.mode,
+            "paused": self.budgets.is_paused(p.id),
+            "workspace_root": self._workspace_root(p),
+            "repos": {
+                alias: {
+                    "base": r.base,
+                    "delivery": r.delivery.mode,
+                    **(
+                        {
+                            "provider": r.delivery.provider,
+                            "target_branch": r.delivery.target_branch,
+                            "path": str(r.path.expanduser()),
+                            "verify_commands": list(r.verify_commands),
+                        }
+                        if include_detail
+                        else {}
+                    ),
+                }
+                for alias, r in p.repos.items()
+            },
+            "tracker": {"board_id": p.tracker.board_id, "type": p.tracker.type},
+            "budgets": {
+                "max_tokens_per_task": eff_pol.max_tokens_per_task,
+                "max_cost_usd_per_task": eff_pol.max_cost_usd_per_task,
+                "daily_tokens": eff_pol.daily_tokens,
+                "daily_cost_usd": eff_pol.daily_cost_usd,
+            },
+            "default_budgets": {
+                "max_tokens_per_task": p.budgets.max_tokens_per_task,
+                "max_cost_usd_per_task": p.budgets.max_cost_usd_per_task,
+                "daily_tokens": p.budgets.daily_tokens,
+                "daily_cost_usd": p.budgets.daily_cost_usd,
+                "max_concurrency": p.max_concurrency,
+            },
+            "max_concurrency": eff_conc,
+            "limits_overridden": bool(overrides),
+            "limit_overrides": overrides,
+            "usage": {
+                "day": day,
+                "daily_cost_usd": round(daily_cost, 6),
+                "daily_tokens": daily_tokens,
+                "active_runs": int(active_by_project.get(p.id, 0)),
+            },
+            "last_poll": polls.get(p.id),
+            "sprint_enabled": bool(p.sprint.use_active_sprint),
+            "messages_count": int((msg_counts or {}).get((p.id, ""), 0)),
+            "services": self.health_monitor.services_for_project(p.id) if self.health_monitor is not None else [],
+        }
+        if include_detail:
+            item["sprint_config"] = {
+                "use_active_sprint": bool(p.sprint.use_active_sprint),
+                "refill_enabled": bool(p.sprint.refill_enabled),
+                "min_active_tasks": p.sprint.min_active_tasks,
+                "max_active_tasks": p.sprint.max_active_tasks,
+                "stalled_hours": p.sprint.stalled_hours,
+            }
+            item["recent_events"] = self.store.list_events(project_id=p.id, limit=20)
+        return item
 
     def list_projects(self, auth: AuthContext) -> list[dict[str, Any]]:
         self._require_scope(auth, "read")
+        snap = self.budgets.snapshot()
+        day = str(snap["day"])
+        raw_active = snap.get("active_by_project")
+        active_by_project = {str(k): int(v) for k, v in raw_active.items()} if isinstance(raw_active, dict) else {}
+        polls = self.store.get_latest_board_polls()
+        msg_counts = self.store.count_dialog_messages()
         return [
-            {
-                "id": p.id,
-                "mode": p.mode,
-                "paused": self.budgets.is_paused(p.id),
-                "repos": {
-                    alias: {"base": r.base, "delivery": r.delivery.mode}
-                    for alias, r in p.repos.items()
-                },
-                "tracker": {"board_id": p.tracker.board_id, "type": p.tracker.type},
-                "budgets": {
-                    "max_tokens_per_task": p.budgets.max_tokens_per_task,
-                    "daily_tokens": p.budgets.daily_tokens,
-                    "daily_cost_usd": p.budgets.daily_cost_usd,
-                },
-            }
+            self._serialize_project(p, day=day, active_by_project=active_by_project, polls=polls, msg_counts=msg_counts)
             for p in self.profiles.values()
         ]
+
+    def get_project_detail(self, auth: AuthContext, project_id: str) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        prof = self.profiles.get(project_id)
+        if prof is None:
+            raise NotFoundError(f"project not found: {project_id}")
+        snap = self.budgets.snapshot()
+        day = str(snap["day"])
+        raw_active = snap.get("active_by_project")
+        active_by_project = {str(k): int(v) for k, v in raw_active.items()} if isinstance(raw_active, dict) else {}
+        polls = self.store.get_latest_board_polls()
+        msg_counts = self.store.count_dialog_messages(project_id=project_id)
+        return self._serialize_project(
+            prof, day=day, active_by_project=active_by_project, polls=polls, msg_counts=msg_counts, include_detail=True
+        )
+
+    def _compact_approval(self, ap: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "approval_id": ap["approval_id"],
+            "run_id": ap["run_id"],
+            "project_id": ap["project_id"],
+            "kind": ap["kind"],
+            "task_key": ap.get("task_key", ""),
+            "task_title": ap.get("task_title", ""),
+            "human_summary": ap.get("human_summary", ""),
+            "created_at": ap.get("created_at", ""),
+        }
+
+    def list_tasks(
+        self,
+        auth: AuthContext,
+        *,
+        project_id: str | None = None,
+        status_group: str | None = None,
+        status: str | None = None,
+        work_type: str | None = None,
+        query: str | None = None,
+        sort: str = "attention",
+        limit: int = 100,
+        include_archived: bool = False,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        runs = self.store.list_all_runs_summary(project_id=project_id or None)
+        all_approvals = self.list_approvals(auth, status=None)
+        ap_by_run: dict[str, dict[str, Any]] = {}
+        ap_by_task: dict[tuple[str, str], dict[str, Any]] = {}
+        ap_title_by_task: dict[tuple[str, str], str] = {}
+        for ap in all_approvals:
+            tk = str(ap.get("task_key") or "")
+            tt = str(ap.get("task_title") or "")
+            if tk and tt and (str(ap["project_id"]), tk) not in ap_title_by_task:
+                ap_title_by_task[(str(ap["project_id"]), tk)] = tt
+            if ap.get("status") != "pending":
+                continue
+            if ap.get("run_id"):
+                ap_by_run[str(ap["run_id"])] = ap
+            if tk:
+                ap_by_task[(str(ap["project_id"]), tk)] = ap
+
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
+        active_run_ids: list[str] = []
+        for r in runs:
+            key = (str(r["project_id"]), str(r["task_key"]))
+            entry = grouped.get(key)
+            if entry is None:
+                entry = {
+                    "latest": r,
+                    "attempts_count": 1,
+                    "total_cost_usd": float(r.get("cost_usd") or 0.0),
+                    "total_tokens": int(r.get("tokens_used") or 0),
+                    "task_title": str(r.get("task_title") or ""),
+                    "ticket_url": str(r.get("ticket_url") or ""),
+                    "sprint_id": str(r.get("sprint_id") or ""),
+                }
+                grouped[key] = entry
+                if r.get("status") == "running":
+                    active_run_ids.append(str(r["run_id"]))
+            else:
+                entry["attempts_count"] += 1
+                entry["total_cost_usd"] += float(r.get("cost_usd") or 0.0)
+                entry["total_tokens"] += int(r.get("tokens_used") or 0)
+                if not entry["task_title"] and r.get("task_title"):
+                    entry["task_title"] = str(r["task_title"])
+                if not entry["ticket_url"] and r.get("ticket_url"):
+                    entry["ticket_url"] = str(r["ticket_url"])
+                if not entry["sprint_id"] and r.get("sprint_id"):
+                    entry["sprint_id"] = str(r["sprint_id"])
+
+        latest_events = self.store.get_latest_events_for_runs(active_run_ids)
+        msg_counts = self.store.count_dialog_messages(project_id=project_id or None)
+        dlg_usage = self.store.sum_dialog_usage_by_task(project_id=project_id or None)
+        all_controls = self.store.list_all_queue_controls()
+        waiting_deps_by_task: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for dep in self.store.list_dependencies(status="waiting", project_id=project_id or None):
+            dpid = str(dep.get("project_id") or "")
+            dtk = str(dep.get("blocked_key") or "")
+            if dpid and dtk:
+                lbl = _format_blocker_label(str(dep.get("blocker_key") or ""))
+                rsn = str(dep.get("reason") or "")
+                waiting_deps_by_task.setdefault((dpid, dtk), []).append(
+                    {
+                        "dep_id": str(dep.get("dep_id") or ""),
+                        "blocker_key": str(dep.get("blocker_key") or ""),
+                        "label": lbl,
+                        "badge": _format_blocker_badge(rsn, lbl),
+                        "reason": rsn,
+                    }
+                )
+        q_norm = (query or "").strip().lower()
+        wt_norm = (work_type or "").strip().lower()
+
+        run_board_keys: set[tuple[str, str]] = set()
+        for (pid, tk), entry in grouped.items():
+            bid = str(entry["latest"].get("board_id") or "")
+            if not bid and pid in self.profiles:
+                bid = self.profiles[pid].tracker.board_id
+            if bid:
+                run_board_keys.add((bid, tk))
+
+        board_primary_profile: dict[str, ProjectProfile] = {}
+        for p in self.profiles.values():
+            board_primary_profile.setdefault(p.tracker.board_id, p)
+        if project_id and project_id in self.profiles:
+            sel_prof = self.profiles[project_id]
+            board_primary_profile[sel_prof.tracker.board_id] = sel_prof
+
+        unrun_items: list[tuple[str, dict[str, Any]]] = []
+        for bq in self.store.list_board_queue_items():
+            bid = str(bq["board_id"])
+            tk = str(bq["task_key"])
+            if (bid, tk) in run_board_keys:
+                continue
+            owner = board_primary_profile.get(bid)
+            if owner is None:
+                continue
+            if project_id and owner.id != project_id:
+                continue
+            unrun_items.append((owner.id, bq))
+
+        items: list[dict[str, Any]] = []
+        extra_queued_by_board: dict[str, list[str]] = {}
+        for (pid, tk), entry in grouped.items():
+            latest = entry["latest"]
+            run_id = str(latest["run_id"])
+            bid = str(latest.get("board_id") or "") or (self.profiles[pid].tracker.board_id if pid in self.profiles else "")
+            matched_ap: dict[str, Any] | None = ap_by_run.get(run_id) or ap_by_task.get((pid, tk))
+            human_summary = format_run_summary(latest)
+            title = entry["task_title"]
+            if not title and matched_ap and matched_ap.get("task_title"):
+                title = str(matched_ap["task_title"])
+            if not title:
+                title = ap_title_by_task.get((pid, tk), "")
+            if not title:
+                title = _extract_fallback_title(str(latest.get("summary") or ""))
+
+            if wt_norm and str(latest.get("work_type") or "").lower() != wt_norm:
+                continue
+            if q_norm:
+                ctrl_q = all_controls.get((bid, tk)) or {}
+                hay = " ".join(
+                    [
+                        pid,
+                        tk,
+                        title,
+                        str(latest.get("branch") or ""),
+                        str(latest.get("board_status") or ""),
+                        str(latest.get("summary") or ""),
+                        str(ctrl_q.get("reason") or ""),
+                        human_summary,
+                    ]
+                ).lower()
+                if q_norm not in hay:
+                    continue
+
+            ev = latest_events.get(run_id)
+            st = str(latest.get("status") or "")
+            board_status = str(latest.get("board_status") or "")
+            ctrl = all_controls.get((bid, tk)) or {}
+            is_held = bool(ctrl.get("held"))
+            blockers = waiting_deps_by_task.get((pid, tk), [])
+            eff_status, group = self.resolve_effective_task_state(
+                project_id=pid,
+                last_run_status=st,
+                board_status=board_status,
+                has_pending_approval=matched_ap is not None,
+                held=is_held,
+                waiting_blockers=[b["label"] for b in blockers],
+            )
+            if eff_status == "queued" and bid:
+                extra_queued_by_board.setdefault(bid, []).append(tk)
+            dlg_tok, dlg_cost = dlg_usage.get((pid, tk), (0, 0.0))
+            prof_obj = self.profiles.get(pid)
+            tracker_type = prof_obj.tracker.type if prof_obj is not None else ""
+            items.append(
+                {
+                    "project_id": pid,
+                    "board_id": bid,
+                    "tracker_type": tracker_type,
+                    "task_key": tk,
+                    "task_title": title,
+                    "ticket_url": entry["ticket_url"],
+                    "latest_run_id": run_id,
+                    "task_version": int(latest.get("task_version") or 0),
+                    "work_type": str(latest.get("work_type") or ""),
+                    "complexity": str(latest.get("complexity") or ""),
+                    "status": st,
+                    "last_run_status": st,
+                    "effective_status": eff_status,
+                    "board_status": board_status,
+                    "board_synced_at": str(latest.get("board_synced_at") or ""),
+                    "sprint_id": entry["sprint_id"],
+                    "status_group": group,
+                    "blocked_by": blockers,
+                    "current_stage": ev["stage"] if ev else "",
+                    "current_stage_state": ev["state"] if ev else "",
+                    "attempts_count": int(entry["attempts_count"]),
+                    "total_cost_usd": round(float(entry["total_cost_usd"]) + dlg_cost, 6),
+                    "total_tokens": int(entry["total_tokens"]) + dlg_tok,
+                    "dialog_cost_usd": round(dlg_cost, 6),
+                    "dialog_tokens": dlg_tok,
+                    "latest_cost_usd": round(float(latest.get("cost_usd") or 0.0), 6),
+                    "branch": str(latest.get("branch") or ""),
+                    "pr_urls": latest.get("pr_urls") or {},
+                    "human_summary": human_summary,
+                    "updated_at": str(latest.get("updated_at") or ""),
+                    "messages_count": int(msg_counts.get((pid, tk), 0)),
+                    "pending_approval": self._compact_approval(matched_ap) if matched_ap is not None else None,
+                    "queue_priority": int(ctrl.get("priority") or 0),
+                    "queue_position": None,
+                    "held": is_held,
+                    "hold_reason": str(ctrl.get("reason") or ""),
+                }
+            )
+
+        for owner_pid, bq in unrun_items:
+            bid = str(bq["board_id"])
+            tk = str(bq["task_key"])
+            title = str(bq.get("title") or "")
+            board_status = str(bq.get("status") or "")
+            wtype = str(bq.get("task_type") or "").lower()
+            if wt_norm and wtype != wt_norm:
+                continue
+            if q_norm and q_norm not in f"{owner_pid} {tk} {title} {board_status}".lower():
+                continue
+            ctrl = all_controls.get((bid, tk)) or {}
+            is_held = bool(ctrl.get("held"))
+            eff_status = "held" if is_held else "queued"
+            dlg_tok, dlg_cost = dlg_usage.get((owner_pid, tk), (0, 0.0))
+            owner_prof = self.profiles.get(owner_pid)
+            owner_tracker_type = owner_prof.tracker.type if owner_prof is not None else ""
+            items.append(
+                {
+                    "project_id": owner_pid,
+                    "board_id": bid,
+                    "tracker_type": owner_tracker_type,
+                    "task_key": tk,
+                    "task_title": title,
+                    "ticket_url": str(bq.get("ticket_url") or ""),
+                    "latest_run_id": "",
+                    "task_version": 0,
+                    "work_type": wtype,
+                    "complexity": "",
+                    "status": "queued",
+                    "last_run_status": "",
+                    "effective_status": eff_status,
+                    "board_status": board_status,
+                    "board_synced_at": str(bq.get("synced_at") or ""),
+                    "sprint_id": str(bq.get("sprint_id") or ""),
+                    "status_group": "queued",
+                    "blocked_by": [],
+                    "current_stage": "",
+                    "current_stage_state": "",
+                    "attempts_count": 0,
+                    "total_cost_usd": round(dlg_cost, 6),
+                    "total_tokens": dlg_tok,
+                    "dialog_cost_usd": round(dlg_cost, 6),
+                    "dialog_tokens": dlg_tok,
+                    "latest_cost_usd": 0.0,
+                    "branch": "",
+                    "pr_urls": {},
+                    "human_summary": "Ожидает запуска в очереди" if not is_held else "Исключена из автозапуска (не брать)",
+                    "updated_at": str(bq.get("synced_at") or ""),
+                    "messages_count": int(msg_counts.get((owner_pid, tk), 0)),
+                    "pending_approval": None,
+                    "queue_priority": int(ctrl.get("priority") or 0),
+                    "queue_position": None,
+                    "held": is_held,
+                    "hold_reason": str(ctrl.get("reason") or ""),
+                }
+            )
+
+        board_pos_cache: dict[str, dict[str, int]] = {}
+        queued_items: list[dict[str, Any]] = []
+        for it in items:
+            if it["effective_status"] == "queued" and it["board_id"]:
+                bid = str(it["board_id"])
+                if bid not in board_pos_cache:
+                    b_ctrl = {k: v for (b, k), v in all_controls.items() if b == bid}
+                    _, pos_map = self._compute_board_queue_order(
+                        bid, b_ctrl, extra_queued_keys=extra_queued_by_board.get(bid, [])
+                    )
+                    board_pos_cache[bid] = pos_map
+                bpos = board_pos_cache[bid].get(str(it["task_key"]))
+                it["board_queue_position"] = bpos
+                it["queue_position"] = bpos
+                queued_items.append(it)
+            else:
+                it["board_queue_position"] = None
+
+        if not project_id and queued_items:
+            def _global_queue_key(it: dict[str, Any]) -> tuple[int, str, int]:
+                prof_it = self.profiles.get(str(it.get("project_id") or ""))
+                is_sr = 0 if (prof_it is not None and prof_it.mode == "self_repair") else 1
+                bid = str(it.get("board_id") or "")
+                bpos = int(it["board_queue_position"]) if it.get("board_queue_position") is not None else 999998
+                return (is_sr, bid, bpos)
+
+            for g_idx, q_it in enumerate(sorted(queued_items, key=_global_queue_key), start=1):
+                q_it["queue_position"] = g_idx
+
+        board_sprints = self.store.list_board_sprints()
+
+        def _is_closed_sprint_done(it: dict[str, Any]) -> bool:
+            if it["status_group"] != "done":
+                return False
+            t_type = str(it.get("tracker_type") or "").strip().lower()
+            if t_type in ("github", "forgejo"):
+                return True
+            bid = str(it.get("board_id") or "")
+            prof_it = self.profiles.get(str(it.get("project_id") or ""))
+            if prof_it is not None and bid and bid != prof_it.tracker.board_id:
+                return True
+            sprints = board_sprints.get(bid) or []
+            if not sprints:
+                return False
+            sid = str(it.get("sprint_id") or "").strip()
+            if sid:
+                for sp in sprints:
+                    if str(sp.get("sprint_id") or "") == sid:
+                        return str(sp.get("status") or "").strip().lower() in ("closed", "completed")
+                return False
+            upd_day = str(it.get("updated_at") or "")[:10]
+            if not upd_day:
+                return False
+            for sp in sprints:
+                st_sp = str(sp.get("status") or "").strip().lower()
+                s_day = str(sp.get("start_day") or "")[:10]
+                e_day = str(sp.get("end_day") or "")[:10]
+                if st_sp == "active" and s_day and upd_day < s_day:
+                    return True
+                if st_sp in ("closed", "completed") and e_day and upd_day <= e_day:
+                    return True
+            return False
+
+        archived_done_count = 0
+        visible_items: list[dict[str, Any]] = []
+        for it in items:
+            if _is_closed_sprint_done(it):
+                archived_done_count += 1
+                if not include_archived:
+                    continue
+            visible_items.append(it)
+        items = visible_items
+
+        status_counts = {"all": len(items), "active": 0, "queued": 0, "attention": 0, "problem": 0, "done": 0}
+        raw_status_counts: dict[str, int] = {}
+        for it in items:
+            grp = str(it["status_group"])
+            if grp in status_counts:
+                status_counts[grp] += 1
+            raw_st = str(it["effective_status"])
+            raw_status_counts[raw_st] = raw_status_counts.get(raw_st, 0) + 1
+
+        sg_norm = (status_group or "").strip().lower()
+        st_norm = (status or "").strip().lower()
+        if sg_norm and sg_norm != "all":
+            items = [it for it in items if it["status_group"] == sg_norm]
+        if st_norm:
+            items = [
+                it
+                for it in items
+                if str(it["effective_status"]).lower() == st_norm or str(it["status"]).lower() == st_norm
+            ]
+
+        # Stable multi-key sorting
+        items.sort(key=lambda it: str(it["updated_at"]), reverse=True)
+        sort_key = (sort or "attention").strip().lower()
+        if sort_key == "cost":
+            items.sort(key=lambda it: float(it["total_cost_usd"]), reverse=True)
+        elif sort_key == "attempts":
+            items.sort(key=lambda it: int(it["attempts_count"]), reverse=True)
+        elif sort_key == "updated":
+            pass
+        else:
+            def _attention_rank(it: dict[str, Any]) -> tuple[int, int, int, int]:
+                prof_it = self.profiles.get(str(it.get("project_id") or ""))
+                is_sr = 0 if (prof_it is not None and prof_it.mode == "self_repair") else 1
+                if it["pending_approval"] is not None or it["effective_status"] == "awaiting_approval":
+                    return (0, is_sr, 0, 0)
+                if it["effective_status"] == "running":
+                    return (1, is_sr, 0, 0)
+                if it["effective_status"] in ("published", "in_review"):
+                    return (2, is_sr, 0, 0)
+                if it["status_group"] == "queued":
+                    if it["held"]:
+                        return (3, 1, 1, 999999)
+                    pos = int(it["queue_position"]) if it["queue_position"] is not None else 999998
+                    return (3, is_sr, 0, pos)
+                if it["status_group"] == "problem":
+                    return (4, is_sr, 0, 0)
+                return (5, is_sr, 0, 0)
+
+            items.sort(key=_attention_rank)
+
+        capped = min(max(1, limit), 200)
+        return {
+            "tasks": items[:capped],
+            "total": len(items),
+            "archived_done_count": archived_done_count,
+            "status_counts": status_counts,
+            "raw_status_counts": raw_status_counts,
+        }
+
+    def get_task_detail(self, auth: AuthContext, project_id: str, task_key: str) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        runs = self.store.list_runs_for_task(project_id, task_key, limit=50)
+        prof = self.profiles.get(project_id)
+        workspace_root = self._workspace_root(prof) if prof is not None else ""
+        project_repos = (
+            {
+                alias: {
+                    "path": str(r.path.expanduser()),
+                    "base": r.base,
+                    "verify_commands": list(r.verify_commands),
+                }
+                for alias, r in prof.repos.items()
+            }
+            if prof is not None
+            else {}
+        )
+        msg_counts = self.store.count_dialog_messages(project_id=project_id)
+        dlg_tok, dlg_cost = self.store.sum_dialog_usage_by_task(project_id=project_id).get((project_id, task_key), (0, 0.0))
+
+        if not runs:
+            bid = prof.tracker.board_id if prof is not None else ""
+            bq = self.store.get_board_queue_item(bid, task_key) if bid else None
+            if bq is None:
+                raise NotFoundError(f"task not found: {project_id}/{task_key}")
+            b_ctrls = self.store.get_queue_controls_for_board(bid)
+            ctrl = b_ctrls.get(task_key) or {}
+            is_held = bool(ctrl.get("held"))
+            _, pos_map = self._compute_board_queue_order(bid, b_ctrls)
+            return {
+                "task": {
+                    "project_id": project_id,
+                    "board_id": bid,
+                    "tracker_type": prof.tracker.type if prof is not None else "",
+                    "task_key": task_key,
+                    "task_title": str(bq.get("title") or ""),
+                    "ticket_url": str(bq.get("ticket_url") or ""),
+                    "latest_run_id": "",
+                    "task_version": 0,
+                    "work_type": str(bq.get("task_type") or "").lower(),
+                    "complexity": "",
+                    "status": "queued",
+                    "last_run_status": "",
+                    "effective_status": "held" if is_held else "queued",
+                    "board_status": str(bq.get("status") or ""),
+                    "board_synced_at": str(bq.get("synced_at") or ""),
+                    "status_group": "queued",
+                    "blocked_by": [],
+                    "current_stage": "",
+                    "current_stage_state": "",
+                    "attempts_count": 0,
+                    "total_cost_usd": round(dlg_cost, 6),
+                    "total_tokens": dlg_tok,
+                    "dialog_cost_usd": round(dlg_cost, 6),
+                    "dialog_tokens": dlg_tok,
+                    "latest_cost_usd": 0.0,
+                    "branch": "",
+                    "pr_urls": {},
+                    "human_summary": "Ожидает запуска в очереди" if not is_held else "Исключена из автозапуска (не брать)",
+                    "updated_at": str(bq.get("synced_at") or ""),
+                    "quarantined": False,
+                    "messages_count": int(msg_counts.get((project_id, task_key), 0)),
+                    "pending_approval": None,
+                    "workspace_root": workspace_root,
+                    "project_repos": project_repos,
+                    "queue_priority": int(ctrl.get("priority") or 0),
+                    "queue_position": None if is_held else pos_map.get(task_key),
+                    "held": is_held,
+                    "hold_reason": str(ctrl.get("reason") or ""),
+                },
+                "latest_run": None,
+                "attempts": [],
+                "pending_approval": None,
+                "quarantined": False,
+            }
+
+        total_cost = 0.0
+        total_tokens = 0
+        title = ""
+        ticket_url = ""
+        for r in runs:
+            r["human_summary"] = format_run_summary(r)
+            total_cost += float(r.get("cost_usd") or 0.0)
+            total_tokens += int(r.get("tokens_used") or 0)
+            if not title and r.get("task_title"):
+                title = str(r["task_title"])
+            if not ticket_url and r.get("ticket_url"):
+                ticket_url = str(r["ticket_url"])
+
+        latest = dict(runs[0])
+        latest_events = self.store.list_events(run_id=str(latest["run_id"]), limit=100)
+        latest["events"] = latest_events
+
+        pending_ap: dict[str, Any] | None = None
+        hist_ap_title = ""
+        for ap in self.list_approvals(auth, status=None):
+            same_task = str(ap.get("run_id") or "") == str(latest["run_id"]) or (
+                str(ap.get("project_id") or "") == project_id and str(ap.get("task_key") or "") == task_key
+            )
+            if not same_task:
+                continue
+            if not hist_ap_title and ap.get("task_title"):
+                hist_ap_title = str(ap["task_title"])
+            if ap.get("status") == "pending" and pending_ap is None:
+                pending_ap = self._compact_approval(ap)
+
+        if not title and pending_ap and pending_ap.get("task_title"):
+            title = str(pending_ap["task_title"])
+        if not title and hist_ap_title:
+            title = hist_ap_title
+        if not title:
+            title = _extract_fallback_title(str(latest.get("summary") or ""))
+
+        quarantined = False
+        rs = self.receipt_stores.get(project_id)
+        if rs is not None:
+            try:
+                quarantined = rs.is_quarantined(task_key)
+            except ValueError:
+                quarantined = False
+
+        current_stage = str(latest_events[0]["stage"]) if (latest.get("status") == "running" and latest_events) else ""
+        current_stage_state = (
+            str(latest_events[0]["state"]) if (latest.get("status") == "running" and latest_events) else ""
+        )
+        board_status = str(latest.get("board_status") or "")
+        bid = str(latest.get("board_id") or "") or (prof.tracker.board_id if prof is not None else "")
+        b_ctrls = self.store.get_queue_controls_for_board(bid) if bid else {}
+        ctrl = b_ctrls.get(task_key) or {}
+        is_held = bool(ctrl.get("held"))
+        blockers = [
+            {
+                "dep_id": str(dep.get("dep_id") or ""),
+                "blocker_key": str(dep.get("blocker_key") or ""),
+                "label": _format_blocker_label(str(dep.get("blocker_key") or "")),
+                "badge": _format_blocker_badge(str(dep.get("reason") or ""), _format_blocker_label(str(dep.get("blocker_key") or ""))),
+                "reason": str(dep.get("reason") or ""),
+            }
+            for dep in self.store.list_dependencies(status="waiting", project_id=project_id)
+            if str(dep.get("blocked_key") or "") == task_key
+        ]
+        eff_status, status_group = self.resolve_effective_task_state(
+            project_id=project_id,
+            last_run_status=str(latest.get("status") or ""),
+            board_status=board_status,
+            has_pending_approval=pending_ap is not None,
+            held=is_held,
+            waiting_blockers=[b["label"] for b in blockers],
+        )
+        q_pos: int | None = None
+        if eff_status == "queued" and bid:
+            _, pos_map = self._compute_board_queue_order(bid, b_ctrls, extra_queued_keys=[task_key])
+            q_pos = pos_map.get(task_key)
+
+        return {
+            "task": {
+                "project_id": project_id,
+                "board_id": bid,
+                "tracker_type": prof.tracker.type if prof is not None else "",
+                "task_key": task_key,
+                "task_title": title,
+                "ticket_url": ticket_url,
+                "latest_run_id": str(latest["run_id"]),
+                "task_version": int(latest.get("task_version") or 0),
+                "work_type": str(latest.get("work_type") or ""),
+                "complexity": str(latest.get("complexity") or ""),
+                "status": str(latest.get("status") or ""),
+                "last_run_status": str(latest.get("status") or ""),
+                "effective_status": eff_status,
+                "board_status": board_status,
+                "board_synced_at": str(latest.get("board_synced_at") or ""),
+                "status_group": status_group,
+                "blocked_by": blockers,
+                "current_stage": current_stage,
+                "current_stage_state": current_stage_state,
+                "attempts_count": len(runs),
+                "total_cost_usd": round(total_cost + dlg_cost, 6),
+                "total_tokens": total_tokens + dlg_tok,
+                "dialog_cost_usd": round(dlg_cost, 6),
+                "dialog_tokens": dlg_tok,
+                "latest_cost_usd": round(float(latest.get("cost_usd") or 0.0), 6),
+                "branch": str(latest.get("branch") or ""),
+                "pr_urls": latest.get("pr_urls") or {},
+                "human_summary": str(latest.get("human_summary") or ""),
+                "updated_at": str(latest.get("updated_at") or ""),
+                "quarantined": quarantined,
+                "messages_count": int(msg_counts.get((project_id, task_key), 0)),
+                "pending_approval": pending_ap,
+                "workspace_root": workspace_root,
+                "project_repos": project_repos,
+                "queue_priority": int(ctrl.get("priority") or 0),
+                "queue_position": q_pos,
+                "held": is_held,
+                "hold_reason": str(ctrl.get("reason") or ""),
+            },
+            "latest_run": latest,
+            "attempts": runs,
+            "pending_approval": pending_ap,
+            "quarantined": quarantined,
+        }
+
+    def unblock_task(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        task_key: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Release quarantine, clear waiting blockers/hold, and move task back to TODO."""
+        self._require_scope(auth, "control")
+        prof = self.profiles.get(project_id)
+        if prof is None:
+            raise NotFoundError(f"unknown project_id: {project_id}")
+
+        def _do() -> dict[str, Any]:
+            bid = prof.tracker.board_id
+            released_q = False
+            rs = self.receipt_stores.get(project_id)
+            if rs is not None:
+                try:
+                    released_q = rs.release_quarantine(task_key)
+                except ValueError:
+                    released_q = False
+            self.store.upsert_task_queue_control(
+                board_id=bid,
+                task_key=task_key,
+                project_id=project_id,
+                held=False,
+                reason="",
+                updated_by=auth.actor,
+            )
+            cleared_deps: list[str] = []
+            for dep in self.store.list_dependencies(status="waiting", project_id=project_id):
+                if str(dep.get("blocked_key") or "") == task_key:
+                    self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                    cleared_deps.append(str(dep["blocker_key"]))
+
+            adapter = self.tracker_lookup(project_id) if self.tracker_lookup is not None else None
+            moved = False
+            queued_outbox = False
+            if adapter is not None:
+                op_tag = (idempotency_key or uuid4().hex[:10]).strip()
+                safe_post_comment(
+                    self.store,
+                    adapter,
+                    project_id=project_id,
+                    board_id=bid,
+                    task_key=task_key,
+                    body=f"Оператор ({auth.actor}) вручную разблокировал задачу и вернул в «{prof.tracker.todo}».",
+                    idempotency_key=f"op-unblock-comment-{project_id}-{task_key}-{op_tag}",
+                )
+                moved = safe_transition(
+                    self.store,
+                    adapter,
+                    project_id=project_id,
+                    board_id=bid,
+                    task=None,
+                    task_key=task_key,
+                    target_column=prof.tracker.todo,
+                    idempotency_key=f"op-unblock-move-{project_id}-{task_key}-{op_tag}",
+                )
+                queued_outbox = not moved
+            self.store.sync_task_board_state(project_id, task_key, board_status=prof.tracker.todo)
+            self.journal.emit(
+                str(uuid4()),
+                "task_unblock",
+                "confirmed",
+                {
+                    "actor": auth.actor,
+                    "released_quarantine": released_q,
+                    "cleared_deps": cleared_deps,
+                    "moved_to": prof.tracker.todo,
+                    "queued_outbox": queued_outbox,
+                },
+                project_id=project_id,
+                task_key=task_key,
+            )
+            return {
+                "unblocked": True,
+                "project_id": project_id,
+                "task_key": task_key,
+                "released_quarantine": released_q,
+                "cleared_deps": cleared_deps,
+                "board_status": prof.tracker.todo,
+                "moved": moved,
+                "queued_outbox": queued_outbox,
+            }
+
+        return self._run_idempotent(f"task_unblock:{project_id}:{task_key}", idempotency_key, _do)
+
+    def set_task_queue(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        task_key: str,
+        *,
+        action: str = "",
+        priority: int | None = None,
+        held: bool | None = None,
+        reason: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Reorder a task in the board queue or toggle per-task execution hold."""
+        self._require_scope(auth, "control")
+        prof = self.profiles.get(project_id)
+        bid = prof.tracker.board_id if prof is not None else ""
+        if not bid:
+            runs = self.store.list_runs_for_task(project_id, task_key, limit=1)
+            if runs:
+                bid = str(runs[0].get("board_id") or "")
+        if not bid:
+            raise NotFoundError(f"project or board not found for {project_id}/{task_key}")
+
+        act = str(action or "").strip().lower()
+        valid_actions = ("", "top", "up", "down", "bottom", "reset", "hold", "unhold")
+        if act not in valid_actions:
+            raise ValueError(f"unsupported queue action: {act!r}")
+        if not act and priority is None and held is None:
+            raise ValueError("provide action, priority, or held")
+
+        def _do() -> dict[str, Any]:
+            b_ctrls = self.store.get_queue_controls_for_board(bid)
+            cur = b_ctrls.get(task_key) or {}
+            next_prio = priority
+            next_held = held
+
+            if act == "hold":
+                next_held = True
+            elif act == "unhold":
+                next_held = False
+            elif act == "reset":
+                next_prio = 0
+            elif act in ("top", "bottom", "up", "down"):
+                all_waiting = self.store.list_dependencies(status="waiting")
+                my_blockers = [
+                    d for d in all_waiting
+                    if str(d.get("project_id") or "") == project_id and str(d.get("blocked_key") or "") == task_key
+                ]
+                if my_blockers and act in ("top", "up"):
+                    lbl = _format_blocker_label(str(my_blockers[0].get("blocker_key") or ""))
+                    raise ValueError(
+                        f"Нельзя поставить {task_key} выше блокера {lbl} — сначала должна выполниться {lbl}"
+                    )
+                ordered, _ = self._compute_board_queue_order(bid, b_ctrls, extra_queued_keys=[task_key])
+                all_prios = [int((b_ctrls.get(k) or {}).get("priority") or 0) for k in ordered]
+                my_dependents = [
+                    str(d.get("blocked_key") or "")
+                    for d in all_waiting
+                    if str(d.get("board_id") or "") == bid
+                    and str(d.get("blocker_key") or "") == task_key
+                    and str(d.get("blocked_key") or "") in ordered
+                ]
+                if my_dependents and act in ("bottom", "down"):
+                    target_dep = my_dependents[0]
+                    if act == "bottom":
+                        raise ValueError(
+                            f"Нельзя опустить {task_key} ниже зависимой задачи {target_dep} — сначала должна выполниться {task_key}"
+                        )
+                    if task_key in ordered:
+                        cur_i = ordered.index(task_key)
+                        if cur_i + 1 < len(ordered) and ordered[cur_i + 1] in my_dependents:
+                            raise ValueError(
+                                f"Нельзя опустить {task_key} ниже зависимой задачи {ordered[cur_i + 1]} — сначала должна выполниться {task_key}"
+                            )
+                if act == "top":
+                    hi = max(all_prios, default=0)
+                    next_prio = min(1000, max(hi + 10, 10))
+                elif act == "bottom":
+                    lo = min(all_prios, default=0)
+                    next_prio = max(-1000, min(lo - 10, -10))
+                elif act in ("up", "down"):
+                    if task_key not in ordered:
+                        ordered.append(task_key)
+                    idx = ordered.index(task_key)
+                    target_idx = max(0, idx - 1) if act == "up" else min(len(ordered) - 1, idx + 1)
+                    if target_idx != idx:
+                        ordered[idx], ordered[target_idx] = ordered[target_idx], ordered[idx]
+                        n = len(ordered)
+                        for i, k in enumerate(ordered):
+                            stepped = max(-1000, min(1000, (n - i) * 10))
+                            if k == task_key:
+                                next_prio = stepped
+                            else:
+                                self.store.upsert_task_queue_control(
+                                    board_id=bid,
+                                    task_key=k,
+                                    project_id=str((b_ctrls.get(k) or {}).get("project_id") or project_id),
+                                    priority=stepped,
+                                    updated_by=auth.actor,
+                                )
+                    else:
+                        next_prio = int(cur.get("priority") or 0)
+            elif priority is not None:
+                all_waiting = self.store.list_dependencies(status="waiting")
+                for d in all_waiting:
+                    if str(d.get("project_id") or "") == project_id and str(d.get("blocked_key") or "") == task_key:
+                        blkr = str(d.get("blocker_key") or "")
+                        blkr_prio = int((b_ctrls.get(blkr) or {}).get("priority") or 0)
+                        if priority > blkr_prio:
+                            lbl = _format_blocker_label(blkr)
+                            raise ValueError(
+                                f"Нельзя задать приоритет {task_key} выше блокера {lbl} ({blkr_prio})"
+                            )
+                    if str(d.get("board_id") or "") == bid and str(d.get("blocker_key") or "") == task_key:
+                        dep_k = str(d.get("blocked_key") or "")
+                        dep_prio = int((b_ctrls.get(dep_k) or {}).get("priority") or 0)
+                        if priority < dep_prio:
+                            raise ValueError(
+                                f"Нельзя задать приоритет {task_key} ниже зависимой задачи {dep_k} ({dep_prio})"
+                            )
+
+            ctrl = self.store.upsert_task_queue_control(
+                board_id=bid,
+                task_key=task_key,
+                project_id=project_id,
+                priority=next_prio,
+                held=next_held,
+                reason=reason,
+                updated_by=auth.actor,
+            )
+            refreshed = self.store.get_queue_controls_for_board(bid)
+            _, pos_map = self._compute_board_queue_order(bid, refreshed, extra_queued_keys=[task_key])
+            new_pos = None if ctrl["held"] else pos_map.get(task_key)
+            self.journal.emit(
+                str(uuid4()),
+                "task_queue_updated",
+                "confirmed",
+                {
+                    "board_id": bid,
+                    "task_key": task_key,
+                    "action": act or "explicit",
+                    "priority": ctrl["priority"],
+                    "held": ctrl["held"],
+                    "queue_position": new_pos,
+                    "actor": auth.actor,
+                },
+                project_id=project_id,
+                task_key=task_key,
+            )
+            return {
+                "project_id": project_id,
+                "board_id": bid,
+                "task_key": task_key,
+                "control": ctrl,
+                "queue_position": new_pos,
+            }
+
+        return self._run_idempotent(f"task_queue:{project_id}:{task_key}:{act}", idempotency_key, _do)
+
+    def get_cost_analytics(
+        self,
+        auth: AuthContext,
+        *,
+        period: str = "7d",
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        p_norm = (period or "7d").strip().lower()
+        today_dt = datetime.now(timezone.utc).date()
+        since_day: str | None
+        if p_norm == "today":
+            since_day = today_dt.strftime("%Y-%m-%d")
+        elif p_norm == "7d":
+            since_day = (today_dt - timedelta(days=6)).strftime("%Y-%m-%d")
+        elif p_norm == "30d":
+            since_day = (today_dt - timedelta(days=29)).strftime("%Y-%m-%d")
+        elif p_norm == "all":
+            since_day = None
+        else:
+            raise ValueError("period must be one of: today, 7d, 30d, all")
+
+        data = self.store.get_cost_analytics(since_day=since_day, project_id=project_id or None)
+        for row in data["by_project"]:
+            prof = self.profiles.get(str(row["project_id"]))
+            if prof is not None:
+                eff = self.budgets.effective_policy(prof.id, prof.budgets)
+                row["daily_limit_usd"] = eff.daily_cost_usd
+        data["period"] = p_norm
+        data["since_day"] = since_day or ""
+        data["project_id"] = project_id or ""
+        return data
+
+    def update_project_limits(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        *,
+        limits: dict[str, Any] | None = None,
+        reset: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        if project_id not in self.profiles:
+            raise NotFoundError(f"project not found: {project_id}")
+
+        def _do() -> dict[str, Any]:
+            if reset:
+                self.budgets.reset_project_limit_overrides(project_id)
+                applied: dict[str, int | float] = {}
+            else:
+                applied = self.budgets.set_project_limit_overrides(project_id, limits or {})
+            self.journal.emit(
+                str(uuid4()),
+                "project_limits_update",
+                "confirmed",
+                {"project_id": project_id, "actor": auth.actor, "reset": reset, "overrides": applied},
+                project_id=project_id,
+            )
+            return {
+                "ok": True,
+                "project": self.get_project_detail(auth, project_id),
+            }
+
+        return self._run_idempotent(f"limits:{project_id}", idempotency_key, _do)
+
+    def sync_task_status(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        task_key: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        if not self.store.list_runs_for_task(project_id, task_key, limit=1):
+            raise NotFoundError(f"task not found: {project_id}/{task_key}")
+
+        def _do() -> dict[str, Any]:
+            sync_result: dict[str, Any] = {"synced": False}
+            if self.task_sync_handler is not None:
+                sync_result = self.task_sync_handler(project_id, task_key)
+            detail = self.get_task_detail(auth, project_id, task_key)
+            return {"ok": True, "sync": sync_result, **detail}
+
+        return self._run_idempotent(f"task_sync:{project_id}:{task_key}", idempotency_key, _do)
+
+    def _run_dialog_chat(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+        prompt: str,
+    ) -> str:
+        if self.router is None:
+            raise ValueError("LLM router is not configured on control server (pass --models)")
+        prof = self.profiles.get(project_id)
+        if prof is not None and hasattr(self.router, "select_triage_tier"):
+            try:
+                tier = self.router.select_triage_tier(prof.models)
+            except Exception:
+                tier = next(iter(self.router.catalog.tiers.values()))
+        else:
+            tiers_map = getattr(self.router.catalog, "tiers", {})
+            if not tiers_map:
+                raise ValueError("no model tiers configured in models catalog")
+            tier = next(iter(tiers_map.values()))
+        base_pol = prof.budgets if prof else BudgetPolicy()
+        eff_pol = self.budgets.effective_policy(project_id, base_pol)
+        # Enforce project & global daily caps while still allowing Q&A on a task that hit its per-task limit
+        budget_policy = BudgetPolicy(
+            daily_cost_usd=eff_pol.daily_cost_usd,
+            daily_tokens=eff_pol.daily_tokens,
+            max_cost_usd_per_task=max(eff_pol.max_cost_usd_per_task, eff_pol.daily_cost_usd),
+            max_tokens_per_task=max(eff_pol.max_tokens_per_task, eff_pol.daily_tokens),
+        )
+        schema = {
+            "type": "object",
+            "required": ["reply"],
+            "properties": {"reply": {"type": "string"}},
+            "additionalProperties": False,
+        }
+        try:
+            result, _cost = self.router.invoke(
+                project_id=project_id,
+                run_id=run_id,
+                tier=tier,
+                budget_policy=budget_policy,
+                prompt=prompt,
+                schema=schema,
+                allow_project_paused=True,
+                stage="dialog_chat",
+            )
+        except Exception as exc:
+            raise ValueError(f"LLM chat failed: {redact_text(str(exc))[:240]}") from exc
+        reply_obj = getattr(result, "reply", None)
+        if isinstance(reply_obj, dict):
+            reply = str(reply_obj.get("reply") or "").strip()
+        else:
+            reply = str(reply_obj or "").strip()
+        if not reply:
+            raise ValueError("empty reply from LLM")
+        return redact_text(reply)[:4000]
+
+    def list_task_messages(self, auth: AuthContext, project_id: str, task_key: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        self._require_scope(auth, "read")
+        if not self.store.list_runs_for_task(project_id, task_key, limit=1):
+            prof = self.profiles.get(project_id)
+            bq = self.store.get_board_queue_item(prof.tracker.board_id, task_key) if prof is not None else None
+            if bq is None:
+                raise NotFoundError(f"task not found: {project_id}/{task_key}")
+        return self.store.list_dialog_messages(project_id, task_key, limit=limit)
+
+    def post_task_message(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        task_key: str,
+        *,
+        text: str,
+        mode: str = "note",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        if mode not in ("chat", "note", "note_and_requeue"):
+            raise ValueError("mode must be one of: chat, note, note_and_requeue")
+        raw = str(text or "").strip()
+        if not raw:
+            raise ValueError("message text cannot be empty")
+        if contains_secrets(raw):
+            raise ValueError("message rejected due to raw secrets or credentials")
+        detail = self.get_task_detail(auth, project_id, task_key)
+
+        def _do() -> dict[str, Any]:
+            latest_run_id = str(detail["task"]["latest_run_id"])
+            clean_text = redact_text(raw)[:4000]
+            tracker_result: dict[str, Any] = {}
+            synced = False
+            requeued = False
+            quarantine_released = False
+
+            if mode in ("note", "note_and_requeue"):
+                requeue = mode == "note_and_requeue"
+                if requeue:
+                    rs = self.receipt_stores.get(project_id)
+                    if rs is not None:
+                        try:
+                            quarantine_released = rs.release_quarantine(task_key)
+                        except ValueError:
+                            quarantine_released = False
+                if self.task_comment_handler is not None:
+                    tracker_result = self.task_comment_handler(project_id, task_key, clean_text, requeue)
+                    synced = bool(tracker_result.get("commented"))
+                    requeued = bool(tracker_result.get("requeued"))
+                    if requeued and tracker_result.get("board_status"):
+                        self.store.sync_task_board_state(
+                            project_id, task_key, board_status=str(tracker_result["board_status"])
+                        )
+
+            op_msg = self.store.add_dialog_message(
+                message_id=str(uuid4()),
+                project_id=project_id,
+                task_key=task_key,
+                run_id=latest_run_id,
+                role="operator",
+                author=auth.actor,
+                mode=mode,
+                content=clean_text,
+                synced_to_tracker=synced,
+            )
+
+            ai_msg: dict[str, Any] | None = None
+            if mode == "chat":
+                task_info = detail["task"]
+                latest_run_obj = detail.get("latest_run") or {}
+                events = latest_run_obj.get("events") or []
+                ev_lines = [
+                    f"- {(e.get('occurred_at') or '')[11:19]} {e.get('stage')}:{e.get('state')} "
+                    f"{redact_text(str((e.get('details') or {}).get('summary') or (e.get('details') or {}).get('error') or ''))[:180]}"
+                    for e in events[:12]
+                ]
+                hist = self.store.list_dialog_messages(project_id, task_key, limit=12)
+                hist_lines = [f"[{m['role']}]: {m['content']}" for m in hist[-10:]]
+                full_run = self.store.get_run(latest_run_id) if latest_run_id else None
+                diff_snip = redact_text(str((full_run or {}).get("diff_text") or ""))[:3000]
+                prompt = (
+                    "You are a concise, read-only Autofixer assistant answering an operator about one specific task. "
+                    "Respond in Russian using plain language. Do not invent facts outside the provided context. "
+                    'Return strictly JSON: {"reply": "<answer>"}.\n\n'
+                    f"Task: {project_id}/{task_key} — {task_info.get('task_title') or '(no title)'}\n"
+                    f"Effective status: {task_info.get('effective_status')} | Last run: {task_info.get('last_run_status') or '-'} "
+                    f"| Board: {task_info.get('board_status') or '-'} | Attempts: {task_info.get('attempts_count')} "
+                    f"| Total cost: ${task_info.get('total_cost_usd')}\n"
+                    f"Branch: {task_info.get('branch') or '-'}\n"
+                    f"Summary:\n{task_info.get('human_summary') or '-'}\n\n"
+                    f"Recent stage events:\n" + ("\n".join(ev_lines) or "(none)") + "\n\n"
+                    + (f"Diff excerpt:\n{diff_snip}\n\n" if diff_snip else "")
+                    + "Dialog history:\n"
+                    + "\n".join(hist_lines)
+                )
+                chat_run_id = latest_run_id or f"task-chat:{project_id}:{task_key}"
+                reply = self._run_dialog_chat(project_id=project_id, run_id=chat_run_id, prompt=prompt)
+                ai_msg = self.store.add_dialog_message(
+                    message_id=str(uuid4()),
+                    project_id=project_id,
+                    task_key=task_key,
+                    run_id=latest_run_id,
+                    role="assistant",
+                    author="ai",
+                    mode="chat",
+                    content=reply,
+                    synced_to_tracker=False,
+                )
+
+            self.journal.emit(
+                str(uuid4()),
+                "task_dialog",
+                "confirmed",
+                {
+                    "mode": mode,
+                    "actor": auth.actor,
+                    "synced_to_tracker": synced,
+                    "requeued": requeued,
+                    "quarantine_released": quarantine_released,
+                },
+                project_id=project_id,
+                run_id=latest_run_id,
+                task_key=task_key,
+            )
+            return {
+                "ok": True,
+                "message": op_msg,
+                "reply": ai_msg,
+                "tracker": tracker_result,
+                "quarantine_released": quarantine_released,
+                "messages": self.store.list_dialog_messages(project_id, task_key, limit=100),
+            }
+
+        return self._run_idempotent(f"task_msg:{project_id}:{task_key}:{mode}", idempotency_key, _do)
+
+    def list_project_messages(self, auth: AuthContext, project_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        self._require_scope(auth, "read")
+        if project_id not in self.profiles:
+            raise NotFoundError(f"project not found: {project_id}")
+        return self.store.list_dialog_messages(project_id, "", limit=limit)
+
+    def post_project_message(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        *,
+        text: str,
+        mode: str = "note",
+        create_ticket: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        if project_id not in self.profiles:
+            raise NotFoundError(f"project not found: {project_id}")
+        if mode not in ("chat", "note", "intake"):
+            raise ValueError("mode must be one of: chat, note, intake")
+        raw = str(text or "").strip()
+        if not raw:
+            raise ValueError("message text cannot be empty")
+        if contains_secrets(raw):
+            raise ValueError("message rejected due to raw secrets or credentials")
+
+        def _do() -> dict[str, Any]:
+            clean_text = redact_text(raw)[:4000]
+            intake_result: dict[str, Any] = {}
+            if mode == "intake":
+                intake_result = self.submit_intake(
+                    auth,
+                    source="project-dialog",
+                    text=clean_text,
+                    project_id=project_id,
+                    create_ticket=create_ticket,
+                )
+
+            op_msg = self.store.add_dialog_message(
+                message_id=str(uuid4()),
+                project_id=project_id,
+                task_key="",
+                run_id="",
+                role="operator",
+                author=auth.actor,
+                mode=mode,
+                content=clean_text,
+                synced_to_tracker=bool(intake_result.get("ticket_key")),
+            )
+
+            ai_msg: dict[str, Any] | None = None
+            if mode == "chat":
+                pdet = self.get_project_detail(auth, project_id)
+                ptasks = self.list_tasks(auth, project_id=project_id, limit=15)
+                t_lines = [
+                    f"- {t['task_key']} [{t['effective_status']}] ${t['total_cost_usd']}: {t.get('task_title') or ''}"
+                    for t in ptasks["tasks"][:10]
+                ]
+                hist = self.store.list_dialog_messages(project_id, "", limit=12)
+                hist_lines = [f"[{m['role']}]: {m['content']}" for m in hist[-10:]]
+                prompt = (
+                    "You are a concise, read-only Autofixer assistant answering an operator about one project. "
+                    "Respond in Russian using plain language. Do not invent facts outside the provided context. "
+                    'Return strictly JSON: {"reply": "<answer>"}.\n\n'
+                    f"Project: {pdet['id']} | Mode: {pdet['mode']} | Paused: {pdet['paused']} | Tracker: {pdet['tracker']}\n"
+                    f"Effective budgets: {pdet['budgets']} (overridden={pdet['limits_overridden']})\n"
+                    f"Today usage: {pdet['usage']}\n"
+                    f"Repos: {sorted(pdet['repos'].keys())}\n"
+                    f"Last poll: {pdet.get('last_poll')}\n"
+                    f"Task counts: {ptasks['status_counts']}\n"
+                    f"Top tasks:\n" + ("\n".join(t_lines) or "(none)") + "\n\n"
+                    + "Dialog history:\n"
+                    + "\n".join(hist_lines)
+                )
+                reply = self._run_dialog_chat(project_id=project_id, run_id=f"project-chat:{project_id}", prompt=prompt)
+                ai_msg = self.store.add_dialog_message(
+                    message_id=str(uuid4()),
+                    project_id=project_id,
+                    task_key="",
+                    run_id="",
+                    role="assistant",
+                    author="ai",
+                    mode="chat",
+                    content=reply,
+                    synced_to_tracker=False,
+                )
+
+            self.journal.emit(
+                str(uuid4()),
+                "project_dialog",
+                "confirmed",
+                {"mode": mode, "actor": auth.actor, "ticket_key": intake_result.get("ticket_key", "")},
+                project_id=project_id,
+            )
+            return {
+                "ok": True,
+                "message": op_msg,
+                "reply": ai_msg,
+                "intake": intake_result,
+                "messages": self.store.list_dialog_messages(project_id, "", limit=100),
+            }
+
+        return self._run_idempotent(f"proj_msg:{project_id}:{mode}", idempotency_key, _do)
 
     def list_runs(
         self,
@@ -212,6 +1746,97 @@ class ControlService:
 
     # -- Intake operations (scope >= intake) --
 
+    def _candidate_projects_list(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": p.id,
+                "mode": p.mode,
+                "board_id": p.tracker.board_id,
+                "tracker_type": p.tracker.type,
+                "repos": sorted(p.repos),
+            }
+            for p in self.profiles.values()
+        ]
+
+    def _invoke_intake_handler(
+        self,
+        source: str,
+        actor: str,
+        project_id: str,
+        clean_text: str,
+        *,
+        labels: tuple[str, ...] = (),
+        task_type: str = "",
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        if self.intake_handler is None:
+            return {}
+        sig = inspect.signature(self.intake_handler)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if accepts_var_kw or "labels" in params:
+            kwargs["labels"] = labels
+        if accepts_var_kw or "task_type" in params:
+            kwargs["task_type"] = task_type
+        if accepts_var_kw or "idempotency_key" in params:
+            kwargs["idempotency_key"] = idempotency_key
+        extra = self.intake_handler(source, actor, project_id, clean_text, **kwargs)
+        ticket_key = str(extra.get("ticket_key") or "").strip()
+        target_pid = str(extra.get("project_id") or project_id).strip()
+        prof = self.profiles.get(target_pid)
+        if ticket_key and prof is not None:
+            first_line = clean_text.splitlines()[0][:120] if clean_text else ticket_key
+            self.store.upsert_board_queue_item(
+                prof.tracker.board_id,
+                {
+                    "task_key": ticket_key,
+                    "title": str(extra.get("title") or first_line),
+                    "status": str(extra.get("board_status") or prof.tracker.todo),
+                    "ticket_url": str(extra.get("ticket_url") or ""),
+                    "task_type": str(extra.get("task_type") or task_type or "Bug"),
+                },
+            )
+        return extra
+
+    def _analyze_intake(
+        self,
+        clean_text: str,
+        *,
+        project_id: str = "",
+        auto_intent: bool = True,
+    ) -> dict[str, Any]:
+        all_profiles = list(self.profiles.values())
+        if project_id:
+            if self.profiles and project_id not in self.profiles:
+                raise ValueError(f"unknown project_id for ticket creation: {project_id!r}")
+            return {
+                "intent": "ticket",
+                "project_id": project_id,
+                "work_type": "bug",
+                "complexity": "medium",
+                "confidence": 1.0,
+                "rationale": "Проект указан вручную",
+                "ambiguous": False,
+            }
+        if self.router is not None and all_profiles:
+            dec = TaskClassifier(self.router).classify_intake(
+                clean_text,
+                all_profiles,
+                run_id=str(uuid4()),
+                auto_intent=auto_intent,
+            )
+            return dec.to_dict()
+        return {
+            "intent": "ambiguous",
+            "project_id": "",
+            "work_type": "needs_info",
+            "complexity": "medium",
+            "confidence": 0.0,
+            "rationale": "Анализатор не подключён — выберите проект или сохраните как идею",
+            "ambiguous": True,
+        }
+
     def submit_intake(
         self,
         auth: AuthContext,
@@ -220,47 +1845,248 @@ class ControlService:
         text: str,
         project_id: str = "",
         create_ticket: bool = False,
+        auto_intent: bool = False,
+        dry_run: bool = False,
         labels: tuple[str, ...] = (),
         task_type: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         self._require_scope(auth, "intake")
+        if contains_secrets(text):
+            raise ValueError("intake text contains a secret")
         clean_text = redact_text(text.strip())
         if not clean_text:
             raise ValueError("intake text cannot be empty")
+        pid = str(project_id or "").strip()
+        if pid and self.profiles and pid not in self.profiles:
+            raise ValueError(f"unknown project_id for ticket creation: {pid!r}")
+
+        if dry_run:
+            cls = self._analyze_intake(clean_text, project_id=pid, auto_intent=auto_intent)
+            candidates = self._candidate_projects_list()
+            target_prof = self.profiles.get(cls["project_id"]) if cls["project_id"] else None
+            if target_prof is not None:
+                draft_obj = TicketFormalizer(router=self.router).from_message(
+                    target_prof, clean_text, run_id=str(uuid4())
+                )
+                draft_dict: dict[str, Any] = {
+                    "title": draft_obj.title,
+                    "description": draft_obj.description,
+                    "work_type": draft_obj.work_type,
+                    "labels": list(draft_obj.labels),
+                    "project_id": draft_obj.project_id,
+                }
+            else:
+                draft_dict = {
+                    "title": clean_text.splitlines()[0][:100],
+                    "description": clean_text,
+                    "work_type": cls["work_type"],
+                    "labels": list(labels),
+                    "project_id": cls["project_id"],
+                }
+            if cls["ambiguous"]:
+                pred_action = "needs_clarification"
+            elif auto_intent and cls["intent"] == "idea":
+                pred_action = "saved_idea"
+            else:
+                pred_action = "ticket_created"
+            return {
+                "analyzed": True,
+                "action": pred_action,
+                "project_id": cls["project_id"],
+                "ambiguous": bool(cls["ambiguous"]),
+                "classification": cls,
+                "candidates": candidates,
+                "draft": draft_dict,
+            }
 
         def _do() -> dict[str, Any]:
-            ticket_key = ""
-            extra: dict[str, Any] = {}
-            if create_ticket and self.intake_handler is not None:
-                sig = inspect.signature(self.intake_handler)
-                params = sig.parameters
-                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                kwargs: dict[str, Any] = {}
-                if accepts_var_kw or "labels" in params:
-                    kwargs["labels"] = labels
-                if accepts_var_kw or "task_type" in params:
-                    kwargs["task_type"] = task_type
-                if accepts_var_kw or "idempotency_key" in params:
-                    kwargs["idempotency_key"] = idempotency_key or ""
-                extra = self.intake_handler(source, auth.actor, project_id, clean_text, **kwargs)
+            if not create_ticket:
+                idea = self.store.add_idea(
+                    str(uuid4()),
+                    source=source,
+                    sender=auth.actor,
+                    text=clean_text,
+                    project_id=pid,
+                    ticket_key="",
+                )
+                self.journal.emit(
+                    str(uuid4()),
+                    "intake_submit",
+                    "confirmed",
+                    {"idea_id": idea["idea_id"], "source": source, "ticket_key": "", "action": "saved_idea"},
+                    project_id=idea["project_id"],
+                )
+                return {
+                    "action": "saved_idea",
+                    "routed_automatically": False,
+                    "ambiguous": False,
+                    "project_id": pid,
+                    "idea": idea,
+                }
+
+            # Explicit project_id -> create directly on target project's board
+            if pid:
+                extra = self._invoke_intake_handler(
+                    source,
+                    auth.actor,
+                    pid,
+                    clean_text,
+                    labels=labels,
+                    task_type=task_type,
+                    idempotency_key=idempotency_key or "",
+                )
                 ticket_key = str(extra.get("ticket_key", ""))
+                idea = self.store.add_idea(
+                    str(uuid4()),
+                    source=source,
+                    sender=auth.actor,
+                    text=clean_text,
+                    project_id=pid or str(extra.get("project_id", "")),
+                    ticket_key=ticket_key,
+                )
+                self.journal.emit(
+                    str(uuid4()),
+                    "intake_submit",
+                    "confirmed",
+                    {"idea_id": idea["idea_id"], "source": source, "ticket_key": ticket_key},
+                    project_id=idea["project_id"],
+                )
+                return {
+                    "action": "ticket_created" if ticket_key else "saved_idea",
+                    "routed_automatically": False,
+                    "ambiguous": False,
+                    "project_id": idea["project_id"],
+                    "idea": idea,
+                    **extra,
+                }
+
+            # Empty project_id + create_ticket=True -> analyzer-first routing
+            cls = self._analyze_intake(clean_text, project_id="", auto_intent=auto_intent)
+            candidates = self._candidate_projects_list()
+
+            # Confident raw idea (when auto_intent=True)
+            if auto_intent and not cls["ambiguous"] and cls["intent"] == "idea":
+                idea = self.store.add_idea(
+                    str(uuid4()),
+                    source=source,
+                    sender=auth.actor,
+                    text=clean_text,
+                    project_id=cls["project_id"],
+                    ticket_key="",
+                )
+                self.journal.emit(
+                    str(uuid4()),
+                    "intake_submit",
+                    "confirmed",
+                    {"idea_id": idea["idea_id"], "source": source, "ticket_key": "", "action": "saved_idea"},
+                    project_id=idea["project_id"],
+                )
+                return {
+                    "action": "saved_idea",
+                    "routed_automatically": True,
+                    "ambiguous": False,
+                    "project_id": cls["project_id"],
+                    "classification": cls,
+                    "candidates": candidates,
+                    "idea": idea,
+                }
+
+            # Confident ticket for a configured project
+            if not cls["ambiguous"] and cls["intent"] == "ticket" and cls["project_id"] in self.profiles:
+                target_pid = cls["project_id"]
+                extra = self._invoke_intake_handler(
+                    source,
+                    auth.actor,
+                    target_pid,
+                    clean_text,
+                    labels=labels,
+                    task_type=task_type,
+                    idempotency_key=idempotency_key or "",
+                )
+                ticket_key = str(extra.get("ticket_key", ""))
+                idea = self.store.add_idea(
+                    str(uuid4()),
+                    source=source,
+                    sender=auth.actor,
+                    text=clean_text,
+                    project_id=target_pid,
+                    ticket_key=ticket_key,
+                )
+                self.journal.emit(
+                    str(uuid4()),
+                    "intake_submit",
+                    "confirmed",
+                    {
+                        "idea_id": idea["idea_id"],
+                        "source": source,
+                        "ticket_key": ticket_key,
+                        "action": "ticket_created" if ticket_key else "saved_idea",
+                        "routed_automatically": True,
+                    },
+                    project_id=target_pid,
+                )
+                return {
+                    "action": "ticket_created" if ticket_key else "saved_idea",
+                    "routed_automatically": True,
+                    "ambiguous": False,
+                    "project_id": target_pid,
+                    "classification": cls,
+                    "candidates": candidates,
+                    "idea": idea,
+                    **extra,
+                }
+
+            # Ambiguous -> save idea and create pending intake_routing approval
+            idea_id = str(uuid4())
             idea = self.store.add_idea(
-                str(uuid4()),
+                idea_id,
                 source=source,
                 sender=auth.actor,
                 text=clean_text,
-                project_id=project_id or str(extra.get("project_id", "")),
-                ticket_key=ticket_key,
+                project_id=cls["project_id"],
+                ticket_key="",
+            )
+            approval_id = str(uuid4())
+            fallback_proj = cls["project_id"] or (candidates[0]["id"] if candidates else "")
+            self.store.create_approval(
+                approval_id,
+                run_id=f"intake:{idea_id}",
+                project_id=fallback_proj,
+                kind="intake_routing",
+                payload={
+                    "idea_id": idea_id,
+                    "source": source,
+                    "text": clean_text,
+                    "suggested_project_id": cls["project_id"],
+                    "classification": cls,
+                    "candidates": candidates,
+                    "task_type": task_type,
+                    "labels": list(labels),
+                },
             )
             self.journal.emit(
                 str(uuid4()),
                 "intake_submit",
-                "confirmed",
-                {"idea_id": idea["idea_id"], "source": source, "ticket_key": ticket_key},
-                project_id=idea["project_id"],
+                "paused",
+                {
+                    "idea_id": idea_id,
+                    "source": source,
+                    "action": "needs_clarification",
+                    "pending_approval_id": approval_id,
+                },
+                project_id=fallback_proj,
             )
-            return {"idea": idea, **extra}
+            return {
+                "action": "needs_clarification",
+                "routed_automatically": False,
+                "ambiguous": True,
+                "pending_approval_id": approval_id,
+                "project_id": cls["project_id"],
+                "classification": cls,
+                "candidates": candidates,
+                "idea": idea,
+            }
 
         return self._run_idempotent("submit_intake", idempotency_key, _do)
 
@@ -317,6 +2143,7 @@ class ControlService:
         approval_id: str,
         *,
         decision: Literal["approved", "rejected"],
+        project_id: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         self._require_scope(auth, "control")
@@ -325,10 +2152,46 @@ class ControlService:
             existing = self.store.get_approval(approval_id)
             if existing is None:
                 raise NotFoundError(f"approval not found: {approval_id}")
+
+            # Validate target project up front for intake_routing approval before mutating approval state
+            routing_target_project = ""
+            if decision == "approved" and existing.get("kind") == "intake_routing":
+                r_payload = existing.get("payload") or {}
+                routing_target_project = (
+                    str(project_id or "").strip()
+                    or str(r_payload.get("suggested_project_id") or "").strip()
+                )
+                if not routing_target_project or (self.profiles and routing_target_project not in self.profiles):
+                    raise ValueError(
+                        f"valid project_id is required to approve intake_routing: {routing_target_project!r}"
+                    )
+
             updated = self.store.decide_approval(approval_id, decision, auth.actor)
             assert updated is not None
             followup: dict[str, Any] = {}
             if (
+                decision == "approved"
+                and existing.get("kind") == "intake_routing"
+                and self.intake_handler is not None
+            ):
+                r_payload = existing.get("payload") or {}
+                followup = self._invoke_intake_handler(
+                    str(r_payload.get("source") or "approval"),
+                    auth.actor,
+                    routing_target_project,
+                    str(r_payload.get("text") or ""),
+                    labels=tuple(str(x) for x in (r_payload.get("labels") or []) if str(x).strip()),
+                    task_type=str(r_payload.get("task_type") or ""),
+                    idempotency_key=f"intake-route-{approval_id}",
+                )
+                idea_id = str(r_payload.get("idea_id") or "").strip()
+                if idea_id:
+                    self.store.update_idea_ticket(
+                        idea_id,
+                        project_id=routing_target_project,
+                        ticket_key=str(followup.get("ticket_key") or ""),
+                    )
+            elif (
                 decision == "approved"
                 and existing.get("kind") == "mcp_capability_needed"
                 and self.intake_handler is not None
@@ -412,6 +2275,18 @@ class ControlService:
                 run_id=updated["run_id"],
             )
             result: dict[str, Any] = {"approval": updated}
+            if existing.get("kind") == "intake_routing":
+                if decision == "approved":
+                    result["action"] = "ticket_created" if followup.get("ticket_key") else "saved_idea"
+                    result["project_id"] = routing_target_project
+                    if followup.get("ticket_key"):
+                        result["ticket_key"] = followup["ticket_key"]
+                    if followup.get("ticket_url"):
+                        result["ticket_url"] = followup["ticket_url"]
+                else:
+                    result["action"] = "saved_idea"
+                    result["kept_in_inbox"] = True
+                    result["idea_id"] = str((existing.get("payload") or {}).get("idea_id") or "")
             if followup.get("ticket_key"):
                 result["followup_ticket"] = followup["ticket_key"]
                 if followup.get("ticket_url"):
@@ -662,3 +2537,427 @@ class ControlService:
             return {"project_id": project_id, "task_key": task_key, "released": released}
 
         return self._run_idempotent(f"quarantine:{project_id}:{task_key}", idempotency_key, _do)
+
+    # -- Interactive dialog session registry & usage metering --
+
+    def register_dialog_session(
+        self,
+        auth: AuthContext,
+        *,
+        project_id: str,
+        task_key: str = "",
+        agent_key: str = "shell",
+        terminal_id: str = "",
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        prof = self.profiles.get(project_id)
+        if prof is None:
+            raise NotFoundError(f"project not found: {project_id}")
+        clean_agent = str(agent_key or "shell").strip()[:60] or "shell"
+        clean_task = str(task_key or "").strip()[:120]
+        clean_term = str(terminal_id or "").strip()[:80]
+        ws_root = self._workspace_root(prof)
+
+        def _do() -> dict[str, Any]:
+            sid = str(session_id or uuid4()).strip()
+            af_root = str(Path(__file__).resolve().parents[2])
+            existing = self.store.get_dialog_session(sid)
+            if existing is not None:
+                return {"session": existing, "marker": session_marker(sid), "autofixer_root": af_root}
+            row = self.store.create_dialog_session(
+                session_id=sid,
+                project_id=project_id,
+                task_key=clean_task,
+                agent_key=clean_agent,
+                workspace_root=ws_root,
+                terminal_id=clean_term,
+            )
+            self.journal.emit(
+                str(uuid4()),
+                "dialog_session_started",
+                "confirmed",
+                {
+                    "session_id": sid,
+                    "agent_key": clean_agent,
+                    "terminal_id": clean_term,
+                    "actor": auth.actor,
+                },
+                project_id=project_id,
+                task_key=clean_task,
+            )
+            return {"session": row, "marker": session_marker(sid), "autofixer_root": af_root}
+
+        return self._run_idempotent(
+            f"dialog_session:{project_id}:{clean_task}:{clean_agent}", idempotency_key, _do
+        )
+
+    def list_dialog_sessions(
+        self,
+        auth: AuthContext,
+        *,
+        project_id: str | None = None,
+        task_key: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        self._require_scope(auth, "read")
+        return self.store.list_dialog_sessions(
+            project_id=project_id or None,
+            task_key=task_key,
+            status=status or None,
+            limit=limit,
+        )
+
+    def sync_dialog_session(
+        self,
+        auth: AuthContext,
+        session_id: str,
+        *,
+        terminal_id: str | None = None,
+        close: bool = False,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        sess = self.store.get_dialog_session(session_id)
+        if sess is None:
+            raise NotFoundError(f"dialog session not found: {session_id}")
+        catalog = getattr(self.router, "catalog", None)
+        delta = collect_session_usage_delta(sess, home=self.usage_home, catalog=catalog)
+        if delta.tokens > 0 or delta.cost_usd > 0.0:
+            self.budgets.record_usage(
+                str(sess["project_id"]),
+                f"dialog:{session_id}",
+                delta.tokens,
+                delta.cost_usd,
+                model=delta.model or str(sess.get("last_model") or sess["agent_key"]),
+                provider=str(sess["agent_key"]),
+                tier="interactive",
+                stage="interactive_dialog",
+                input_tokens=delta.input_tokens,
+                output_tokens=delta.output_tokens,
+            )
+        updated = self.store.update_dialog_session_sync(
+            session_id,
+            terminal_id=terminal_id,
+            log_path=delta.log_path or None,
+            cursor=delta.cursor,
+            delta_tokens=delta.tokens,
+            delta_input_tokens=delta.input_tokens,
+            delta_output_tokens=delta.output_tokens,
+            delta_cost_usd=delta.cost_usd,
+            last_model=delta.model,
+            close=close,
+        )
+        assert updated is not None
+        return {
+            "session": updated,
+            "delta": {
+                "tokens": delta.tokens,
+                "input_tokens": delta.input_tokens,
+                "output_tokens": delta.output_tokens,
+                "cost_usd": delta.cost_usd,
+                "model": delta.model,
+            },
+        }
+
+    def close_dialog_session(self, auth: AuthContext, session_id: str) -> dict[str, Any]:
+        return self.sync_dialog_session(auth, session_id, close=True)
+
+    def sync_active_dialog_sessions(self, auth: AuthContext) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        active = self.store.list_dialog_sessions(status="active", limit=200)
+        synced = 0
+        total_delta_tokens = 0
+        total_delta_cost = 0.0
+        for sess in active:
+            try:
+                res = self.sync_dialog_session(auth, str(sess["session_id"]))
+                synced += 1
+                total_delta_tokens += int(res["delta"]["tokens"])
+                total_delta_cost += float(res["delta"]["cost_usd"])
+            except Exception:
+                continue
+        return {
+            "synced": synced,
+            "delta_tokens": total_delta_tokens,
+            "delta_cost_usd": round(total_delta_cost, 6),
+        }
+
+    # -- Tracker-agnostic dialog bridge --
+
+    def _get_tracker_for_project(self, project_id: str) -> tuple[ProjectProfile, Any]:
+        prof = self.profiles.get(project_id)
+        if prof is None:
+            raise NotFoundError(f"project not found: {project_id}")
+        adapter = self.tracker_lookup(project_id) if self.tracker_lookup is not None else None
+        if adapter is None:
+            raise ValueError(f"tracker adapter is not configured for project {project_id}")
+        return prof, adapter
+
+    @staticmethod
+    def _serialize_tracker_task(task: Any, *, include_details: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "key": str(task.key),
+            "title": redact_text(str(task.title or "")),
+            "status": str(task.status or ""),
+            "task_type": str(task.task_type or ""),
+            "labels": list(task.labels or ()),
+            "version": int(task.version or 1),
+            "assignee": redact_text(str(task.assignee or "")),
+            "url": str(task.url or ""),
+            "sprint_id": str(task.sprint_id or ""),
+        }
+        if include_details:
+            out["description"] = redact_text(str(task.description or ""))
+            out["comments"] = [redact_text(str(c)) for c in (task.comments or ())]
+        return out
+
+    def list_tracker_tasks(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        *,
+        query: str = "",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        _, adapter = self._get_tracker_for_project(project_id)
+        seen: dict[str, Any] = {}
+        if hasattr(adapter, "list_active_sprint_tasks"):
+            try:
+                for t in adapter.list_active_sprint_tasks():
+                    seen[str(t.key)] = t
+            except Exception:
+                pass
+        for t in adapter.list_pending():
+            seen.setdefault(str(t.key), t)
+        q = (query or "").strip().lower()
+        items = []
+        for t in seen.values():
+            if q and q not in f"{t.key} {t.title} {t.status}".lower():
+                continue
+            items.append(self._serialize_tracker_task(t, include_details=False))
+        capped = min(max(1, limit), 200)
+        return {"project_id": project_id, "tasks": items[:capped], "total": len(items)}
+
+    def get_tracker_task(self, auth: AuthContext, project_id: str, task_key: str) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        _, adapter = self._get_tracker_for_project(project_id)
+        task_obj = adapter.get_task(task_key)
+        self.store.sync_task_board_state(
+            project_id,
+            task_key,
+            board_status=task_obj.status,
+            task_title=task_obj.title,
+            ticket_url=task_obj.url,
+        )
+        return {"project_id": project_id, "task": self._serialize_tracker_task(task_obj, include_details=True)}
+
+    def post_tracker_comment(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        task_key: str,
+        *,
+        text: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        raw = str(text or "").strip()
+        if not raw:
+            raise ValueError("comment text cannot be empty")
+        if contains_secrets(raw):
+            raise ValueError("tracker comment rejected due to raw secrets or credentials")
+        clean = redact_text(raw)[:4000]
+        _, adapter = self._get_tracker_for_project(project_id)
+
+        def _do() -> dict[str, Any]:
+            idem = idempotency_key or f"dlg-comment-{project_id}-{task_key}-{uuid4().hex[:8]}"
+            adapter.post_comment(task_key, clean, idempotency_key=idem)
+            runs = self.store.list_runs_for_task(project_id, task_key, limit=1)
+            run_id = str(runs[0]["run_id"]) if runs else ""
+            msg = self.store.add_dialog_message(
+                message_id=f"msg-{uuid4().hex[:12]}",
+                project_id=project_id,
+                task_key=task_key,
+                run_id=run_id,
+                role="user",
+                author=auth.actor,
+                mode="note",
+                content=clean,
+                synced_to_tracker=True,
+            )
+            self.journal.emit(
+                str(uuid4()),
+                "tracker_comment",
+                "confirmed",
+                {"project_id": project_id, "task_key": task_key, "actor": auth.actor},
+                project_id=project_id,
+                run_id=run_id,
+                task_key=task_key,
+            )
+            return {"commented": True, "project_id": project_id, "task_key": task_key, "message": msg}
+
+        return self._run_idempotent(f"tracker_comment:{project_id}:{task_key}", idempotency_key, _do)
+
+    def update_tracker_task(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        task_key: str,
+        *,
+        description: str | None = None,
+        append_description: str | None = None,
+        column: str | None = None,
+        requeue: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        if description is None and append_description is None and not column and not requeue:
+            raise ValueError("provide description, append_description, column, or requeue=true")
+        for field_name, val in (("description", description), ("append_description", append_description)):
+            if val is not None and contains_secrets(str(val)):
+                raise ValueError(f"tracker {field_name} rejected due to raw secrets or credentials")
+        prof, adapter = self._get_tracker_for_project(project_id)
+
+        def _do() -> dict[str, Any]:
+            current = adapter.get_task(task_key)
+            next_desc: str | None = None
+            if description is not None:
+                next_desc = redact_text(str(description).strip())[:16000]
+            elif append_description is not None:
+                addition = redact_text(str(append_description).strip())[:8000]
+                if not addition:
+                    raise ValueError("append_description cannot be empty")
+                base_desc = (current.description or "").rstrip()
+                next_desc = f"{base_desc}\n\n---\n{addition}" if base_desc else addition
+
+            target_col = str(column or "").strip() or (prof.tracker.todo if requeue else "")
+            if target_col and current.status.strip().lower() == target_col.strip().lower():
+                target_col = ""
+
+            idem = idempotency_key or f"dlg-update-{project_id}-{task_key}-{uuid4().hex[:8]}"
+            updated = current
+            if next_desc is not None:
+                if not hasattr(adapter, "update_task"):
+                    raise ValueError(f"tracker for project {project_id} does not support description updates")
+                updated = adapter.update_task(
+                    current,
+                    description=next_desc,
+                    column=target_col or None,
+                    idempotency_key=idem,
+                )
+            elif target_col:
+                updated = adapter.transition(current, target_col, idempotency_key=idem)
+
+            quarantine_released = False
+            if requeue:
+                rs = self.receipt_stores.get(project_id)
+                if rs is not None:
+                    try:
+                        quarantine_released = rs.release_quarantine(task_key)
+                    except ValueError:
+                        quarantine_released = False
+
+            self.store.sync_task_board_state(
+                project_id,
+                task_key,
+                board_status=updated.status,
+                task_title=updated.title,
+                ticket_url=updated.url,
+            )
+            audit_parts = []
+            if append_description is not None:
+                audit_parts.append(redact_text(str(append_description).strip())[:1500])
+            elif description is not None:
+                audit_parts.append("Обновлено описание задачи в трекере.")
+            if target_col:
+                audit_parts.append(f"Колонка -> {updated.status}")
+            elif requeue:
+                audit_parts.append("Задача возвращена в очередь")
+            audit_text = "\n".join(audit_parts) or "Обновление задачи в трекере"
+            runs = self.store.list_runs_for_task(project_id, task_key, limit=1)
+            run_id = str(runs[0]["run_id"]) if runs else ""
+            msg = self.store.add_dialog_message(
+                message_id=f"msg-{uuid4().hex[:12]}",
+                project_id=project_id,
+                task_key=task_key,
+                run_id=run_id,
+                role="user",
+                author=auth.actor,
+                mode="note_and_requeue" if requeue else "note",
+                content=audit_text,
+                synced_to_tracker=True,
+            )
+            self.journal.emit(
+                str(uuid4()),
+                "tracker_update",
+                "confirmed",
+                {
+                    "project_id": project_id,
+                    "task_key": task_key,
+                    "board_status": updated.status,
+                    "requeue": requeue,
+                    "quarantine_released": quarantine_released,
+                    "actor": auth.actor,
+                },
+                project_id=project_id,
+                run_id=run_id,
+                task_key=task_key,
+            )
+            return {
+                "project_id": project_id,
+                "task": self._serialize_tracker_task(updated, include_details=True),
+                "requeued": bool(requeue),
+                "quarantine_released": quarantine_released,
+                "message": msg,
+            }
+
+        return self._run_idempotent(f"tracker_update:{project_id}:{task_key}", idempotency_key, _do)
+
+    def create_tracker_task(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        *,
+        title: str,
+        description: str = "",
+        task_type: str = "Task",
+        labels: list[str] | tuple[str, ...] = (),
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        raw_title = str(title or "").strip()
+        raw_desc = str(description or "").strip()
+        if not raw_title:
+            raise ValueError("task title cannot be empty")
+        if contains_secrets(raw_title) or contains_secrets(raw_desc):
+            raise ValueError("tracker task rejected due to raw secrets or credentials")
+        clean_title = redact_text(raw_title)[:200]
+        clean_desc = redact_text(raw_desc)[:16000]
+        clean_type = str(task_type or "Task").strip() or "Task"
+        clean_labels = tuple(str(x).strip() for x in labels if str(x).strip())
+        _, adapter = self._get_tracker_for_project(project_id)
+
+        def _do() -> dict[str, Any]:
+            created = adapter.create_task(
+                title=clean_title,
+                description=clean_desc,
+                labels=clean_labels,
+                task_type=clean_type,
+            )
+            self.journal.emit(
+                str(uuid4()),
+                "tracker_create",
+                "confirmed",
+                {"project_id": project_id, "task_key": created.key, "actor": auth.actor},
+                project_id=project_id,
+                task_key=created.key,
+            )
+            return {
+                "project_id": project_id,
+                "task": self._serialize_tracker_task(created, include_details=True),
+            }
+
+        return self._run_idempotent(f"tracker_create:{project_id}", idempotency_key, _do)

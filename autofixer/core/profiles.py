@@ -109,9 +109,15 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     progress = str(tr.get("progress", "IN PROGRESS")).strip()
     review = str(tr.get("review", "CODE REVIEW")).strip()
     rework = str(tr.get("rework", "REWORK")).strip()
+    default_done = "closed" if tracker_type in ("github", "forgejo") else "DONE"
+    done = str(tr.get("done", default_done)).strip()
     approval = str(tr.get("approval", "")).strip()
     if len({todo, progress, review, rework}) != 4 or not all((todo, progress, review, rework)):
         raise ValueError("tracker columns todo, progress, review, rework must be 4 distinct non-empty strings")
+    if not done:
+        raise ValueError("tracker.done column must be a non-empty string")
+    if done in {todo, progress, review, rework} or (approval and done == approval):
+        raise ValueError("tracker.done column must be distinct from todo, progress, review, rework, approval")
     if approval and approval in {todo, progress, review, rework}:
         raise ValueError("tracker.approval column must be distinct from todo, progress, review, rework")
     tracker = TrackerConfig(
@@ -127,6 +133,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         progress=progress,
         review=review,
         rework=rework,
+        done=done,
         approval=approval,
         poll_interval_s=_check_positive_int(tr.get("poll_interval_s", 60), "tracker.poll_interval_s"),
         token_env=str(tr.get("token_env", "")).strip(),
@@ -486,6 +493,7 @@ def profile_json_schema() -> dict[str, Any]:
                 "properties": {
                     "board_id": {"type": "string", "pattern": ID_RE.pattern},
                     "type": {"type": "string", "enum": sorted(VALID_TRACKER_TYPES)},
+                    "done": {"type": "string", "minLength": 1},
                     "poll_interval_s": {"type": "integer", "minimum": 1},
                 },
             },

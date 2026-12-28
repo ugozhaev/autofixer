@@ -238,6 +238,1361 @@ class TestControlApi(unittest.TestCase):
                 server.stop()
                 store.close()
 
+    def test_task_title_sanitization_task_feed_projects_and_sprints(self):
+        from autofixer.core.models import DeliveryPolicy, ProjectProfile, RepoConfig, SprintPolicy, Task, TrackerConfig
+        from autofixer.core.receipts import ReceiptStore
+        from autofixer.workflows.engine import WorkflowEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            receipts_a = ReceiptStore(Path(tmp) / "receipts-a.json")
+            receipts_a.quarantine("TASK-2", {"reason": "flaky"}, "flaky")
+
+            prof_a = ProjectProfile(
+                id="proj-a",
+                tracker=TrackerConfig(board_id="board-a", type="memory"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=Path(tmp) / "repo-api",
+                        base="origin/main",
+                        edit_paths=("src/**",),
+                        delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api", target_branch="main"),
+                    )
+                },
+                sprint=SprintPolicy(use_active_sprint=True, refill_enabled=True, min_active_tasks=3, max_active_tasks=8),
+            )
+            prof_b = ProjectProfile(
+                id="proj-b",
+                tracker=TrackerConfig(board_id="board-b", type="github"),
+                repos={
+                    "core": RepoConfig(
+                        alias="core",
+                        path=Path(tmp) / "repo-core",
+                        base="main",
+                        edit_paths=("src/**",),
+                        delivery=DeliveryPolicy(mode="local_only"),
+                    )
+                },
+            )
+            sprint_calls: list[tuple[str, str, bool]] = []
+            service = ControlService(
+                store=store,
+                journal=journal,
+                budgets=budgets,
+                profiles=[prof_a, prof_b],
+                receipt_stores={"proj-a": receipts_a},
+                sprint_handler=lambda action, pid, dry: (
+                    sprint_calls.append((action, pid, dry))
+                    or {"ok": True, "action": action, "project_id": pid, "items": [{"project_id": "proj-a", "active_count": 4}]}
+                ),
+            )
+
+            # Sanitization at storage boundary + engine secret rejection
+            store.upsert_run(
+                run_id="r-san",
+                project_id="proj-a",
+                board_id="board-a",
+                task_key="TASK-SAN",
+                task_version=1,
+                status="failed",
+                task_title="Contact alice@example.com about billing",
+                ticket_url="javascript:alert(1)",
+            )
+            san_run = store.get_run("r-san")
+            assert san_run is not None
+            self.assertNotIn("alice@example.com", san_run["task_title"])
+            self.assertEqual(san_run["ticket_url"], "")
+
+            engine = WorkflowEngine(router=None, runner=None, store=store, journal=journal, budgets=budgets)  # type: ignore[arg-type]
+            secret_outcome = engine.execute(
+                prof_a,
+                Task(
+                    board_id="board-a",
+                    key="TASK-SEC",
+                    version=1,
+                    title="Leak ghp_1234567890abcdef1234567890abcdef1234",
+                    description="secret token",
+                    status="todo",
+                    url="https://tracker.example.com/TASK-SEC",
+                ),
+            )
+            self.assertEqual(secret_outcome.status, "rejected")
+            sec_run = store.get_run(secret_outcome.run_id)
+            assert sec_run is not None
+            self.assertEqual(sec_run["task_title"], "")
+            # Secret-rejected task must be excluded from missing-title backfill queue
+            missing_before = store.list_tasks_missing_title()
+            self.assertNotIn(("proj-a", "TASK-SEC"), missing_before)
+
+            # Backfill updates historical runs without title while rejecting unsafe URLs/secrets
+            store.upsert_run(
+                run_id="r-hist", project_id="proj-a", board_id="board-a", task_key="TASK-HIST", task_version=1,
+                status="failed",
+            )
+            self.assertIn(("proj-a", "TASK-HIST"), store.list_tasks_missing_title())
+            updated_rows = store.backfill_task_metadata(
+                "proj-a", "TASK-HIST", task_title="Fix historical crash for bob@example.com", ticket_url="https://tracker.example.com/TASK-HIST"
+            )
+            self.assertEqual(updated_rows, 1)
+            hist_run = store.get_run("r-hist")
+            assert hist_run is not None
+            self.assertIn("Fix historical crash", hist_run["task_title"])
+            self.assertNotIn("bob@example.com", hist_run["task_title"])
+            self.assertEqual(hist_run["ticket_url"], "https://tracker.example.com/TASK-HIST")
+            self.assertNotIn(("proj-a", "TASK-HIST"), store.list_tasks_missing_title())
+
+            # Multi-attempt task (3 runs collapsed to 1) + active stage event
+            store.upsert_run(
+                run_id="r-t1-v1", project_id="proj-a", board_id="board-a", task_key="TASK-1", task_version=1,
+                work_type="bug", status="failed", task_title="Fix login timeout", ticket_url="https://tracker.example.com/TASK-1",
+                tokens_used=1000, cost_usd=0.50, summary="timeout",
+            )
+            store.upsert_run(
+                run_id="r-t1-v2", project_id="proj-a", board_id="board-a", task_key="TASK-1", task_version=2,
+                work_type="bug", status="failed", tokens_used=1500, cost_usd=0.75, summary="retry failed",
+            )
+            store.upsert_run(
+                run_id="r-t1-v3", project_id="proj-a", board_id="board-a", task_key="TASK-1", task_version=3,
+                work_type="bug", status="running", tokens_used=500, cost_usd=0.25,
+            )
+            journal.emit(str(uuid4()), "verify", "confirmed", {"ok": True}, project_id="proj-a", run_id="r-t1-v3", task_key="TASK-1", task_version=3)
+
+            # Attention task (pending approval) + quarantined
+            store.upsert_run(
+                run_id="r-t2-v1", project_id="proj-a", board_id="board-a", task_key="TASK-2", task_version=1,
+                work_type="feature", status="awaiting_approval", task_title="Add export CSV", tokens_used=4000, cost_usd=3.0,
+            )
+            store.create_approval("ap-t2", "r-t2-v1", "proj-a", "feature_plan", {"task_key": "TASK-2", "task_title": "Add export CSV"})
+
+            # Done task in proj-b
+            store.upsert_run(
+                run_id="r-b1-v1", project_id="proj-b", board_id="board-b", task_key="CORE-9", task_version=1,
+                work_type="chore", status="merged", task_title="Bump deps", tokens_used=200, cost_usd=0.1,
+            )
+
+            # Daily usage + board_poll event for proj-a
+            day = str(budgets.snapshot()["day"])
+            store.add_budget_usage(day, "proj-a", "r-t1-v3", 3000, 1.5)
+            journal.emit(str(uuid4()), "board_poll", "confirmed", {"pending": 2, "keys": ["TASK-1", "TASK-2"]}, project_id="proj-a")
+
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                st_spec, spec = self._req(f"{base}/openapi.json")
+                self.assertEqual(st_spec, 200)
+                for route in ("/api/v1/tasks", "/api/v1/tasks/{project_id}/{task_key}", "/api/v1/projects/{project_id}", "/api/v1/sprints", "/api/v1/sprints/refill"):
+                    self.assertIn(route, spec["paths"])
+
+                # Aggregated feed: attention-first order (TASK-2 approval -> TASK-1 running -> problems; github merged CORE-9 archived)
+                st_t, tasks_resp = self._req(f"{base}/api/v1/tasks", token="t-read")
+                self.assertEqual(st_t, 200)
+                self.assertEqual(tasks_resp["status_counts"]["all"], 5)
+                self.assertEqual(tasks_resp["status_counts"]["active"], 1)
+                self.assertEqual(tasks_resp["status_counts"]["attention"], 1)
+                self.assertEqual(tasks_resp["status_counts"]["problem"], 3)
+                self.assertEqual(tasks_resp["status_counts"]["done"], 0)
+                self.assertEqual(tasks_resp["archived_done_count"], 1)
+                st_arch_all, arch_all = self._req(f"{base}/api/v1/tasks?include_archived=true", token="t-read")
+                self.assertEqual(st_arch_all, 200)
+                self.assertEqual(arch_all["status_counts"]["all"], 6)
+                self.assertEqual(arch_all["status_counts"]["done"], 1)
+                self.assertEqual(tasks_resp["tasks"][0]["task_key"], "TASK-2")
+                self.assertEqual(tasks_resp["tasks"][1]["task_key"], "TASK-1")
+                self.assertEqual(tasks_resp["tasks"][1]["attempts_count"], 3)
+                self.assertAlmostEqual(tasks_resp["tasks"][1]["total_cost_usd"], 1.5, places=4)
+                self.assertEqual(tasks_resp["tasks"][1]["task_title"], "Fix login timeout")
+                self.assertEqual(tasks_resp["tasks"][1]["current_stage"], "verify")
+
+                # Filter by project + status_group + sort by cost
+                st_f, filt = self._req(f"{base}/api/v1/tasks?project_id=proj-a&status_group=attention&sort=cost", token="t-read")
+                self.assertEqual(st_f, 200)
+                self.assertEqual(len(filt["tasks"]), 1)
+                self.assertEqual(filt["tasks"][0]["task_key"], "TASK-2")
+                self.assertEqual(filt["status_counts"]["all"], 5)
+
+                # Sort by attempts puts TASK-1 (3 attempts) first
+                st_a, by_att = self._req(f"{base}/api/v1/tasks?sort=attempts", token="t-read")
+                self.assertEqual(st_a, 200)
+                self.assertEqual(by_att["tasks"][0]["task_key"], "TASK-1")
+
+                # Task detail + 404
+                st_d, det = self._req(f"{base}/api/v1/tasks/proj-a/TASK-1", token="t-read")
+                self.assertEqual(st_d, 200)
+                self.assertEqual(len(det["attempts"]), 3)
+                self.assertEqual(det["latest_run"]["events"][0]["stage"], "verify")
+                st_d2, det2 = self._req(f"{base}/api/v1/tasks/proj-a/TASK-2", token="t-read")
+                self.assertEqual(st_d2, 200)
+                self.assertTrue(det2["quarantined"])
+                self.assertEqual(det2["pending_approval"]["approval_id"], "ap-t2")
+                st_404, _ = self._req(f"{base}/api/v1/tasks/proj-a/NO-SUCH", token="t-read")
+                self.assertEqual(st_404, 404)
+
+                # Enriched projects + project detail + 404
+                st_p, projs = self._req(f"{base}/api/v1/projects", token="t-read")
+                self.assertEqual(st_p, 200)
+                pa = next(p for p in projs["projects"] if p["id"] == "proj-a")
+                self.assertAlmostEqual(pa["usage"]["daily_cost_usd"], 1.5, places=4)
+                self.assertEqual(pa["usage"]["daily_tokens"], 3000)
+                self.assertEqual(pa["last_poll"]["pending"], 2)
+                self.assertTrue(pa["sprint_enabled"])
+
+                st_pd, pdet = self._req(f"{base}/api/v1/projects/proj-a", token="t-read")
+                self.assertEqual(st_pd, 200)
+                self.assertEqual(pdet["repos"]["api"]["target_branch"], "main")
+                self.assertTrue(pdet["sprint_config"]["refill_enabled"])
+                self.assertGreaterEqual(len(pdet["recent_events"]), 1)
+
+                st_p404, _ = self._req(f"{base}/api/v1/projects/missing", token="t-read")
+                self.assertEqual(st_p404, 404)
+
+                # Sprint endpoints (read allowed on GET, 403 on POST, control idempotent on POST)
+                st_sp, sp = self._req(f"{base}/api/v1/sprints?project_id=proj-a", token="t-read")
+                self.assertEqual(st_sp, 200)
+                self.assertEqual(sp["action"], "status")
+                st_rf403, _ = self._req(f"{base}/api/v1/sprints/refill", method="POST", token="t-read", body={"project_id": "proj-a"})
+                self.assertEqual(st_rf403, 403)
+                st_rf1, rf1 = self._req(f"{base}/api/v1/sprints/refill", method="POST", token="t-ctrl", body={"project_id": "proj-a"}, idem="sp-1")
+                st_rf2, rf2 = self._req(f"{base}/api/v1/sprints/refill", method="POST", token="t-ctrl", body={"project_id": "proj-a"}, idem="sp-1")
+                self.assertEqual(st_rf1, 200)
+                self.assertEqual(st_rf2, 200)
+                self.assertEqual(rf1, rf2)
+                self.assertEqual(sum(1 for a, _, _ in sprint_calls if a == "refill"), 1)
+            finally:
+                server.stop()
+                store.close()
+
+    def test_project_limits_task_project_dialogs_board_sync_and_cost_analytics(self):
+        from autofixer.core.models import BudgetPolicy, DeliveryPolicy, ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig
+        from autofixer.core.receipts import ReceiptStore
+        from autofixer.llm.executor import NetworkConfig
+        from autofixer.llm.providers import ProviderResult
+        from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            receipts = ReceiptStore(Path(tmp) / "receipts-a.json")
+            receipts.quarantine("TASK-10", {"reason": "stale"}, "stale")
+
+            prof_a = ProjectProfile(
+                id="proj-a",
+                tracker=TrackerConfig(board_id="board-a", type="memory", todo="TO DO", review="IN REVIEW"),
+                repos={
+                    "api": RepoConfig(
+                        alias="api",
+                        path=Path(tmp) / "repo-api",
+                        base="main",
+                        edit_paths=("src/**",),
+                        verify_commands=("pytest",),
+                        delivery=DeliveryPolicy(mode="local_only"),
+                    )
+                },
+                models=ModelPolicy(triage="fast", low="fast", medium="fast", high="fast", reviewer="fast"),
+                budgets=BudgetPolicy(daily_cost_usd=5.0, daily_tokens=500_000, max_cost_usd_per_task=2.0, max_tokens_per_task=100_000),
+            )
+
+            class _FakeProvider:
+                def __init__(self, tier: TierSpec):
+                    self.tier = tier
+
+                def structured(self, prompt: str, schema: dict) -> ProviderResult:
+                    reply = "Ответ по контексту (proj-a)"
+                    return ProviderResult(
+                        reply={"reply": reply},
+                        metadata={"model": self.tier.model, "provider": self.tier.provider},
+                        input_tokens=120,
+                        output_tokens=80,
+                    )
+
+            catalog = ModelCatalog(
+                tiers={
+                    "fast": TierSpec(
+                        name="fast",
+                        provider="mock",
+                        model="mock-fast-v1",
+                        cost_per_1k_input_usd=0.1,
+                        cost_per_1k_output_usd=0.1,
+                    )
+                },
+                network=NetworkConfig(),
+            )
+            real_router = ModelRouter(catalog, lambda tier: _FakeProvider(tier), budgets=budgets)
+
+            comments_log: list[tuple[str, str, str, bool]] = []
+            board_state = {"TASK-10": "TO DO", "TASK-11": "DONE"}
+
+            def _sync_handler(pid: str, tk: str) -> dict:
+                bs = board_state.get(tk, "TO DO")
+                store.sync_task_board_state(pid, tk, board_status=bs)
+                return {"synced": True, "board_status": bs}
+
+            def _comment_handler(pid: str, tk: str, text: str, requeue: bool) -> dict:
+                comments_log.append((pid, tk, text, requeue))
+                if requeue:
+                    board_state[tk] = "TO DO"
+                return {"commented": True, "requeued": requeue, "board_status": board_state.get(tk, "TO DO")}
+
+            service = ControlService(
+                store=store,
+                journal=journal,
+                budgets=budgets,
+                profiles=[prof_a],
+                receipt_stores={"proj-a": receipts},
+                task_sync_handler=_sync_handler,
+                task_comment_handler=_comment_handler,
+                router=real_router,
+            )
+
+            # Seed a budget_exhausted task (in TO DO) and a failed task (closed externally on board)
+            store.upsert_run(
+                run_id="r-10", project_id="proj-a", board_id="board-a", task_key="TASK-10", task_version=1,
+                status="budget_exhausted", task_title="Fix timeout", cost_usd=6.0, tokens_used=20000,
+            )
+            store.sync_task_board_state("proj-a", "TASK-10", board_status="TO DO")
+            store.upsert_run(
+                run_id="r-11", project_id="proj-a", board_id="board-a", task_key="TASK-11", task_version=1,
+                status="failed", task_title="External fix", cost_usd=1.2, tokens_used=5000,
+            )
+            # Legacy usage row (no model) + attributed usage row
+            day = str(budgets.snapshot()["day"])
+            store.add_budget_usage(day, "proj-a", "r-10", 20000, 6.0)
+            store.add_budget_usage(day, "proj-a", "r-11", 5000, 1.2, model="gemini-pro", provider="agy", tier="high", input_tokens=4000, output_tokens=1000)
+
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # 1) Before raising limits, TASK-10 is budget_exhausted (problem) because daily spend 7.2 > limit 5.0
+                st_t1, t1 = self._req(f"{base}/api/v1/tasks", token="t-read")
+                self.assertEqual(st_t1, 200)
+                item10 = next(x for x in t1["tasks"] if x["task_key"] == "TASK-10")
+                self.assertEqual(item10["effective_status"], "budget_exhausted")
+                self.assertEqual(item10["status_group"], "problem")
+
+                # 2) Limits endpoint enforces control scope + validation + immediate effect
+                st_403, _ = self._req(f"{base}/api/v1/projects/proj-a/limits", method="POST", token="t-read", body={"daily_cost_usd": 25.0})
+                self.assertEqual(st_403, 403)
+                st_400, _ = self._req(f"{base}/api/v1/projects/proj-a/limits", method="POST", token="t-ctrl", body={"edit_paths": ["**"]})
+                self.assertEqual(st_400, 400)
+                st_lim, lim = self._req(
+                    f"{base}/api/v1/projects/proj-a/limits", method="POST", token="t-ctrl",
+                    body={"daily_cost_usd": 25.0, "max_concurrency": 3}, idem="lim-1",
+                )
+                self.assertEqual(st_lim, 200)
+                self.assertTrue(lim["project"]["limits_overridden"])
+                self.assertEqual(lim["project"]["budgets"]["daily_cost_usd"], 25.0)
+                self.assertEqual(lim["project"]["default_budgets"]["daily_cost_usd"], 5.0)
+
+                # Immediately after lifting the limit, TASK-10 transitions to queued!
+                st_t2, t2 = self._req(f"{base}/api/v1/tasks", token="t-read")
+                self.assertEqual(st_t2, 200)
+                item10_after = next(x for x in t2["tasks"] if x["task_key"] == "TASK-10")
+                self.assertEqual(item10_after["effective_status"], "queued")
+                self.assertEqual(item10_after["status_group"], "queued")
+                self.assertEqual(item10_after["last_run_status"], "budget_exhausted")
+
+                # 3) External board sync moves externally closed TASK-11 from problem -> done
+                st_sync, synced = self._req(f"{base}/api/v1/tasks/proj-a/TASK-11/sync", method="POST", token="t-ctrl", body={}, idem="sync-11")
+                self.assertEqual(st_sync, 200)
+                self.assertEqual(synced["task"]["board_status"], "DONE")
+                self.assertEqual(synced["task"]["effective_status"], "closed_externally")
+                self.assertEqual(synced["task"]["status_group"], "done")
+                self.assertEqual(synced["task"]["last_run_status"], "failed")
+
+                # 4) Task dialog: secret rejected, note_and_requeue posts comment + releases quarantine, chat returns AI reply
+                st_sec, _ = self._req(
+                    f"{base}/api/v1/tasks/proj-a/TASK-10/messages", method="POST", token="t-ctrl",
+                    body={"mode": "note", "text": "Token ghp_1234567890abcdef1234567890abcdef1234"},
+                )
+                self.assertEqual(st_sec, 400)
+
+                st_note, note_res = self._req(
+                    f"{base}/api/v1/tasks/proj-a/TASK-10/messages", method="POST", token="t-ctrl",
+                    body={"mode": "note_and_requeue", "text": "Check user@example.com case"}, idem="note-10",
+                )
+                self.assertEqual(st_note, 200)
+                self.assertTrue(note_res["quarantine_released"])
+                self.assertFalse(receipts.is_quarantined("TASK-10"))
+                self.assertEqual(len(comments_log), 1)
+                self.assertNotIn("user@example.com", comments_log[0][2])
+
+                st_chat, chat_res = self._req(
+                    f"{base}/api/v1/tasks/proj-a/TASK-10/messages", method="POST", token="t-ctrl",
+                    body={"mode": "chat", "text": "Почему не хватило бюджета?"}, idem="chat-10",
+                )
+                self.assertEqual(st_chat, 200)
+                self.assertEqual(chat_res["reply"]["role"], "assistant")
+                self.assertIn("proj-a", chat_res["reply"]["content"])
+
+                # 5) Project dialog: note + intake + chat isolated from task thread
+                st_pmsg, pmsg = self._req(
+                    f"{base}/api/v1/projects/proj-a/messages", method="POST", token="t-ctrl",
+                    body={"mode": "intake", "text": "Add latency dashboard"}, idem="pmsg-1",
+                )
+                self.assertEqual(st_pmsg, 200)
+                self.assertEqual(pmsg["intake"]["idea"]["project_id"], "proj-a")
+                st_plist, plist = self._req(f"{base}/api/v1/projects/proj-a/messages", token="t-read")
+                self.assertEqual(st_plist, 200)
+                self.assertEqual(len(plist["messages"]), 1)
+
+                # 6) Cost analytics by model (with legacy bucket), task, project, and day
+                st_cost, costs = self._req(f"{base}/api/v1/costs?period=7d", token="t-read")
+                self.assertEqual(st_cost, 200)
+                self.assertAlmostEqual(costs["totals"]["cost_usd"], 7.22, places=3)
+                models = {m["model"]: m for m in costs["by_model"]}
+                self.assertIn("(legacy)", models)
+                self.assertTrue(models["(legacy)"]["legacy"])
+                self.assertIn("gemini-pro", models)
+                self.assertIn("mock-fast-v1", models)
+                self.assertEqual(costs["by_task"][0]["task_key"], "TASK-10")
+                self.assertEqual(costs["by_project"][0]["project_id"], "proj-a")
+                self.assertEqual(costs["by_project"][0]["daily_limit_usd"], 25.0)
+            finally:
+                server.stop()
+                store.close()
+
+    def test_dialog_session_metering_and_tracker_bridge_http_api(self):
+        from autofixer.control.dialog_usage import session_marker
+        from autofixer.core.models import BudgetPolicy, DeliveryPolicy, ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
+        from autofixer.core.receipts import ReceiptStore
+        from autofixer.trackers.base import InMemoryTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            receipts = ReceiptStore(root / "receipts.json")
+            receipts.quarantine("TASK-5", {"status": "needs_info"}, "needs_info")
+
+            prof = ProjectProfile(
+                id="proj-a",
+                mode="auto_bugfix",
+                tracker=TrackerConfig(board_id="b-a", type="vibe", project="PRJ", todo="TO DO", progress="IN PROGRESS"),
+                repos={"app": RepoConfig(alias="app", path=repo_dir, base="main", delivery=DeliveryPolicy(mode="local_branch"))},
+                models=ModelPolicy(),
+                budgets=BudgetPolicy(daily_cost_usd=50.0, daily_tokens=500_000),
+            )
+            tracker = InMemoryTracker(prof.tracker, optimistic_locking=True)
+            tracker.seed(Task(board_id="b-a", key="TASK-5", version=1, title="Filter bug", description="Initial desc", status="IN PROGRESS"))
+
+            store.upsert_run(
+                run_id="r-5", project_id="proj-a", board_id="b-a", task_key="TASK-5",
+                task_version=1, status="needs_info", cost_usd=0.2, tokens_used=1000,
+                task_title="Filter bug",
+            )
+            store.sync_task_board_state("proj-a", "TASK-5", board_status="IN PROGRESS")
+
+            service = ControlService(
+                store=store,
+                journal=journal,
+                budgets=budgets,
+                profiles=[prof],
+                receipt_stores={"proj-a": receipts},
+                tracker_lookup=lambda pid: tracker if pid == "proj-a" else None,
+                usage_home=fake_home,
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # 1) Dialog session registration & scope enforcement
+                st_403, _ = self._req(
+                    f"{base}/api/v1/dialog-sessions", method="POST", token="t-read",
+                    body={"project_id": "proj-a", "task_key": "TASK-5", "agent_key": "codex"},
+                )
+                self.assertEqual(st_403, 403)
+
+                st_reg, reg = self._req(
+                    f"{base}/api/v1/dialog-sessions", method="POST", token="t-ctrl",
+                    body={"project_id": "proj-a", "task_key": "TASK-5", "agent_key": "codex", "terminal_id": "t99"},
+                    idem="dlg-reg-1",
+                )
+                self.assertEqual(st_reg, 200)
+                sid = reg["session"]["session_id"]
+                self.assertEqual(reg["marker"], session_marker(sid))
+
+                # Write fake codex rollout log matching session marker
+                rf = fake_home / ".codex/sessions/2026/12/28/rollout-test.jsonl"
+                rf.parent.mkdir(parents=True, exist_ok=True)
+                rf.write_text(
+                    "\n".join(
+                        [
+                            json.dumps({"type": "user", "payload": {"text": f"hi {reg['marker']}"}}),
+                            json.dumps(
+                                {
+                                    "type": "token_usage_record",
+                                    "payload": {
+                                        "response_id": "resp-101",
+                                        "model": "gpt-6-codex",
+                                        "usage": {"input_tokens": 2000, "cached_input_tokens": 0, "output_tokens": 500},
+                                    },
+                                }
+                            ),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+                # Sync session -> records delta once; repeat sync -> zero delta
+                st_sync, synced = self._req(f"{base}/api/v1/dialog-sessions/{sid}/sync", method="POST", token="t-ctrl", body={})
+                self.assertEqual(st_sync, 200)
+                self.assertEqual(synced["delta"]["tokens"], 2500)
+                self.assertGreater(synced["delta"]["cost_usd"], 0.0)
+
+                st_sync2, synced2 = self._req(f"{base}/api/v1/dialog-sessions/{sid}/sync", method="POST", token="t-ctrl", body={})
+                self.assertEqual(st_sync2, 200)
+                self.assertEqual(synced2["delta"]["tokens"], 0)
+
+                # Task detail and cost analytics reflect interactive dialog spend
+                st_det, det = self._req(f"{base}/api/v1/tasks/proj-a/TASK-5", token="t-read")
+                self.assertEqual(st_det, 200)
+                self.assertEqual(det["task"]["dialog_tokens"], 2500)
+                self.assertEqual(det["task"]["total_tokens"], 3500)
+                self.assertGreater(det["task"]["total_cost_usd"], 0.2)
+
+                st_cost, costs = self._req(f"{base}/api/v1/costs?period=7d&project_id=proj-a", token="t-read")
+                self.assertEqual(st_cost, 200)
+                self.assertEqual(costs["by_task"][0]["task_key"], "TASK-5")
+                self.assertEqual(costs["by_model"][0]["model"], "gpt-6-codex")
+
+                # Close session marks closed
+                st_cls, closed = self._req(f"{base}/api/v1/dialog-sessions/{sid}/close", method="POST", token="t-ctrl", body={})
+                self.assertEqual(st_cls, 200)
+                self.assertEqual(closed["session"]["status"], "closed")
+
+                # 2) Tracker bridge HTTP API: read, comment, update+requeue, create, secret rejection
+                st_get, tdet = self._req(f"{base}/api/v1/tasks/proj-a/TASK-5/tracker", token="t-read")
+                self.assertEqual(st_get, 200)
+                self.assertEqual(tdet["task"]["description"], "Initial desc")
+
+                st_sec, _ = self._req(
+                    f"{base}/api/v1/tasks/proj-a/TASK-5/tracker/comment", method="POST", token="t-ctrl",
+                    body={"text": "token=ghp_123456789012345678901234567890123456"},
+                )
+                self.assertEqual(st_sec, 400)
+                self.assertEqual(tracker.comments_for("TASK-5"), [])
+
+                st_cmt403, _ = self._req(
+                    f"{base}/api/v1/tasks/proj-a/TASK-5/tracker/comment", method="POST", token="t-read",
+                    body={"text": "safe comment"},
+                )
+                self.assertEqual(st_cmt403, 403)
+
+                st_cmt, cmt = self._req(
+                    f"{base}/api/v1/tasks/proj-a/TASK-5/tracker/comment", method="POST", token="t-ctrl",
+                    body={"text": "Repro confirmed for user@example.com"}, idem="trk-cmt-1",
+                )
+                self.assertEqual(st_cmt, 200)
+                self.assertTrue(cmt["commented"])
+                self.assertNotIn("user@example.com", tracker.comments_for("TASK-5")[0])
+
+                st_upd, upd = self._req(
+                    f"{base}/api/v1/tasks/proj-a/TASK-5/tracker/update", method="POST", token="t-ctrl",
+                    body={"append_description": "Found exact repro in filter.php", "requeue": True}, idem="trk-upd-1",
+                )
+                self.assertEqual(st_upd, 200)
+                self.assertTrue(upd["requeued"])
+                self.assertTrue(upd["quarantine_released"])
+                self.assertEqual(tracker.get_task("TASK-5").status, "TO DO")
+                self.assertIn("Found exact repro in filter.php", tracker.get_task("TASK-5").description)
+                self.assertFalse(receipts.is_quarantined("TASK-5"))
+
+                # Board status synced immediately -> task is now queued
+                st_det2, det2 = self._req(f"{base}/api/v1/tasks/proj-a/TASK-5", token="t-read")
+                self.assertEqual(st_det2, 200)
+                self.assertEqual(det2["task"]["effective_status"], "queued")
+
+                st_cr, cr = self._req(
+                    f"{base}/api/v1/projects/proj-a/tracker/tasks", method="POST", token="t-ctrl",
+                    body={"title": "Follow-up ticket", "description": "Add regression test"}, idem="trk-cr-1",
+                )
+                self.assertEqual(st_cr, 200)
+                self.assertEqual(cr["task"]["title"], "Follow-up ticket")
+
+                st_ls, ls_res = self._req(f"{base}/api/v1/projects/proj-a/tracker/tasks?q=Follow-up", token="t-read")
+                self.assertEqual(st_ls, 200)
+                self.assertEqual(len(ls_res["tasks"]), 1)
+            finally:
+                server.stop()
+                store.close()
+
+    def test_service_health_endpoints_and_project_linked_services(self):
+        from autofixer.control.health import ServiceDescriptor, ServiceHealthMonitor
+        from autofixer.core.models import (
+            BudgetPolicy,
+            DeliveryPolicy,
+            McpServerConfig,
+            ModelPolicy,
+            ProjectProfile,
+            RepoConfig,
+            RunnerConfig,
+            TrackerConfig,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            store = StateStore(root / "state.db")
+            p_a = ProjectProfile(
+                id="proj-a",
+                mode="standard",
+                tracker=TrackerConfig(board_id="b-vibe", type="vibe", endpoint="https://tracker.example.test/api/mcp", project="PRJ"),
+                repos={"api": RepoConfig(alias="api", path=repo_dir, delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket"))},
+                runner=RunnerConfig(kind="docker"),
+                mcp_servers=(McpServerConfig(name="vk-helper", url="https://mcp.example.test/mcp"),),
+                models=ModelPolicy(),
+                budgets=BudgetPolicy(),
+            )
+            p_b = ProjectProfile(
+                id="proj-b",
+                mode="standard",
+                tracker=TrackerConfig(board_id="b-gh", type="github", repo="org/repo"),
+                repos={"web": RepoConfig(alias="web", path=repo_dir)},
+                runner=RunnerConfig(kind="docker"),
+                models=ModelPolicy(),
+                budgets=BudgetPolicy(),
+            )
+
+            def fake_probe(d: ServiceDescriptor):
+                if d.subtype == "vibe":
+                    return "auth_error", "HTTP 401"
+                return "ok", "HTTP 200"
+
+            mon = ServiceHealthMonitor([p_a, p_b], probe_fn=fake_probe)
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[p_a, p_b],
+                health_monitor=mon,
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # Read token cannot trigger check
+                st_403, _ = self._req(f"{base}/api/v1/services/check", method="POST", token="t-read", body={})
+                self.assertEqual(st_403, 403)
+
+                # Control token triggers check
+                st_chk, checked = self._req(f"{base}/api/v1/services/check", method="POST", token="t-ctrl", body={})
+                self.assertEqual(st_chk, 200)
+                by_name = {s["name"]: s for s in checked["services"]}
+                self.assertEqual(by_name["Vibe"]["status"], "auth_error")
+                self.assertEqual(by_name["GitHub"]["status"], "ok")
+
+                # GET /api/v1/status surfaces tracker statuses
+                st_st, status_res = self._req(f"{base}/api/v1/status", token="t-read")
+                self.assertEqual(st_st, 200)
+                top_names = {s["name"]: s["status"] for s in status_res["services"]}
+                self.assertEqual(top_names["Vibe"], "auth_error")
+                self.assertEqual(top_names["GitHub"], "ok")
+
+                # GET /api/v1/projects/{id} isolates linked services per project
+                st_pa, pa = self._req(f"{base}/api/v1/projects/proj-a", token="t-read")
+                self.assertEqual(st_pa, 200)
+                self.assertEqual([s["name"] for s in pa["services"]], ["Vibe", "Bitbucket", "vk-helper", "Docker"])
+                st_pb, pb = self._req(f"{base}/api/v1/projects/proj-b", token="t-read")
+                self.assertEqual(st_pb, 200)
+                self.assertEqual([s["name"] for s in pb["services"]], ["GitHub", "Docker"])
+            finally:
+                server.stop()
+                store.close()
+
+    def test_task_queue_reordering_hold_and_unrun_board_items(self):
+        from autofixer.core.models import BudgetPolicy, ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            store = StateStore(root / "state.db")
+            prof = ProjectProfile(
+                id="proj-q",
+                mode="standard",
+                tracker=TrackerConfig(board_id="b-q", type="vibe", project="PRJ", todo="TO DO", progress="IN PROGRESS"),
+                repos={"app": RepoConfig(alias="app", path=repo_dir)},
+                models=ModelPolicy(),
+                budgets=BudgetPolicy(),
+            )
+            # Seed 3 unrun TO DO items from board poll
+            store.replace_board_queue_items(
+                "b-q",
+                [
+                    {"task_key": "Q-1", "title": "First queued", "status": "TO DO", "board_position": 0},
+                    {"task_key": "Q-2", "title": "Second queued", "status": "TO DO", "board_position": 1},
+                    {"task_key": "Q-3", "title": "Third queued", "status": "TO DO", "board_position": 2},
+                ],
+            )
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[prof],
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # All 3 unrun tasks appear in queued feed with positions 1, 2, 3
+                st_l, res_l = self._req(f"{base}/api/v1/tasks?status_group=queued", token="t-read")
+                self.assertEqual(st_l, 200)
+                self.assertEqual([(t["task_key"], t["queue_position"]) for t in res_l["tasks"]], [("Q-1", 1), ("Q-2", 2), ("Q-3", 3)])
+                self.assertEqual(res_l["tasks"][0]["attempts_count"], 0)
+
+                # Unrun task detail works cleanly
+                st_d, det = self._req(f"{base}/api/v1/tasks/proj-q/Q-3", token="t-read")
+                self.assertEqual(st_d, 200)
+                self.assertEqual(det["task"]["queue_position"], 3)
+                self.assertIsNone(det["latest_run"])
+
+                # Read token cannot mutate queue
+                st_403, _ = self._req(f"{base}/api/v1/tasks/proj-q/Q-3/queue", method="POST", token="t-read", body={"action": "top"})
+                self.assertEqual(st_403, 403)
+
+                # Secret in reason rejected
+                st_400, _ = self._req(
+                    f"{base}/api/v1/tasks/proj-q/Q-1/queue", method="POST", token="t-ctrl",
+                    body={"action": "hold", "reason": "ghp_123456789012345678901234567890123456"},
+                )
+                self.assertEqual(st_400, 400)
+
+                # Move Q-3 to top -> becomes #1
+                st_top, top_res = self._req(f"{base}/api/v1/tasks/proj-q/Q-3/queue", method="POST", token="t-ctrl", body={"action": "top"}, idem="q-top-1")
+                self.assertEqual(st_top, 200)
+                self.assertEqual(top_res["queue_position"], 1)
+
+                # Move Q-2 up -> swaps with Q-1 (order: Q-3, Q-2, Q-1)
+                st_up, _ = self._req(f"{base}/api/v1/tasks/proj-q/Q-2/queue", method="POST", token="t-ctrl", body={"action": "up"}, idem="q-up-1")
+                self.assertEqual(st_up, 200)
+                st_l2, res_l2 = self._req(f"{base}/api/v1/tasks?status_group=queued", token="t-read")
+                self.assertEqual(st_l2, 200)
+                self.assertEqual([(t["task_key"], t["queue_position"]) for t in res_l2["tasks"]], [("Q-3", 1), ("Q-2", 2), ("Q-1", 3)])
+
+                # Hold Q-3 -> excluded from positions, effective_status="held", sorted below runnable items
+                st_h, h_res = self._req(
+                    f"{base}/api/v1/tasks/proj-q/Q-3/queue", method="POST", token="t-ctrl",
+                    body={"action": "hold", "reason": "Manual review first"}, idem="q-hold-1",
+                )
+                self.assertEqual(st_h, 200)
+                self.assertTrue(h_res["control"]["held"])
+                self.assertIsNone(h_res["queue_position"])
+
+                st_l3, res_l3 = self._req(f"{base}/api/v1/tasks?status_group=queued", token="t-read")
+                self.assertEqual(st_l3, 200)
+                self.assertEqual(
+                    [(t["task_key"], t["effective_status"], t["queue_position"]) for t in res_l3["tasks"]],
+                    [("Q-2", "queued", 1), ("Q-1", "queued", 2), ("Q-3", "held", None)],
+                )
+
+                # Unhold Q-3 -> back at #1 (priority preserved)
+                st_uh, uh_res = self._req(f"{base}/api/v1/tasks/proj-q/Q-3/queue", method="POST", token="t-ctrl", body={"action": "unhold"}, idem="q-unhold-1")
+                self.assertEqual(st_uh, 200)
+                self.assertFalse(uh_res["control"]["held"])
+                self.assertEqual(uh_res["queue_position"], 1)
+            finally:
+                server.stop()
+                store.close()
+
+    def test_closed_sprint_done_tasks_hidden_from_default_feed_and_obsolete_is_done(self):
+        from autofixer.core.models import ProjectProfile, RepoConfig, SprintInfo, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            p_sp = ProjectProfile(
+                id="proj-sp",
+                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                tracker=TrackerConfig(board_id="b-sp", type="vibe", project="SP", done="Готово"),
+            )
+            p_no = ProjectProfile(
+                id="proj-no",
+                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                tracker=TrackerConfig(board_id="b-no", type="github", repo="o/r", done="closed"),
+            )
+            store.upsert_board_sprints(
+                "b-sp",
+                [
+                    SprintInfo(id="sp-1", name="Sprint 1", status="closed", start_day="2026-12-21", end_day="2026-12-27"),
+                    SprintInfo(id="sp-2", name="Sprint 2", status="active", start_day="2026-12-28", end_day="2027-01-03"),
+                ],
+            )
+            # 1) Done task in closed sprint -> hidden by default
+            store.upsert_run(
+                run_id="r1", project_id="proj-sp", board_id="b-sp", task_key="SP-1",
+                task_version=1, work_type="bug", complexity="low", status="merged", sprint_id="sp-1",
+            )
+            # 2) Problem task in closed sprint -> MUST remain visible
+            store.upsert_run(
+                run_id="r2", project_id="proj-sp", board_id="b-sp", task_key="SP-2",
+                task_version=1, work_type="bug", complexity="low", status="failed", sprint_id="sp-1",
+            )
+            # 3) Obsolete task in active sprint -> grouped under done and visible during active sprint
+            store.upsert_run(
+                run_id="r3", project_id="proj-sp", board_id="b-sp", task_key="SP-3",
+                task_version=1, work_type="bug", complexity="low", status="obsolete", sprint_id="sp-2",
+            )
+            # 4) Custom done board_status on active sprint -> done and visible
+            store.upsert_run(
+                run_id="r4", project_id="proj-sp", board_id="b-sp", task_key="SP-4",
+                task_version=1, work_type="bug", complexity="low", status="failed", sprint_id="sp-2",
+            )
+            store.sync_task_board_state("proj-sp", "SP-4", board_status="Готово")
+            # 5) Done task on sprint-less board -> archived immediately
+            store.upsert_run(
+                run_id="r5", project_id="proj-no", board_id="b-no", task_key="GH-1",
+                task_version=1, work_type="bug", complexity="low", status="failed",
+            )
+            store.sync_task_board_state("proj-no", "GH-1", board_status="closed")
+            # 6) Done task from a retired/previous board after project migrated to a new board -> archived immediately
+            store.upsert_run(
+                run_id="r6", project_id="proj-sp", board_id="legacy-gh", task_key="GH-99",
+                task_version=1, work_type="bug", complexity="low", status="failed",
+            )
+            store.sync_task_board_state("proj-sp", "GH-99", board_status="closed")
+
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[p_sp, p_no],
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                st, default_feed = self._req(f"{base}/api/v1/tasks", token="t-read")
+                self.assertEqual(st, 200)
+                keys = {t["task_key"]: t for t in default_feed["tasks"]}
+                self.assertNotIn("SP-1", keys)
+                self.assertNotIn("GH-1", keys)
+                self.assertNotIn("GH-99", keys)
+                self.assertIn("SP-2", keys)
+                self.assertEqual(keys["SP-2"]["status_group"], "problem")
+                self.assertEqual(keys["SP-2"]["tracker_type"], "vibe")
+                self.assertEqual(keys["SP-3"]["effective_status"], "obsolete")
+                self.assertEqual(keys["SP-3"]["status_group"], "done")
+                self.assertEqual(keys["SP-4"]["effective_status"], "closed_externally")
+                self.assertEqual(keys["SP-4"]["status_group"], "done")
+                self.assertEqual(default_feed["archived_done_count"], 3)
+
+                st_arch, arch_feed = self._req(f"{base}/api/v1/tasks?include_archived=true", token="t-read")
+                self.assertEqual(st_arch, 200)
+                arch_map = {t["task_key"]: t for t in arch_feed["tasks"]}
+                self.assertIn("SP-1", arch_map)
+                self.assertIn("GH-1", arch_map)
+                self.assertIn("GH-99", arch_map)
+                self.assertEqual(arch_map["GH-1"]["status_group"], "done")
+                self.assertEqual(arch_map["GH-1"]["tracker_type"], "github")
+                self.assertEqual(arch_feed["archived_done_count"], 3)
+            finally:
+                server.stop()
+                store.close()
+
+    def test_waiting_dependency_shows_blocked_not_done_and_unblock_endpoint_requeues(self):
+        from autofixer.core.models import ProjectProfile, RepoConfig, Task, TrackerConfig
+        from autofixer.core.receipts import ReceiptStore
+        from autofixer.trackers.base import InMemoryTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            cfg = TrackerConfig(board_id="b-1", type="vibe", project="PRJ", todo="TO DO", approval="APPROVAL")
+            prof = ProjectProfile(
+                id="proj-a",
+                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                tracker=cfg,
+            )
+            board = InMemoryTracker(cfg)
+            board.seed(Task(board_id="b-1", key="PRJ-10", version=1, title="Waiting", description="D", status="APPROVAL"))
+            receipts = ReceiptStore(root / "receipts.json")
+            receipts.quarantine("PRJ-10", {"reason": "test"}, "repeated failure")
+            self.assertTrue(receipts.is_quarantined("PRJ-10"))
+
+            store.upsert_run(
+                run_id="r-10", project_id="proj-a", board_id="b-1", task_key="PRJ-10",
+                task_version=1, work_type="bug", complexity="low", status="approved",
+                summary="Auto-routed MCP gap to PRJ-9",
+            )
+            store.sync_task_board_state("proj-a", "PRJ-10", board_status="APPROVAL")
+            store.add_dependency(
+                project_id="proj-a",
+                board_id="b-1",
+                blocked_key="PRJ-10",
+                blocker_key="self_repair:autofixer-self:PRJ-9",
+                reason="self_repair_needed",
+            )
+
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[prof],
+                receipt_stores={"proj-a": receipts},
+                tracker_lookup=lambda _pid: board,
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                st, feed = self._req(f"{base}/api/v1/tasks", token="t-read")
+                self.assertEqual(st, 200)
+                t10 = feed["tasks"][0]
+                self.assertEqual(t10["effective_status"], "blocked")
+                self.assertEqual(t10["status_group"], "problem")
+                self.assertEqual(t10["blocked_by"][0]["label"], "PRJ-9")
+                self.assertEqual(t10["blocked_by"][0]["badge"], "ждёт самопочинку PRJ-9")
+
+                # Dependent task cannot be reordered above its active blocker
+                st_ord_err, ord_err = self._req(
+                    f"{base}/api/v1/tasks/proj-a/PRJ-10/queue",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"action": "top"},
+                    idem="ord-err-1",
+                )
+                self.assertEqual(st_ord_err, 400)
+                self.assertIn("PRJ-9", str(ord_err))
+
+                # Read token cannot unblock
+                st_403, _ = self._req(f"{base}/api/v1/tasks/proj-a/PRJ-10/unblock", method="POST", token="t-read", body={})
+                self.assertEqual(st_403, 403)
+
+                # Control token unblocks: clears quarantine + deps + moves card to TO DO
+                st_u, ures = self._req(
+                    f"{base}/api/v1/tasks/proj-a/PRJ-10/unblock",
+                    method="POST",
+                    token="t-ctrl",
+                    body={},
+                    idem="unb-1",
+                )
+                self.assertEqual(st_u, 200)
+                self.assertTrue(ures["unblocked"])
+                self.assertTrue(ures["released_quarantine"])
+                self.assertEqual(ures["cleared_deps"], ["self_repair:autofixer-self:PRJ-9"])
+                self.assertFalse(receipts.is_quarantined("PRJ-10"))
+                self.assertEqual(board.get_task("PRJ-10").status, "TO DO")
+
+                st2, feed2 = self._req(f"{base}/api/v1/tasks", token="t-read")
+                self.assertEqual(st2, 200)
+                t10_after = feed2["tasks"][0]
+                self.assertEqual(t10_after["effective_status"], "queued")
+                self.assertEqual(t10_after["status_group"], "queued")
+                self.assertEqual(t10_after["blocked_by"], [])
+            finally:
+                server.stop()
+                store.close()
+
+    def test_global_queue_numbering_orders_self_repair_first_without_duplicate_positions(self):
+        from autofixer.core.models import ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            p_std = ProjectProfile(
+                id="proj-std",
+                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                tracker=TrackerConfig(board_id="b-std", type="vibe", project="STD"),
+            )
+            p_sr = ProjectProfile(
+                id="autofixer-self",
+                mode="self_repair",
+                repos={"core": RepoConfig(alias="core", path=repo, edit_paths=("**",))},
+                tracker=TrackerConfig(board_id="b-sr", type="vibe", project="SR"),
+            )
+            store.replace_board_queue_items("b-std", [{"task_key": "STD-1", "title": "Standard", "status": "TO DO"}])
+            store.replace_board_queue_items("b-sr", [{"task_key": "SR-1", "title": "Self repair", "status": "TO DO"}])
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[p_std, p_sr],
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # Global "all projects" feed numbers sequentially: #1 self-repair, #2 standard
+                st, all_feed = self._req(f"{base}/api/v1/tasks?status_group=queued", token="t-read")
+                self.assertEqual(st, 200)
+                self.assertEqual(
+                    [(t["task_key"], t["queue_position"]) for t in all_feed["tasks"]],
+                    [("SR-1", 1), ("STD-1", 2)],
+                )
+                # Filtered to proj-std shows per-board #1
+                st_p, std_feed = self._req(f"{base}/api/v1/tasks?project_id=proj-std&status_group=queued", token="t-read")
+                self.assertEqual(st_p, 200)
+                self.assertEqual(
+                    [(t["task_key"], t["queue_position"]) for t in std_feed["tasks"]],
+                    [("STD-1", 1)],
+                )
+            finally:
+                server.stop()
+                store.close()
+
+    def test_unrun_task_dialogs_and_telegram_mini_app_auth(self):
+        import hashlib
+        import hmac
+        import time
+        import urllib.parse
+        from autofixer.core.models import BudgetPolicy, ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
+        from autofixer.llm.executor import NetworkConfig
+        from autofixer.llm.providers import ProviderResult
+        from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
+        from autofixer.trackers.base import InMemoryTracker
+
+        class _FakeProvider:
+            def __init__(self, tier: TierSpec):
+                self.tier = tier
+
+            def structured(self, prompt: str, schema: dict) -> ProviderResult:
+                return ProviderResult(
+                    reply={"reply": "Задача ждёт в очереди без прогонов."},
+                    metadata={"model": self.tier.model, "provider": self.tier.provider},
+                    input_tokens=80,
+                    output_tokens=40,
+                )
+
+        def _sign_init_data(bot_token: str, user_id: int, auth_date: int) -> str:
+            params = {
+                "auth_date": str(auth_date),
+                "query_id": "AAEAAAE",
+                "user": json.dumps({"id": user_id, "first_name": "Op", "username": "op"}, separators=(",", ":")),
+            }
+            check_str = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+            secret = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+            sig = hmac.new(secret, check_str.encode("utf-8"), hashlib.sha256).hexdigest()
+            params["hash"] = sig
+            return urllib.parse.urlencode(params)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            prof = ProjectProfile(
+                id="proj-u",
+                repos={"app": RepoConfig(alias="app", path=repo, edit_paths=("**",))},
+                tracker=TrackerConfig(board_id="b-u", type="vibe", project="PRJ", todo="TO DO", progress="IN PROGRESS"),
+                models=ModelPolicy(triage="cheap", low="cheap", medium="cheap", high="cheap", reviewer="cheap"),
+                budgets=BudgetPolicy(),
+            )
+            tracker = InMemoryTracker(prof.tracker)
+            tracker.seed(Task(board_id="b-u", key="U-1", version=1, title="Queued task", description="desc", status="TO DO"))
+            store.replace_board_queue_items("b-u", [{"task_key": "U-1", "title": "Queued task", "status": "TO DO"}])
+
+            cat = ModelCatalog(
+                tiers={"cheap": TierSpec(name="cheap", provider="mock", model="m1", cost_per_1k_input_usd=0.001, cost_per_1k_output_usd=0.002)},
+                network=NetworkConfig(),
+            )
+            budgets = BudgetManager(store)
+            router = ModelRouter(cat, lambda tier: _FakeProvider(tier), budgets=budgets)
+
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=budgets,
+                profiles=[prof],
+                router=router,
+            )
+
+            # 1) Unconfigured server fails closed on /api/v1/auth/telegram
+            srv_no_tg = ControlHttpServer(service, tokens={"t-ctrl": "control"}, host="127.0.0.1", port=0)
+            h0, p0 = srv_no_tg.start_background()
+            try:
+                st_off, _ = self._req(f"http://{h0}:{p0}/api/v1/auth/telegram", method="POST", body={"init_data": "anything"})
+                self.assertEqual(st_off, 403)
+            finally:
+                srv_no_tg.stop()
+
+            # 2) Configured server verifies HMAC, freshness, allowlist, and supports unrun task dialogs
+            bot_tok = "123456:TEST_BOT_TOKEN_FOR_UNIT_TEST"
+            server = ControlHttpServer(
+                service,
+                tokens={"t-read": "read", "t-ctrl": "control"},
+                host="127.0.0.1",
+                port=0,
+                telegram_bot_token=bot_tok,
+                telegram_allowed_users={"4242"},
+            )
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                now_i = int(time.time())
+                # Bad signature -> 401
+                bad_init = _sign_init_data("wrong-token", 4242, now_i)
+                st_bad, _ = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": bad_init})
+                self.assertEqual(st_bad, 401)
+
+                # Expired auth_date -> 401
+                exp_init = _sign_init_data(bot_tok, 4242, now_i - 7200)
+                st_exp, _ = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": exp_init})
+                self.assertEqual(st_exp, 401)
+
+                # Valid signature but unauthorized user -> 403
+                unauth_init = _sign_init_data(bot_tok, 9999, now_i)
+                st_unauth, _ = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": unauth_init})
+                self.assertEqual(st_unauth, 403)
+
+                # Valid allowlisted user -> 200 + control session token
+                ok_init = _sign_init_data(bot_tok, 4242, now_i)
+                st_ok, auth_res = self._req(f"{base}/api/v1/auth/telegram", method="POST", body={"init_data": ok_init})
+                self.assertEqual(st_ok, 200)
+                tg_tok = auth_res["token"]
+                self.assertTrue(tg_tok)
+                self.assertEqual(auth_res["user"]["id"], "4242")
+
+                # Session token works for read and control endpoints, including unrun task dialogs
+                st_m0, m0 = self._req(f"{base}/api/v1/tasks/proj-u/U-1/messages", token=tg_tok)
+                self.assertEqual(st_m0, 200)
+                self.assertEqual(m0["messages"], [])
+
+                st_chat, chat_res = self._req(
+                    f"{base}/api/v1/tasks/proj-u/U-1/messages",
+                    method="POST",
+                    token=tg_tok,
+                    body={"mode": "chat", "text": "Что это за задача?"},
+                    idem="unrun-chat-1",
+                )
+                self.assertEqual(st_chat, 200)
+                self.assertIn("очереди", chat_res["reply"]["content"])
+                self.assertEqual(len(chat_res["messages"]), 2)
+            finally:
+                server.stop()
+                store.close()
+
+    def test_analyzer_first_intake_routing_dry_run_and_approval_override(self):
+        from autofixer.cli import make_intake_handler
+        from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig
+        from autofixer.llm.executor import NetworkConfig
+        from autofixer.llm.providers import FakeProvider
+        from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
+        from autofixer.trackers.base import InMemoryTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_a = root / "billing"
+            repo_b = root / "auth"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            (repo_a / "README.md").write_text("# Billing\nInvoice calculation.", encoding="utf-8")
+            (repo_b / "README.md").write_text("# Auth\nLogin and OAuth tokens.", encoding="utf-8")
+            store = StateStore(root / "state.db")
+
+            mp = ModelPolicy(low="fast", medium="fast", high="fast", reviewer="fast", triage="fast")
+            p_a = ProjectProfile(
+                id="proj-a",
+                repos={"app": RepoConfig(alias="app", path=repo_a, edit_paths=("**",))},
+                tracker=TrackerConfig(board_id="b-a", type="memory", todo="TO DO", labels=("billing",)),
+                models=mp,
+            )
+            p_b = ProjectProfile(
+                id="proj-b",
+                repos={"app": RepoConfig(alias="app", path=repo_b, edit_paths=("**",))},
+                tracker=TrackerConfig(board_id="b-b", type="memory", todo="TO DO", labels=("auth",)),
+                models=mp,
+            )
+            tr_a = InMemoryTracker(p_a.tracker)
+            tr_b = InMemoryTracker(p_b.tracker)
+
+            cat = ModelCatalog(network=NetworkConfig(), tiers={"fast": TierSpec("fast", "fake", "m-fast")})
+
+            def factory(_tier):
+                def handle(prompt: str, schema: dict):
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = data["context"]
+                    if "intent" in schema["properties"]:
+                        msg = data["message"].lower()
+                        if "invoice" in msg:
+                            return {
+                                "context": ctx,
+                                "intent": "ticket",
+                                "project_id": "proj-a",
+                                "work_type": "bug",
+                                "complexity": "low",
+                                "confidence": 0.93,
+                                "rationale": "Относится к биллингу",
+                            }
+                        if "someday" in msg:
+                            return {
+                                "context": ctx,
+                                "intent": "idea",
+                                "project_id": "proj-a",
+                                "work_type": "feature",
+                                "complexity": "medium",
+                                "confidence": 0.89,
+                                "rationale": "Сырая идея на будущее",
+                            }
+                        return {
+                            "context": ctx,
+                            "intent": "ambiguous",
+                            "project_id": "proj-a",
+                            "work_type": "needs_info",
+                            "complexity": "medium",
+                            "confidence": 0.41,
+                            "rationale": "Непонятно, к какому проекту относится",
+                        }
+                    return {
+                        "context": ctx,
+                        "title": data["message"][:60],
+                        "description": data["message"],
+                        "work_type": "bug",
+                        "labels": ["autofix"],
+                    }
+
+                return FakeProvider(handle)
+
+            router = ModelRouter(cat, factory)
+            intake_handler = make_intake_handler([p_a, p_b], {"b-a": tr_a, "b-b": tr_b}, router=router)
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[p_a, p_b],
+                intake_handler=intake_handler,
+                router=router,
+            )
+            server = ControlHttpServer(
+                service,
+                tokens={"t-read": "read", "t-in": "intake", "t-ctrl": "control"},
+                host="127.0.0.1",
+                port=0,
+            )
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # 1. Read token cannot invoke intake -> 403
+                st_403, _ = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-read",
+                    body={"source": "web-ui", "text": "Fix invoice bug", "create_ticket": True},
+                )
+                self.assertEqual(st_403, 403)
+
+                # 2. Raw secret rejected with 400 before LLM/tracker calls
+                st_sec, _ = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-in",
+                    body={"source": "web-ui", "text": "Token ghp_123456789012345678901234567890123456", "create_ticket": True},
+                )
+                self.assertEqual(st_sec, 400)
+                self.assertEqual(store.list_ideas(), [])
+
+                # 3. Dry-run preview returns analysis + draft without mutating state
+                st_dry, dry = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-in",
+                    body={"source": "web-ui", "text": "Fix invoice rounding", "dry_run": True, "auto_intent": True},
+                )
+                self.assertEqual(st_dry, 200)
+                self.assertTrue(dry["analyzed"])
+                self.assertEqual(dry["action"], "ticket_created")
+                self.assertEqual(dry["project_id"], "proj-a")
+                self.assertEqual(store.list_ideas(), [])
+                self.assertEqual(tr_a.list_pending(), [])
+
+                # 4. High-confidence ticket auto-routes, creates ticket, and appears in queued feed immediately
+                st_t, t_res = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-in",
+                    body={"source": "web-ui", "text": "Fix invoice rounding", "create_ticket": True, "auto_intent": True},
+                    idem="in-t1",
+                )
+                self.assertEqual(st_t, 200)
+                self.assertEqual(t_res["action"], "ticket_created")
+                self.assertTrue(t_res["routed_automatically"])
+                self.assertEqual(t_res["project_id"], "proj-a")
+                tk = t_res["ticket_key"]
+                self.assertTrue(tk)
+                st_feed, feed = self._req(f"{base}/api/v1/tasks?status_group=queued", token="t-read")
+                self.assertEqual(st_feed, 200)
+                self.assertIn(tk, [x["task_key"] for x in feed["tasks"]])
+
+                # 5. High-confidence idea saves to inbox without creating board ticket
+                st_i, i_res = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-in",
+                    body={"source": "web-ui", "text": "Maybe someday export to CSV", "create_ticket": True, "auto_intent": True},
+                    idem="in-i1",
+                )
+                self.assertEqual(st_i, 200)
+                self.assertEqual(i_res["action"], "saved_idea")
+                self.assertTrue(i_res["routed_automatically"])
+                self.assertEqual(i_res["idea"]["ticket_key"], "")
+
+                # 6. Ambiguous intake creates pending intake_routing approval, then override approves into proj-b
+                st_amb, amb = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-in",
+                    body={"source": "web-ui", "text": "Something behaves strangely", "create_ticket": True, "auto_intent": True},
+                    idem="in-a1",
+                )
+                self.assertEqual(st_amb, 200)
+                self.assertEqual(amb["action"], "needs_clarification")
+                ap_id = amb["pending_approval_id"]
+                self.assertTrue(ap_id)
+
+                st_ap, ap_res = self._req(
+                    f"{base}/api/v1/approvals/{ap_id}/approve",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"project_id": "proj-b"},
+                    idem="ap-ov-1",
+                )
+                self.assertEqual(st_ap, 200)
+                self.assertEqual(ap_res["action"], "ticket_created")
+                self.assertEqual(ap_res["project_id"], "proj-b")
+                self.assertTrue(ap_res["ticket_key"])
+                self.assertEqual(len(tr_b.list_pending()), 1)
+
+                # 7. Rejecting intake_routing keeps idea in inbox without creating a board ticket
+                st_amb2, amb2 = self._req(
+                    f"{base}/api/v1/intake",
+                    method="POST",
+                    token="t-in",
+                    body={"source": "web-ui", "text": "Another unclear note", "create_ticket": True, "auto_intent": True},
+                    idem="in-a2",
+                )
+                self.assertEqual(st_amb2, 200)
+                st_rej, rej_res = self._req(
+                    f"{base}/api/v1/approvals/{amb2['pending_approval_id']}/reject",
+                    method="POST",
+                    token="t-ctrl",
+                    body={},
+                    idem="ap-rej-1",
+                )
+                self.assertEqual(st_rej, 200)
+                self.assertEqual(rej_res["action"], "saved_idea")
+                self.assertTrue(rej_res["kept_in_inbox"])
+                self.assertEqual(len(tr_b.list_pending()), 1)
+            finally:
+                server.stop()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

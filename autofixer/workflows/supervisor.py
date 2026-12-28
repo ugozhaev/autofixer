@@ -137,7 +137,7 @@ class SupervisorEngine:
         stale_run_minutes: int = 45,
         failure_threshold: int = 2,
         lookback_hours: int = 24,
-        max_self_repair_per_day: int = 3,
+        max_self_repair_per_day: int | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         report: dict[str, Any] = {
@@ -338,29 +338,51 @@ class SupervisorEngine:
                         report["errors"].append(f"mcp_followup:{pid}: {redact_text(str(exc))}")
                 report["mcp_followups"].append(entry)
 
-        # 2b. Post-PR merge & conflict watchdog (latest published run per task with pr_urls).
-        seen_pr_tasks: set[tuple[str, str]] = set()
+        # 2b. Post-PR merge & conflict watchdog (strictly latest run per task).
+        seen_tasks: set[tuple[str, str]] = set()
         merged_task_keys: set[tuple[str, str]] = set()
-        for run in self.store.list_runs(limit=50):
+        for run in self.store.list_runs(limit=100):
             pid = str(run.get("project_id") or "")
             tk = str(run.get("task_key") or "")
             if not pid or not tk:
                 continue
-            if run.get("status") == "merged":
-                merged_task_keys.add((pid, tk))
+            key_pair = (pid, tk)
+            if key_pair in seen_tasks:
                 continue
-            if run.get("status") != "published" or not run.get("branch"):
+            seen_tasks.add(key_pair)
+            prof = self.profiles.get(pid)
+            run_status = str(run.get("status") or "").strip().lower()
+            if run_status in ("merged", "already_done", "obsolete"):
+                if run_status == "merged":
+                    merged_task_keys.add(key_pair)
+                # Reconcile board card to DONE once if still open, without rewriting run status or timestamps.
+                if apply and prof is not None and prof.tracker.done:
+                    bs = str(run.get("board_status") or "").strip().lower()
+                    done_col = prof.tracker.done
+                    if bs not in DONE_STATUSES and bs != done_col.strip().lower():
+                        close_flag = f"supervisor:board_close:{pid}:{tk}"
+                        if self.store.get_flag(close_flag) is None:
+                            tracker = self.trackers_by_board.get(prof.tracker.board_id)
+                            if tracker is not None:
+                                moved_done = safe_transition(
+                                    self.store,
+                                    tracker,
+                                    project_id=pid,
+                                    board_id=prof.tracker.board_id,
+                                    task=None,
+                                    task_key=tk,
+                                    target_column=done_col,
+                                    idempotency_key=f"supervisor-reconcile-done-{pid}-{tk}",
+                                )
+                                if moved_done and hasattr(self.store, "sync_task_board_state"):
+                                    self.store.sync_task_board_state(pid, tk, board_status=done_col)
+                                self.store.set_flag(close_flag, "1")
+                continue
+            if run_status != "published" or not run.get("branch"):
                 continue
             raw_prs = run.get("pr_urls")
             pr_map = raw_prs if isinstance(raw_prs, dict) and raw_prs else {}
-            if not pr_map:
-                continue
-            key_pair = (pid, tk)
-            if key_pair in seen_pr_tasks:
-                continue
-            seen_pr_tasks.add(key_pair)
-            prof = self.profiles.get(pid)
-            if prof is None:
+            if not pr_map or prof is None:
                 continue
 
             checks = []
@@ -399,6 +421,30 @@ class SupervisorEngine:
                         cost_usd=float(run.get("cost_usd", 0.0)),
                         is_backlog=bool(run.get("is_backlog", False)),
                     )
+                    tracker = self.trackers_by_board.get(prof.tracker.board_id)
+                    if tracker is not None and prof.tracker.done:
+                        pr_lines = "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_map.items()))
+                        safe_post_comment(
+                            self.store,
+                            tracker,
+                            project_id=pid,
+                            board_id=prof.tracker.board_id,
+                            task_key=tk,
+                            body=f"Все PR по задаче уже смерджены:\n{pr_lines}\nПеревожу задачу в «{prof.tracker.done}».",
+                            idempotency_key=f"supervisor-merged-comment-{run['run_id']}",
+                        )
+                        moved_done = safe_transition(
+                            self.store,
+                            tracker,
+                            project_id=pid,
+                            board_id=prof.tracker.board_id,
+                            task=None,
+                            task_key=tk,
+                            target_column=prof.tracker.done,
+                            idempotency_key=f"supervisor-merged-done-{run['run_id']}",
+                        )
+                        if moved_done and hasattr(self.store, "sync_task_board_state"):
+                            self.store.sync_task_board_state(pid, tk, board_status=prof.tracker.done)
                     self.journal.emit(
                         str(uuid4()),
                         "pr_merged",
@@ -569,6 +615,76 @@ class SupervisorEngine:
                 report["unblocked_tasks"].append(entry)
                 continue
 
+            # 3a-sr. Cross-project/cross-board self-repair blocker: unblock affected tasks once self-repair reaches DONE/merged.
+            if reason == "self_repair_needed" and blocker_raw.startswith("self_repair:"):
+                parts = blocker_raw.split(":", 2)
+                sr_pid = parts[1] if len(parts) == 3 else ""
+                sr_key = parts[2] if len(parts) == 3 else ""
+                sr_prof = self.profiles.get(sr_pid)
+                sr_tracker = self.trackers_by_board.get(sr_prof.tracker.board_id) if sr_prof is not None else None
+                sr_merged = (sr_pid, sr_key) in merged_task_keys
+                sr_status = "merged" if sr_merged else ""
+                if not sr_merged:
+                    if sr_tracker is None or not sr_key:
+                        continue
+                    try:
+                        sr_task = sr_tracker.get_task(sr_key)
+                        sr_status = sr_task.status
+                    except Exception as exc:
+                        report["errors"].append(f"sr_dep_check:{sr_key}: {redact_text(str(exc))}")
+                        continue
+                    sr_done_col = sr_prof.tracker.done.strip().lower() if (sr_prof and sr_prof.tracker.done) else ""
+                    sr_st_norm = sr_status.strip().lower()
+                    if sr_st_norm not in DONE_STATUSES and (not sr_done_col or sr_st_norm != sr_done_col):
+                        continue
+                target_col = prof.tracker.todo
+                comment_txt = (
+                    f"Задача самопочинки {sr_key} завершена ({sr_status}); "
+                    f"возвращаю {dep['blocked_key']} в «{target_col}» для повторного запуска."
+                )
+                entry = {
+                    "dep_id": dep["dep_id"],
+                    "project_id": pid,
+                    "blocked_key": dep["blocked_key"],
+                    "blocker_key": blocker_raw,
+                    "blocker_status": sr_status,
+                    "moved_to": target_col,
+                }
+                if apply:
+                    blocked_key = str(dep["blocked_key"])
+                    safe_post_comment(
+                        self.store,
+                        tracker,
+                        project_id=pid,
+                        board_id=prof.tracker.board_id,
+                        task_key=blocked_key,
+                        body=comment_txt,
+                        idempotency_key=f"supervisor-sr-unblock-comment-{dep['dep_id']}",
+                    )
+                    moved_todo = safe_transition(
+                        self.store,
+                        tracker,
+                        project_id=pid,
+                        board_id=prof.tracker.board_id,
+                        task=None,
+                        task_key=blocked_key,
+                        target_column=target_col,
+                        idempotency_key=f"supervisor-sr-unblock-move-{dep['dep_id']}",
+                    )
+                    if moved_todo and hasattr(self.store, "sync_task_board_state"):
+                        self.store.sync_task_board_state(pid, blocked_key, board_status=target_col)
+                    self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                    self.journal.emit(
+                        str(uuid4()),
+                        "supervisor_unblock",
+                        "confirmed",
+                        entry,
+                        project_id=pid,
+                        task_key=blocked_key,
+                    )
+                report["unblocked_tasks"].append(entry)
+                continue
+
             # 3b. Internal blocker ticket (mcp_capability_needed -> todo; duplicate_of -> review).
             try:
                 blocker = tracker.get_task(blocker_raw)
@@ -649,7 +765,9 @@ class SupervisorEngine:
                 sig = normalize_failure_signature(str(ev["stage"]), err)
                 grouped.setdefault(sig, []).append(ev)
 
-            recent_sr_count = self.store.count_recent_fingerprints(self_prof.id, since_iso, status="ticketed")
+            recent_sr_count = self.store.count_recent_fingerprints(
+                self_prof.id, since_iso, status="ticketed", exclude_closed=True
+            )
             report["diagnoses"] = []
 
             def _diagnose_incident(
@@ -683,7 +801,7 @@ class SupervisorEngine:
                 existing_fp = self.store.get_fingerprint(fp)
                 if existing_fp is not None and float(existing_fp.get("cooldown_until", 0.0)) > time.time():
                     continue
-                if recent_sr_count >= max_self_repair_per_day:
+                if max_self_repair_per_day is not None and max_self_repair_per_day > 0 and recent_sr_count >= max_self_repair_per_day:
                     break
                 sr_entry: dict[str, Any] = {
                     "signature": sig,
@@ -753,6 +871,19 @@ class SupervisorEngine:
                                 ticket_key=ticket_key,
                             )
                             recent_sr_count += 1
+                            if ticket_key:
+                                for ev_item in evs:
+                                    ev_pid = str(ev_item.get("project_id") or "")
+                                    ev_tk = str(ev_item.get("task_key") or "")
+                                    ev_prof = self.profiles.get(ev_pid)
+                                    if ev_prof is not None and ev_tk and ev_pid != self_prof.id:
+                                        self.store.add_dependency(
+                                            project_id=ev_pid,
+                                            board_id=ev_prof.tracker.board_id,
+                                            blocked_key=ev_tk,
+                                            blocker_key=f"self_repair:{self_prof.id}:{ticket_key}",
+                                            reason="self_repair_needed",
+                                        )
                             self.journal.emit(
                                 str(uuid4()),
                                 "supervisor_self_repair",
@@ -803,7 +934,12 @@ class SupervisorEngine:
                         status_val = "alerted"
                         quota_hit = False
                         if diag.is_engine_bug and self.intake_handler is not None:
-                            if recent_sr_count < max_self_repair_per_day:
+                            quota_ok = (
+                                max_self_repair_per_day is None
+                                or max_self_repair_per_day <= 0
+                                or recent_sr_count < max_self_repair_per_day
+                            )
+                            if quota_ok:
                                 try:
                                     created = self._invoke_intake(
                                         project_id=self_prof.id,
@@ -818,6 +954,19 @@ class SupervisorEngine:
                                     ticket_key = str(created.get("ticket_key") or "")
                                     status_val = "ticketed"
                                     recent_sr_count += 1
+                                    if ticket_key:
+                                        for sr_item in report["stale_runs"]:
+                                            st_pid = str(sr_item.get("project_id") or "")
+                                            st_tk = str(sr_item.get("task_key") or "")
+                                            st_prof = self.profiles.get(st_pid)
+                                            if st_prof is not None and st_tk and st_pid != self_prof.id:
+                                                self.store.add_dependency(
+                                                    project_id=st_pid,
+                                                    board_id=st_prof.tracker.board_id,
+                                                    blocked_key=st_tk,
+                                                    blocker_key=f"self_repair:{self_prof.id}:{ticket_key}",
+                                                    reason="self_repair_needed",
+                                                )
                                     report["self_repair_tickets"].append({
                                         "signature": stale_sig,
                                         "occurrences": len(report["stale_runs"]),
@@ -828,12 +977,13 @@ class SupervisorEngine:
                                     report["errors"].append(f"self_repair:{stale_fp}: {redact_text(str(exc))}")
                             else:
                                 quota_hit = True
+                        cooldown_secs = 300 if quota_hit else 24 * 3600
                         self.store.upsert_fingerprint(
                             fingerprint=stale_fp,
                             project_id=self_prof.id,
                             monitor_name="supervisor",
                             count_delta=len(report["stale_runs"]),
-                            cooldown_until=time.time() + 24 * 3600,
+                            cooldown_until=time.time() + cooldown_secs,
                             status=status_val,
                             ticket_key=ticket_key,
                         )

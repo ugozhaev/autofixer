@@ -97,6 +97,11 @@ class TestLeaseAndBudgets(unittest.TestCase):
                 "diff_text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', "
                 "tokens_used INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, updated_at TEXT NOT NULL)"
             )
+            conn.execute(
+                "CREATE TABLE budget_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, "
+                "project_id TEXT NOT NULL, run_id TEXT NOT NULL, tokens INTEGER NOT NULL, "
+                "cost_usd REAL NOT NULL, recorded_at TEXT NOT NULL)"
+            )
             conn.commit()
             conn.close()
 
@@ -124,6 +129,232 @@ class TestLeaseAndBudgets(unittest.TestCase):
                     status="published", cost_usd=1.0, is_backlog=True,
                 )
                 self.assertFalse(mgr.is_backlog_quota_available("p1", bpol))
+            finally:
+                store.close()
+
+    def test_runtime_project_limit_overrides_and_model_usage_attribution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                mgr = BudgetManager(store, GlobalLimits(max_concurrency=4, daily_tokens=1_000_000, daily_cost_usd=100.0))
+                base_policy = BudgetPolicy(max_tokens_per_task=50_000, max_cost_usd_per_task=2.0, daily_tokens=100_000, daily_cost_usd=10.0)
+
+                mgr.record_usage(
+                    "p1", "r1", tokens=40_000, cost_usd=11.0,
+                    model="gemini-neon", provider="agy", tier="medium", stage="edit",
+                    input_tokens=30_000, output_tokens=10_000,
+                )
+                self.assertFalse(mgr.has_daily_headroom("p1", base_policy))
+                with self.assertRaises(BudgetExceeded):
+                    mgr.check_allowed("p1", base_policy, run_id="r2")
+
+                # Operator raises daily_cost_usd & max_concurrency at runtime -> immediately allowed
+                ov = mgr.set_project_limit_overrides("p1", {"daily_cost_usd": 30.0, "max_concurrency": 2})
+                self.assertEqual(ov["daily_cost_usd"], 30.0)
+                self.assertEqual(ov["max_concurrency"], 2)
+                self.assertTrue(mgr.has_daily_headroom("p1", base_policy))
+                mgr.check_allowed("p1", base_policy, run_id="r2")
+                with mgr.acquire_slot("p1", 1):
+                    with mgr.acquire_slot("p1", 1):
+                        pass
+
+                # Disallowed or invalid limit fields rejected
+                with self.assertRaises(ValueError):
+                    mgr.set_project_limit_overrides("p1", {"edit_paths": ["**"]})
+                with self.assertRaises(ValueError):
+                    mgr.set_project_limit_overrides("p1", {"daily_cost_usd": -5})
+
+                # Reset restores baseline
+                mgr.reset_project_limit_overrides("p1")
+                self.assertEqual(mgr.get_project_limit_overrides("p1"), {})
+                self.assertFalse(mgr.has_daily_headroom("p1", base_policy))
+            finally:
+                store.close()
+
+    def test_dialog_session_storage_and_cost_analytics_attribution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                mgr = BudgetManager(store, GlobalLimits(max_concurrency=4, daily_tokens=1_000_000, daily_cost_usd=100.0))
+                s_task = store.create_dialog_session(
+                    session_id="dlg-task-1",
+                    project_id="p1",
+                    task_key="TASK-42",
+                    agent_key="claude",
+                    workspace_root="/tmp/p1",
+                    terminal_id="t10",
+                )
+                self.assertEqual(s_task["status"], "active")
+                s_proj = store.create_dialog_session(
+                    session_id="dlg-proj-1",
+                    project_id="p1",
+                    task_key="",
+                    agent_key="codex",
+                    workspace_root="/tmp/p1",
+                    terminal_id="t11",
+                )
+
+                mgr.record_usage(
+                    "p1", "dialog:dlg-task-1", tokens=1500, cost_usd=0.05,
+                    model="claude-sonnet-4", provider="claude", tier="interactive", stage="interactive_dialog",
+                    input_tokens=1000, output_tokens=500,
+                )
+                store.update_dialog_session_sync(
+                    "dlg-task-1",
+                    delta_tokens=1500, delta_input_tokens=1000, delta_output_tokens=500,
+                    delta_cost_usd=0.05, last_model="claude-sonnet-4",
+                )
+                mgr.record_usage(
+                    "p1", "dialog:dlg-proj-1", tokens=2000, cost_usd=0.02,
+                    model="gpt-6-codex", provider="codex", tier="interactive", stage="interactive_dialog",
+                    input_tokens=1600, output_tokens=400,
+                )
+                store.update_dialog_session_sync(
+                    "dlg-proj-1",
+                    delta_tokens=2000, delta_input_tokens=1600, delta_output_tokens=400,
+                    delta_cost_usd=0.02, last_model="gpt-6-codex", close=True,
+                )
+
+                by_task_sum = store.sum_dialog_usage_by_task(project_id="p1")
+                self.assertEqual(by_task_sum[("p1", "TASK-42")][0], 1500)
+                self.assertAlmostEqual(by_task_sum[("p1", "TASK-42")][1], 0.05, places=6)
+                self.assertNotIn(("p1", ""), by_task_sum)
+
+                costs = store.get_cost_analytics(project_id="p1")
+                self.assertAlmostEqual(costs["totals"]["cost_usd"], 0.07, places=6)
+                task_map = {t["task_key"]: t for t in costs["by_task"]}
+                self.assertIn("TASK-42", task_map)
+                self.assertAlmostEqual(task_map["TASK-42"]["cost_usd"], 0.05, places=6)
+                self.assertIn("(project dialog)", task_map)
+                self.assertAlmostEqual(task_map["(project dialog)"]["cost_usd"], 0.02, places=6)
+                self.assertEqual(store.get_dialog_session(s_proj["session_id"])["status"], "closed")
+            finally:
+                store.close()
+
+    def test_task_queue_controls_priority_ordering_and_hold_exclusion(self):
+        from datetime import datetime, timezone
+        from autofixer.core.budgets import order_tasks_with_queue_controls
+        from autofixer.core.models import Task
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                now = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+                t_old = Task(board_id="b1", key="T-OLD", version=1, title="Old", description="", status="TO DO", created_at="2026-10-01T00:00:00Z")
+                t_fresh1 = Task(board_id="b1", key="T-1", version=1, title="Fresh 1", description="", status="TO DO", created_at="2026-12-27T00:00:00Z")
+                t_fresh2 = Task(board_id="b1", key="T-2", version=1, title="Fresh 2", description="", status="TO DO", created_at="2026-12-27T01:00:00Z")
+                t_fresh3 = Task(board_id="b1", key="T-3", version=1, title="Fresh 3", description="", status="TO DO", created_at="2026-12-27T02:00:00Z")
+
+                # Secret in reason rejected; PII redacted
+                with self.assertRaises(ValueError):
+                    store.upsert_task_queue_control(board_id="b1", task_key="T-1", held=True, reason="token=ghp_123456789012345678901234567890123456")
+                with self.assertRaises(ValueError):
+                    store.upsert_task_queue_control(board_id="b1", task_key="T-1", priority=5000)
+
+                c_hold = store.upsert_task_queue_control(board_id="b1", task_key="T-1", project_id="p1", held=True, reason="Wait for user@example.com")
+                self.assertTrue(c_hold["held"])
+                self.assertNotIn("user@example.com", c_hold["reason"])
+                store.upsert_task_queue_control(board_id="b1", task_key="T-OLD", project_id="p1", priority=20)
+                store.upsert_task_queue_control(board_id="b1", task_key="T-2", project_id="p1", priority=-10)
+
+                controls = store.get_queue_controls_for_board("b1")
+                ordered = order_tasks_with_queue_controls([t_old, t_fresh1, t_fresh2, t_fresh3], 14, controls, now=now)
+                # T-1 held (skipped), T-OLD boosted (+20) first, T-3 normal (0) second, T-2 demoted (-10) last
+                self.assertEqual([t.key for t in ordered], ["T-OLD", "T-3", "T-2"])
+
+                # Unhold clears reason and restores T-1
+                c_unhold = store.upsert_task_queue_control(board_id="b1", task_key="T-1", held=False)
+                self.assertFalse(c_unhold["held"])
+                self.assertEqual(c_unhold["reason"], "")
+
+                # Pending board queue snapshot replaces cleanly and strips secret titles
+                store.replace_board_queue_items("b1", [
+                    {"task_key": "T-1", "title": "Safe title", "status": "TO DO", "ticket_url": "https://example.test/T-1"},
+                    {"task_key": "T-2", "title": "secret ghp_123456789012345678901234567890123456", "status": "TO DO", "ticket_url": "javascript:alert(1)"},
+                ])
+                snap = store.list_board_queue_items(board_id="b1")
+                self.assertEqual(len(snap), 2)
+                self.assertEqual(snap[0]["title"], "Safe title")
+                self.assertEqual(snap[1]["title"], "")
+                self.assertEqual(snap[1]["ticket_url"], "")
+            finally:
+                store.close()
+
+    def test_sprint_id_migration_and_board_sprints_persistence(self):
+        from autofixer.core.models import SprintInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            store = StateStore(db)
+            try:
+                store.upsert_run(
+                    run_id="r-sp-1",
+                    project_id="p1",
+                    board_id="b-sp",
+                    task_key="T-1",
+                    task_version=1,
+                    work_type="bug",
+                    complexity="low",
+                    status="merged",
+                    sprint_id="sp-1",
+                )
+                self.assertEqual(store.get_run("r-sp-1")["sprint_id"], "sp-1")
+                store.sync_task_board_state("p1", "T-1", board_status="DONE", sprint_id="sp-2")
+                self.assertEqual(store.get_run("r-sp-1")["sprint_id"], "sp-2")
+                store.upsert_board_sprints(
+                    "b-sp",
+                    [
+                        SprintInfo(id="sp-1", name="Sprint 1", status="closed", start_day="2026-12-21", end_day="2026-12-27"),
+                        SprintInfo(id="sp-2", name="Sprint 2", status="active", start_day="2026-12-28", end_day="2027-01-03"),
+                    ],
+                )
+                by_board = store.list_board_sprints(board_id="b-sp")
+                self.assertEqual({s["sprint_id"]: s["status"] for s in by_board["b-sp"]}, {"sp-1": "closed", "sp-2": "active"})
+            finally:
+                store.close()
+
+    def test_dependency_order_and_blocked_exclusion_in_queue(self):
+        from autofixer.core.budgets import enforce_dependency_order, order_tasks_with_queue_controls
+
+        # Even if dependent T-2 has higher manual priority, blocker T-1 must precede T-2
+        ordered = enforce_dependency_order(["T-2", "T-3", "T-1"], [("T-1", "T-2")])
+        self.assertLess(ordered.index("T-1"), ordered.index("T-2"))
+
+        t1 = Task(board_id="b1", key="T-1", version=1, title="Blocker", description="", status="TO DO")
+        t2 = Task(board_id="b1", key="T-2", version=1, title="Dependent", description="", status="TO DO")
+        t3 = Task(board_id="b1", key="T-3", version=1, title="Free", description="", status="TO DO")
+        res = order_tasks_with_queue_controls(
+            [t2, t1, t3],
+            14,
+            {"T-2": {"priority": 100}},
+            blocked_keys={"T-2"},
+        )
+        self.assertEqual([t.key for t in res], ["T-1", "T-3"])
+
+    def test_update_idea_ticket_and_single_board_queue_item_upsert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                idea = store.add_idea("idea-1", "web-ui", "op", "Fix filter crash")
+                self.assertEqual(idea["status"], "inbox")
+                updated = store.update_idea_ticket("idea-1", project_id="proj-a", ticket_key="PRJ-42")
+                self.assertIsNotNone(updated)
+                assert updated is not None
+                self.assertEqual(updated["project_id"], "proj-a")
+                self.assertEqual(updated["ticket_key"], "PRJ-42")
+                self.assertEqual(updated["status"], "ticketed")
+
+                store.replace_board_queue_items(
+                    "b-1",
+                    [{"task_key": "PRJ-1", "title": "Existing", "status": "TO DO", "board_position": 0}],
+                )
+                store.upsert_board_queue_item(
+                    "b-1",
+                    {"task_key": "PRJ-42", "title": "Fix filter crash", "status": "TO DO", "ticket_url": "https://example.test/PRJ-42"},
+                )
+                items = store.list_board_queue_items(board_id="b-1")
+                self.assertEqual([i["task_key"] for i in items], ["PRJ-1", "PRJ-42"])
+                self.assertEqual(items[1]["ticket_url"], "https://example.test/PRJ-42")
             finally:
                 store.close()
 

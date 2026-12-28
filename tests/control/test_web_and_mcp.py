@@ -24,9 +24,37 @@ class TestWebAndMcp(unittest.TestCase):
                 with urllib.request.urlopen(f"http://{host}:{port}/", timeout=5) as resp:
                     html = resp.read().decode("utf-8")
                     self.assertEqual(resp.status, 200)
+                    self.assertIn("no-cache", resp.headers.get("Cache-Control", ""))
                     self.assertIn("Autofixer Control Panel", html)
+                    self.assertIn("telegram-web-app.js", html)
+                    self.assertIn('id="tasksTab"', html)
+                    self.assertIn('id="projectsTab"', html)
+                    self.assertIn('id="costsTab"', html)
+                    self.assertIn('id="modalBackdrop"', html)
+                    self.assertIn('id="statusSummaryBar"', html)
+                    self.assertIn('id="projectFilterChips"', html)
+                    self.assertIn('id="serviceBadges"', html)
+                    self.assertIn('id="analyzeIntakeBtn"', html)
+                    self.assertIn('id="saveIdeaOnlyBtn"', html)
+                    self.assertIn('id="intakeResult"', html)
                 with urllib.request.urlopen(f"http://{host}:{port}/app.js", timeout=5) as resp:
-                    self.assertIn("/api/v1/status", resp.read().decode("utf-8"))
+                    js = resp.read().decode("utf-8")
+                    self.assertIn("/api/v1/auth/telegram", js)
+                    self.assertIn("/api/v1/status", js)
+                    self.assertIn("/api/v1/services/check", js)
+                    self.assertIn("/api/v1/tasks", js)
+                    self.assertIn("/api/v1/projects", js)
+                    self.assertIn("/api/v1/sprints", js)
+                    self.assertIn("/api/v1/costs", js)
+                    self.assertIn("/api/v1/intake", js)
+                    self.assertIn("auto_intent", js)
+                    self.assertIn("dry_run", js)
+                    self.assertIn("/limits", js)
+                    self.assertIn("/messages", js)
+                    self.assertIn("/queue", js)
+                with urllib.request.urlopen(f"http://{host}:{port}/style.css", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn(".split-view", resp.read().decode("utf-8"))
             finally:
                 server.stop()
                 store.close()
@@ -64,6 +92,95 @@ class TestWebAndMcp(unittest.TestCase):
                 self.assertFalse(res["result"]["isError"])
                 self.assertEqual(res["result"]["structuredContent"]["idea"]["text"], "Add metrics")
             finally:
+                store.close()
+
+    def test_mcp_tracker_tools_and_dialog_tracker_cli(self):
+        import contextlib
+        import os
+        from autofixer.cli import main as cli_main
+        from autofixer.core.models import BudgetPolicy, DeliveryPolicy, ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
+        from autofixer.trackers.base import InMemoryTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            prof = ProjectProfile(
+                id="proj-x",
+                mode="auto_bugfix",
+                tracker=TrackerConfig(board_id="b-x", type="vibe", project="PRJ", todo="TO DO", progress="IN PROGRESS"),
+                repos={"app": RepoConfig(alias="app", path=repo_dir, base="main", delivery=DeliveryPolicy(mode="local_branch"))},
+                models=ModelPolicy(),
+                budgets=BudgetPolicy(),
+            )
+            tracker = InMemoryTracker(prof.tracker, optimistic_locking=True)
+            tracker.seed(Task(board_id="b-x", key="PRJ-1", version=1, title="Fix bug", description="Initial desc", status="IN PROGRESS"))
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[prof],
+                tracker_lookup=lambda pid: tracker if pid == "proj-x" else None,
+            )
+
+            # MCP read scope can read tracker task, cannot comment/create
+            read_mcp = McpServer(service, AuthContext(actor="mcp", scope="read"))
+            tool_names = {t["name"] for t in read_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
+            for name in (
+                "autofixer_list_tracker_tasks",
+                "autofixer_get_tracker_task",
+                "autofixer_post_tracker_comment",
+                "autofixer_update_tracker_task",
+                "autofixer_create_tracker_task",
+                "autofixer_set_task_queue",
+            ):
+                self.assertIn(name, tool_names)
+
+            r_get = read_mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "autofixer_get_tracker_task", "arguments": {"project_id": "proj-x", "task_key": "PRJ-1"}}})
+            self.assertFalse(r_get["result"]["isError"])
+            self.assertEqual(r_get["result"]["structuredContent"]["task"]["description"], "Initial desc")
+
+            r_deny = read_mcp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "autofixer_post_tracker_comment", "arguments": {"project_id": "proj-x", "task_key": "PRJ-1", "text": "nope"}}})
+            self.assertTrue(r_deny["result"]["isError"])
+
+            # Control MCP updates description and requeues
+            ctrl_mcp = McpServer(service, AuthContext(actor="mcp", scope="control"))
+            r_upd = ctrl_mcp.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "autofixer_update_tracker_task", "arguments": {"project_id": "proj-x", "task_key": "PRJ-1", "append_description": "Root cause found", "requeue": True}}})
+            self.assertFalse(r_upd["result"]["isError"])
+            self.assertIn("Root cause found", tracker.get_task("PRJ-1").description)
+            self.assertEqual(tracker.get_task("PRJ-1").status, "TO DO")
+
+            # CLI dialog-tracker talks to ControlHttpServer via env vars
+            server = ControlHttpServer(service, tokens={"t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            old_env = dict(os.environ)
+            try:
+                os.environ["AUTOFIXER_URL"] = f"http://{host}:{port}"
+                os.environ["AUTOFIXER_CONTROL_TOKEN"] = "t-ctrl"
+                os.environ["AUTOFIXER_PROJECT_ID"] = "proj-x"
+                os.environ["AUTOFIXER_TASK_KEY"] = "PRJ-1"
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main(["dialog-tracker", "show"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue())["task"]["key"], "PRJ-1")
+
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = cli_main(["dialog-tracker", "comment", "--text", "Checked locally"])
+                self.assertEqual(rc2, 0)
+                self.assertIn("Checked locally", tracker.comments_for("PRJ-1"))
+
+                buf3 = io.StringIO()
+                with contextlib.redirect_stdout(buf3):
+                    rc3 = cli_main(["dialog-tracker", "create", "--title", "Follow-up task", "--description", "Details"])
+                self.assertEqual(rc3, 0)
+                self.assertEqual(json.loads(buf3.getvalue())["task"]["title"], "Follow-up task")
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+                server.stop()
                 store.close()
 
 

@@ -1,16 +1,75 @@
 """Thin HTTP /api/v1/* + OpenAPI 3.1 + SSE Control API and embedded Web UI server."""
+import hashlib
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import queue
+import secrets
 import threading
+import time
 from typing import Any
 import urllib.parse
 
+from ..core.security import redact_text
+from ..trackers.base import ConflictError
 from .service import AuthContext, ControlService, ForbiddenError, NotFoundError, TokenScope
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+def verify_telegram_init_data(
+    init_data: str,
+    *,
+    bot_token: str,
+    allowed_user_ids: set[str],
+    max_age_seconds: int = 3600,
+    now: float | None = None,
+) -> dict[str, str]:
+    """Verify Telegram Mini App initData HMAC-SHA256 signature, freshness, and operator allowlist."""
+    if not bot_token.strip() or not allowed_user_ids:
+        raise ForbiddenError("telegram webapp auth is not configured")
+    raw = str(init_data or "").strip()
+    if not raw:
+        raise ValueError("init_data is required")
+    pairs = urllib.parse.parse_qsl(raw, keep_blank_values=True, strict_parsing=False)
+    data = dict(pairs)
+    received_hash = str(data.get("hash") or "").strip().lower()
+    if not received_hash:
+        raise ValueError("missing initData hash")
+
+    check_lines = [f"{k}={v}" for k, v in sorted(pairs, key=lambda kv: kv[0]) if k != "hash"]
+    data_check_string = "\n".join(check_lines)
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_hash, received_hash):
+        raise ValueError("invalid initData signature")
+
+    auth_date_raw = str(data.get("auth_date") or "").strip()
+    try:
+        auth_date = int(auth_date_raw)
+    except ValueError as exc:
+        raise ValueError("invalid auth_date") from exc
+    cur_ts = float(time.time() if now is None else now)
+    if cur_ts - auth_date > max_age_seconds or auth_date - cur_ts > 300:
+        raise ValueError("expired initData auth_date")
+
+    user_raw = str(data.get("user") or "").strip()
+    try:
+        user_obj = json.loads(user_raw) if user_raw else {}
+    except json.JSONDecodeError as exc:
+        raise ValueError("invalid user payload") from exc
+    if not isinstance(user_obj, dict) or user_obj.get("id") is None:
+        raise ValueError("missing user id in initData")
+    user_id = str(user_obj["id"]).strip()
+    if user_id not in allowed_user_ids:
+        raise ForbiddenError("telegram user is not in allowlist")
+    return {
+        "id": user_id,
+        "username": str(user_obj.get("username") or ""),
+        "first_name": str(user_obj.get("first_name") or ""),
+    }
 
 
 def build_openapi_spec() -> dict[str, Any]:
@@ -25,18 +84,51 @@ def build_openapi_spec() -> dict[str, Any]:
         "security": [{"bearerAuth": []}],
         "paths": {
             "/api/v1/health": {"get": {"summary": "Health check", "responses": {"200": {"description": "OK"}}}},
-            "/api/v1/status": {"get": {"summary": "System status and budgets", "responses": {"200": {"description": "OK"}}}},
-            "/api/v1/projects": {"get": {"summary": "List configured projects", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/auth/telegram": {"post": {"summary": "Verify Telegram Mini App initData and issue short-lived session token", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/status": {"get": {"summary": "System status, budgets, and shared service health", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/services": {"get": {"summary": "Cached availability of external services across all projects", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/services/check": {"post": {"summary": "Run immediate read-only availability probes for services", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/projects": {"get": {"summary": "List configured projects with daily usage and last poll", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/projects/{project_id}": {"get": {"summary": "Get detailed project configuration, usage, repos, and recent events", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/projects/{project_id}/limits": {"post": {"summary": "Set or reset runtime project budget and concurrency limit overrides", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/projects/{project_id}/messages": {
+                "get": {"summary": "List project dialog messages", "responses": {"200": {"description": "OK"}}},
+                "post": {"summary": "Post project dialog message (chat, note, or scoped intake)", "responses": {"200": {"description": "OK"}}},
+            },
+            "/api/v1/projects/{project_id}/tracker/tasks": {
+                "get": {"summary": "List board tasks via project tracker adapter", "responses": {"200": {"description": "OK"}}},
+                "post": {"summary": "Create a new ticket via project tracker adapter", "responses": {"200": {"description": "OK"}}},
+            },
+            "/api/v1/tasks": {"get": {"summary": "List aggregated tasks with effective status, counts, filtering, and sorting", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/tasks/{project_id}/{task_key}": {"get": {"summary": "Get task detail with latest run timeline, attempt history, and pending approval", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/tasks/{project_id}/{task_key}/messages": {
+                "get": {"summary": "List task dialog messages", "responses": {"200": {"description": "OK"}}},
+                "post": {"summary": "Post task dialog message (chat, note, or note_and_requeue)", "responses": {"200": {"description": "OK"}}},
+            },
+            "/api/v1/tasks/{project_id}/{task_key}/sync": {"post": {"summary": "Synchronize live tracker board status for a single task", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/tasks/{project_id}/{task_key}/queue": {"post": {"summary": "Move task in execution queue (top/up/down/bottom/reset) or toggle execution hold", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/tasks/{project_id}/{task_key}/tracker": {"get": {"summary": "Read full live ticket details and comments via tracker adapter", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/tasks/{project_id}/{task_key}/tracker/comment": {"post": {"summary": "Post sanitized comment to tracker ticket and sync dialog thread", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/tasks/{project_id}/{task_key}/tracker/update": {"post": {"summary": "Update ticket description/column/requeue via tracker adapter", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/dialog-sessions": {
+                "get": {"summary": "List registered interactive dialog sessions and metered spend", "responses": {"200": {"description": "OK"}}},
+                "post": {"summary": "Register an interactive dialog session for usage metering", "responses": {"200": {"description": "OK"}}},
+            },
+            "/api/v1/dialog-sessions/{session_id}/sync": {"post": {"summary": "Incrementally ingest local CLI usage deltas for a dialog session", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/dialog-sessions/{session_id}/close": {"post": {"summary": "Run final usage sync and close a dialog session", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/costs": {"get": {"summary": "Cost and token analytics broken down by model, task, project, and day", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/sprints": {"get": {"summary": "Get sprint status for configured projects", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/sprints/refill": {"post": {"summary": "Trigger active sprint refill", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs": {"get": {"summary": "List runs", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}": {"get": {"summary": "Get run details and events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}/diff": {"get": {"summary": "Get unified multi-repo diff", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}/merge": {"post": {"summary": "Preflight or operator-confirmed merge of PRs in merge_order", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals": {"get": {"summary": "List approvals", "responses": {"200": {"description": "OK"}}}},
-            "/api/v1/approvals/{approval_id}/approve": {"post": {"summary": "Approve pending step", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/approvals/{approval_id}/approve": {"post": {"summary": "Approve pending step (supports optional project_id override for intake_routing)", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals/{approval_id}/reject": {"post": {"summary": "Reject pending step", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/ideas": {"get": {"summary": "List intake ideas", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/events/recent": {"get": {"summary": "List recent journal events", "responses": {"200": {"description": "OK"}}}},
-            "/api/v1/intake": {"post": {"summary": "Submit idea or task intake", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/intake": {"post": {"summary": "Submit idea or analyzer-routed ticket intake (supports create_ticket, auto_intent, dry_run, task_type, labels)", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/control/poll": {"post": {"summary": "Trigger immediate read-only board poll", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/control/pause": {"post": {"summary": "Pause globally or per project", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/control/resume": {"post": {"summary": "Resume globally or per project", "responses": {"200": {"description": "OK"}}}},
@@ -56,22 +148,53 @@ class ControlHttpServer:
         tokens: dict[str, TokenScope],
         host: str = "127.0.0.1",
         port: int = 8420,
+        telegram_bot_token: str = "",
+        telegram_allowed_users: set[str] | None = None,
+        telegram_session_ttl: int = 43200,
+        telegram_auth_max_age: int = 3600,
     ):
         self.service = service
         self.tokens = dict(tokens)
         self.host = host
         self.port = port
+        self.telegram_bot_token = str(telegram_bot_token or "").strip()
+        self.telegram_allowed_users = {str(u).strip() for u in (telegram_allowed_users or set()) if str(u).strip()}
+        self.telegram_session_ttl = max(60, int(telegram_session_ttl))
+        self.telegram_auth_max_age = max(60, int(telegram_auth_max_age))
+        self._session_lock = threading.Lock()
+        self._sessions: dict[str, tuple[AuthContext, float]] = {}
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    def _issue_telegram_session(self, user_id: str) -> tuple[str, float]:
+        tok = secrets.token_urlsafe(32)
+        now_ts = time.time()
+        expires_at = now_ts + self.telegram_session_ttl
+        ctx = AuthContext(actor=f"tgapp:{user_id}", scope="control")
+        with self._session_lock:
+            expired = [k for k, (_, exp) in self._sessions.items() if exp <= now_ts]
+            for k in expired:
+                self._sessions.pop(k, None)
+            self._sessions[tok] = (ctx, expires_at)
+        return tok, expires_at
 
     def _authenticate(self, auth_header: str | None) -> AuthContext | None:
         if not auth_header or not auth_header.startswith("Bearer "):
             return None
         token = auth_header[7:].strip()
         scope = self.tokens.get(token)
-        if scope is None:
-            return None
-        return AuthContext(actor=f"http:{scope}", scope=scope)
+        if scope is not None:
+            return AuthContext(actor=f"http:{scope}", scope=scope)
+        now_ts = time.time()
+        with self._session_lock:
+            entry = self._sessions.get(token)
+            if entry is None:
+                return None
+            ctx, exp = entry
+            if exp <= now_ts:
+                self._sessions.pop(token, None)
+                return None
+            return ctx
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         outer = self
@@ -117,6 +240,7 @@ class ControlHttpServer:
                 data = target.read_bytes()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -146,8 +270,122 @@ class ControlHttpServer:
                 try:
                     if path == "/api/v1/status":
                         self._send_json(200, outer.service.get_status(auth))
+                    elif path == "/api/v1/services":
+                        self._send_json(200, outer.service.get_services(auth))
                     elif path == "/api/v1/projects":
                         self._send_json(200, {"projects": outer.service.list_projects(auth)})
+                    elif path.startswith("/api/v1/projects/") and path.endswith("/tracker/tasks"):
+                        project_id = urllib.parse.unquote(path[len("/api/v1/projects/") : -len("/tracker/tasks")])
+                        self._send_json(
+                            200,
+                            outer.service.list_tracker_tasks(
+                                auth,
+                                project_id,
+                                query=qs.get("q", [""])[0],
+                                limit=int(qs.get("limit", ["50"])[0]),
+                            ),
+                        )
+                    elif path.startswith("/api/v1/projects/") and path.endswith("/messages"):
+                        project_id = urllib.parse.unquote(path[len("/api/v1/projects/") : -len("/messages")])
+                        self._send_json(
+                            200,
+                            {
+                                "messages": outer.service.list_project_messages(
+                                    auth, project_id, limit=int(qs.get("limit", ["100"])[0])
+                                )
+                            },
+                        )
+                    elif path.startswith("/api/v1/projects/"):
+                        project_id = urllib.parse.unquote(path[len("/api/v1/projects/") :])
+                        self._send_json(200, outer.service.get_project_detail(auth, project_id))
+                    elif path == "/api/v1/dialog-sessions":
+                        self._send_json(
+                            200,
+                            {
+                                "sessions": outer.service.list_dialog_sessions(
+                                    auth,
+                                    project_id=qs.get("project_id", [None])[0],
+                                    task_key=qs.get("task_key", [None])[0],
+                                    status=qs.get("status", [None])[0],
+                                    limit=int(qs.get("limit", ["100"])[0]),
+                                )
+                            },
+                        )
+                    elif path == "/api/v1/tasks":
+                        inc_arch = qs.get("include_archived", [""])[0].strip().lower() in ("1", "true", "yes")
+                        self._send_json(
+                            200,
+                            outer.service.list_tasks(
+                                auth,
+                                project_id=qs.get("project_id", [None])[0],
+                                status_group=qs.get("status_group", [None])[0],
+                                status=qs.get("status", [None])[0],
+                                work_type=qs.get("work_type", [None])[0],
+                                query=qs.get("q", [None])[0],
+                                sort=qs.get("sort", ["attention"])[0],
+                                limit=int(qs.get("limit", ["100"])[0]),
+                                include_archived=inc_arch,
+                            ),
+                        )
+                    elif path.startswith("/api/v1/tasks/") and path.endswith("/tracker"):
+                        rest = path[len("/api/v1/tasks/") : -len("/tracker")]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        self._send_json(
+                            200,
+                            outer.service.get_tracker_task(
+                                auth,
+                                urllib.parse.unquote(raw_pid),
+                                urllib.parse.unquote(raw_tk),
+                            ),
+                        )
+                    elif path.startswith("/api/v1/tasks/") and path.endswith("/messages"):
+                        rest = path[len("/api/v1/tasks/") : -len("/messages")]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        self._send_json(
+                            200,
+                            {
+                                "messages": outer.service.list_task_messages(
+                                    auth,
+                                    urllib.parse.unquote(raw_pid),
+                                    urllib.parse.unquote(raw_tk),
+                                    limit=int(qs.get("limit", ["100"])[0]),
+                                )
+                            },
+                        )
+                    elif path.startswith("/api/v1/tasks/"):
+                        rest = path[len("/api/v1/tasks/") :]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        self._send_json(
+                            200,
+                            outer.service.get_task_detail(
+                                auth,
+                                urllib.parse.unquote(raw_pid),
+                                urllib.parse.unquote(raw_tk),
+                            ),
+                        )
+                    elif path == "/api/v1/costs":
+                        self._send_json(
+                            200,
+                            outer.service.get_cost_analytics(
+                                auth,
+                                period=qs.get("period", ["7d"])[0],
+                                project_id=qs.get("project_id", [None])[0],
+                            ),
+                        )
+                    elif path == "/api/v1/sprints":
+                        self._send_json(
+                            200,
+                            outer.service.get_sprint_status(auth, project_id=qs.get("project_id", [""])[0]),
+                        )
                     elif path == "/api/v1/runs":
                         self._send_json(
                             200,
@@ -191,8 +429,12 @@ class ControlHttpServer:
                     self._send_json(403, {"error": "forbidden", "detail": str(exc)})
                 except NotFoundError as exc:
                     self._send_json(404, {"error": "not_found", "detail": str(exc)})
+                except ConflictError as exc:
+                    self._send_json(409, {"error": "conflict", "detail": str(exc)})
                 except ValueError as exc:
                     self._send_json(400, {"error": "bad_request", "detail": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": "internal_error", "detail": redact_text(str(exc))[:300]})
 
             def _stream_sse(self, auth: AuthContext, *, max_events: int = 0) -> None:
                 outer.service._require_scope(auth, "read")
@@ -229,6 +471,33 @@ class ControlHttpServer:
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
+                if path == "/api/v1/auth/telegram":
+                    try:
+                        body = self._read_json_body()
+                        user = verify_telegram_init_data(
+                            str(body.get("init_data", "")),
+                            bot_token=outer.telegram_bot_token,
+                            allowed_user_ids=outer.telegram_allowed_users,
+                            max_age_seconds=outer.telegram_auth_max_age,
+                        )
+                        tok, exp = outer._issue_telegram_session(user["id"])
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "token": tok,
+                                "scope": "control",
+                                "expires_at": int(exp),
+                                "user": user,
+                            },
+                        )
+                    except ForbiddenError as exc:
+                        self._send_json(403, {"error": "forbidden", "detail": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(401, {"error": "unauthorized", "detail": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"error": "internal_error", "detail": redact_text(str(exc))[:300]})
+                    return
                 auth = outer._authenticate(self.headers.get("Authorization"))
                 if auth is None:
                     self._send_json(401, {"error": "unauthorized"})
@@ -238,6 +507,12 @@ class ControlHttpServer:
                     body = self._read_json_body()
                     if path == "/api/v1/control/poll":
                         res = outer.service.trigger_poll(auth, idempotency_key=idem)
+                        self._send_json(200, res)
+                    elif path == "/api/v1/services/check":
+                        res = outer.service.check_services(
+                            auth,
+                            project_id=str(body["project_id"]) if body.get("project_id") else None,
+                        )
                         self._send_json(200, res)
                     elif path == "/api/v1/control/pause":
                         res = outer.service.pause(
@@ -250,13 +525,180 @@ class ControlHttpServer:
                     elif path == "/api/v1/control/resume":
                         res = outer.service.resume(auth, project_id=body.get("project_id"), idempotency_key=idem)
                         self._send_json(200, res)
+                    elif path.startswith("/api/v1/projects/") and path.endswith("/limits"):
+                        project_id = urllib.parse.unquote(path[len("/api/v1/projects/") : -len("/limits")])
+                        res = outer.service.update_project_limits(
+                            auth,
+                            project_id,
+                            limits={k: v for k, v in body.items() if k != "reset"} if not body.get("reset") else None,
+                            reset=bool(body.get("reset", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/projects/") and path.endswith("/tracker/tasks"):
+                        project_id = urllib.parse.unquote(path[len("/api/v1/projects/") : -len("/tracker/tasks")])
+                        raw_labels = body.get("labels")
+                        labels_list = [str(x) for x in raw_labels] if isinstance(raw_labels, list) else []
+                        res = outer.service.create_tracker_task(
+                            auth,
+                            project_id,
+                            title=str(body.get("title", "")),
+                            description=str(body.get("description", "")),
+                            task_type=str(body.get("task_type", "Task")),
+                            labels=labels_list,
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/projects/") and path.endswith("/messages"):
+                        project_id = urllib.parse.unquote(path[len("/api/v1/projects/") : -len("/messages")])
+                        res = outer.service.post_project_message(
+                            auth,
+                            project_id,
+                            text=str(body.get("text", "")),
+                            mode=str(body.get("mode", "note")),
+                            create_ticket=bool(body.get("create_ticket", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path == "/api/v1/dialog-sessions":
+                        res = outer.service.register_dialog_session(
+                            auth,
+                            project_id=str(body.get("project_id", "")),
+                            task_key=str(body.get("task_key", "")),
+                            agent_key=str(body.get("agent_key", "shell")),
+                            terminal_id=str(body.get("terminal_id", "")),
+                            session_id=str(body["session_id"]) if body.get("session_id") else None,
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/dialog-sessions/") and path.endswith("/sync"):
+                        sid = urllib.parse.unquote(path[len("/api/v1/dialog-sessions/") : -len("/sync")])
+                        res = outer.service.sync_dialog_session(
+                            auth,
+                            sid,
+                            terminal_id=str(body["terminal_id"]) if body.get("terminal_id") else None,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/dialog-sessions/") and path.endswith("/close"):
+                        sid = urllib.parse.unquote(path[len("/api/v1/dialog-sessions/") : -len("/close")])
+                        res = outer.service.close_dialog_session(auth, sid)
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/tasks/") and path.endswith("/tracker/comment"):
+                        rest = path[len("/api/v1/tasks/") : -len("/tracker/comment")]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        res = outer.service.post_tracker_comment(
+                            auth,
+                            urllib.parse.unquote(raw_pid),
+                            urllib.parse.unquote(raw_tk),
+                            text=str(body.get("text", "")),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/tasks/") and path.endswith("/tracker/update"):
+                        rest = path[len("/api/v1/tasks/") : -len("/tracker/update")]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        res = outer.service.update_tracker_task(
+                            auth,
+                            urllib.parse.unquote(raw_pid),
+                            urllib.parse.unquote(raw_tk),
+                            description=str(body["description"]) if "description" in body and body["description"] is not None else None,
+                            append_description=str(body["append_description"]) if "append_description" in body and body["append_description"] is not None else None,
+                            column=str(body["column"]) if body.get("column") else None,
+                            requeue=bool(body.get("requeue", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/tasks/") and path.endswith("/messages"):
+                        rest = path[len("/api/v1/tasks/") : -len("/messages")]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        res = outer.service.post_task_message(
+                            auth,
+                            urllib.parse.unquote(raw_pid),
+                            urllib.parse.unquote(raw_tk),
+                            text=str(body.get("text", "")),
+                            mode=str(body.get("mode", "note")),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/tasks/") and path.endswith("/unblock"):
+                        rest = path[len("/api/v1/tasks/") : -len("/unblock")]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        res = outer.service.unblock_task(
+                            auth,
+                            urllib.parse.unquote(raw_pid),
+                            urllib.parse.unquote(raw_tk),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/tasks/") and path.endswith("/sync"):
+                        rest = path[len("/api/v1/tasks/") : -len("/sync")]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        res = outer.service.sync_task_status(
+                            auth,
+                            urllib.parse.unquote(raw_pid),
+                            urllib.parse.unquote(raw_tk),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/tasks/") and path.endswith("/queue"):
+                        rest = path[len("/api/v1/tasks/") : -len("/queue")]
+                        if "/" not in rest:
+                            self._send_json(404, {"error": "not_found"})
+                            return
+                        raw_pid, raw_tk = rest.split("/", 1)
+                        raw_prio = body.get("priority")
+                        raw_held = body.get("held")
+                        res = outer.service.set_task_queue(
+                            auth,
+                            urllib.parse.unquote(raw_pid),
+                            urllib.parse.unquote(raw_tk),
+                            action=str(body.get("action", "")),
+                            priority=int(raw_prio) if raw_prio is not None and not isinstance(raw_prio, bool) else None,
+                            held=bool(raw_held) if isinstance(raw_held, bool) else None,
+                            reason=str(body["reason"]) if "reason" in body and body["reason"] is not None else None,
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path == "/api/v1/sprints/refill":
+                        res = outer.service.refill_sprint(
+                            auth,
+                            project_id=str(body.get("project_id", "")),
+                            dry_run=bool(body.get("dry_run", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
                     elif path == "/api/v1/intake":
+                        raw_labels = body.get("labels")
+                        labels_tuple = (
+                            tuple(str(x).strip() for x in raw_labels if str(x).strip())
+                            if isinstance(raw_labels, list)
+                            else ()
+                        )
                         res = outer.service.submit_intake(
                             auth,
                             source=str(body.get("source", "api")),
                             text=str(body.get("text", "")),
                             project_id=str(body.get("project_id", "")),
                             create_ticket=bool(body.get("create_ticket", False)),
+                            auto_intent=bool(body.get("auto_intent", False)),
+                            dry_run=bool(body.get("dry_run", False)),
+                            labels=labels_tuple,
+                            task_type=str(body.get("task_type", "")),
                             idempotency_key=idem,
                         )
                         self._send_json(200, res)
@@ -275,7 +717,11 @@ class ControlHttpServer:
                         if path.endswith("/approve"):
                             approval_id = path[len("/api/v1/approvals/") : -len("/approve")]
                             res = outer.service.decide_approval(
-                                auth, approval_id, decision="approved", idempotency_key=idem
+                                auth,
+                                approval_id,
+                                decision="approved",
+                                project_id=str(body.get("project_id", "")),
+                                idempotency_key=idem,
                             )
                         else:
                             approval_id = path[len("/api/v1/approvals/") : -len("/reject")]
@@ -294,8 +740,12 @@ class ControlHttpServer:
                     self._send_json(403, {"error": "forbidden", "detail": str(exc)})
                 except NotFoundError as exc:
                     self._send_json(404, {"error": "not_found", "detail": str(exc)})
+                except ConflictError as exc:
+                    self._send_json(409, {"error": "conflict", "detail": str(exc)})
                 except ValueError as exc:
                     self._send_json(400, {"error": "bad_request", "detail": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": "internal_error", "detail": redact_text(str(exc))[:300]})
 
         return Handler
 

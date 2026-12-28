@@ -6,7 +6,7 @@ import sqlite3
 import threading
 from typing import Any
 
-from ..core.security import redact_value
+from ..core.security import contains_secrets, redact_text, redact_value
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -45,12 +45,18 @@ CREATE TABLE IF NOT EXISTS runs (
     pr_urls_json TEXT NOT NULL DEFAULT '{}',
     diff_text TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL DEFAULT '',
+    task_title TEXT NOT NULL DEFAULT '',
+    ticket_url TEXT NOT NULL DEFAULT '',
+    board_status TEXT NOT NULL DEFAULT '',
+    board_synced_at TEXT NOT NULL DEFAULT '',
+    sprint_id TEXT NOT NULL DEFAULT '',
     tokens_used INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0.0,
     is_backlog INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_project_status ON runs(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_runs_project_task_updated ON runs(project_id, task_key, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS budget_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,6 +65,12 @@ CREATE TABLE IF NOT EXISTS budget_usage (
     run_id TEXT NOT NULL,
     tokens INTEGER NOT NULL,
     cost_usd REAL NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
     recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_budget_day_project ON budget_usage(day, project_id);
@@ -160,7 +172,84 @@ CREATE TABLE IF NOT EXISTS pending_tracker_ops (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tracker_ops_status ON pending_tracker_ops(status, board_id, created_at);
+
+CREATE TABLE IF NOT EXISTS board_sprints (
+    board_id TEXT NOT NULL,
+    sprint_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    start_day TEXT NOT NULL DEFAULT '',
+    end_day TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (board_id, sprint_id)
+);
+
+CREATE TABLE IF NOT EXISTS dialog_messages (
+    message_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    task_key TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'note',
+    content TEXT NOT NULL,
+    synced_to_tracker INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dialog_scope ON dialog_messages(project_id, task_key, created_at);
+
+CREATE TABLE IF NOT EXISTS dialog_sessions (
+    session_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    task_key TEXT NOT NULL DEFAULT '',
+    agent_key TEXT NOT NULL,
+    workspace_root TEXT NOT NULL DEFAULT '',
+    terminal_id TEXT NOT NULL DEFAULT '',
+    log_path TEXT NOT NULL DEFAULT '',
+    cursor_json TEXT NOT NULL DEFAULT '{}',
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    last_model TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    started_at TEXT NOT NULL,
+    last_synced_at TEXT NOT NULL DEFAULT '',
+    closed_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_dialog_sessions_scope ON dialog_sessions(project_id, task_key, status);
+
+CREATE TABLE IF NOT EXISTS task_queue_controls (
+    board_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0,
+    held INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (board_id, task_key)
+);
+
+CREATE TABLE IF NOT EXISTS board_queue_items (
+    board_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    ticket_url TEXT NOT NULL DEFAULT '',
+    task_type TEXT NOT NULL DEFAULT '',
+    sprint_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    board_position INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (board_id, task_key)
+);
+CREATE INDEX IF NOT EXISTS idx_board_queue_board ON board_queue_items(board_id, board_position);
 """
+
+TERMINAL_BOARD_STATUSES = frozenset(
+    {"done", "closed", "resolved", "completed", "merged", "готово", "выполнено", "закрыто"}
+)
 
 
 def _now_iso() -> str:
@@ -181,6 +270,31 @@ class StateStore:
             cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
             if "is_backlog" not in cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN is_backlog INTEGER NOT NULL DEFAULT 0")
+            if "task_title" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN task_title TEXT NOT NULL DEFAULT ''")
+            if "ticket_url" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN ticket_url TEXT NOT NULL DEFAULT ''")
+            if "board_status" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN board_status TEXT NOT NULL DEFAULT ''")
+            if "board_synced_at" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN board_synced_at TEXT NOT NULL DEFAULT ''")
+            if "sprint_id" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN sprint_id TEXT NOT NULL DEFAULT ''")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_project_task_updated ON runs(project_id, task_key, updated_at DESC)"
+            )
+            bcols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(budget_usage)").fetchall()}
+            for col_name, col_def in (
+                ("model", "TEXT NOT NULL DEFAULT ''"),
+                ("provider", "TEXT NOT NULL DEFAULT ''"),
+                ("tier", "TEXT NOT NULL DEFAULT ''"),
+                ("stage", "TEXT NOT NULL DEFAULT ''"),
+                ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in bcols:
+                    self._conn.execute(f"ALTER TABLE budget_usage ADD COLUMN {col_name} {col_def}")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_budget_day_model ON budget_usage(day, model)")
             self._conn.commit()
 
     def close(self) -> None:
@@ -279,6 +393,20 @@ class StateStore:
 
     # -- Runs --
 
+    @staticmethod
+    def _sanitize_title(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text or contains_secrets(text):
+            return ""
+        return redact_text(text).strip()[:300]
+
+    @staticmethod
+    def _sanitize_ticket_url(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text or not text.startswith(("https://", "http://")) or contains_secrets(text):
+            return ""
+        return text[:500]
+
     def upsert_run(
         self,
         *,
@@ -295,17 +423,24 @@ class StateStore:
         pr_urls: dict[str, str] | None = None,
         diff_text: str = "",
         summary: str = "",
+        task_title: str = "",
+        ticket_url: str = "",
+        sprint_id: str = "",
         tokens_used: int = 0,
         cost_usd: float = 0.0,
         is_backlog: bool | None = None,
     ) -> None:
         bl_val = 1 if is_backlog else 0
         bl_set = 1 if is_backlog is not None else 0
+        clean_title = self._sanitize_title(task_title)
+        clean_url = self._sanitize_ticket_url(ticket_url)
+        clean_sprint = str(sprint_id or "").strip()[:80]
         with self._lock:
             self._conn.execute(
                 "INSERT INTO runs(run_id, project_id, board_id, task_key, task_version, work_type, complexity, "
-                "status, branch, repos_json, pr_urls_json, diff_text, summary, tokens_used, cost_usd, is_backlog, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "status, branch, repos_json, pr_urls_json, diff_text, summary, task_title, ticket_url, sprint_id, "
+                "tokens_used, cost_usd, is_backlog, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(run_id) DO UPDATE SET "
                 "work_type=excluded.work_type, complexity=excluded.complexity, status=excluded.status, "
                 "branch=CASE WHEN excluded.branch != '' THEN excluded.branch ELSE runs.branch END, "
@@ -313,6 +448,9 @@ class StateStore:
                 "pr_urls_json=CASE WHEN excluded.pr_urls_json != '{}' THEN excluded.pr_urls_json ELSE runs.pr_urls_json END, "
                 "diff_text=CASE WHEN excluded.diff_text != '' THEN excluded.diff_text ELSE runs.diff_text END, "
                 "summary=CASE WHEN excluded.summary != '' THEN excluded.summary ELSE runs.summary END, "
+                "task_title=CASE WHEN excluded.task_title != '' THEN excluded.task_title ELSE runs.task_title END, "
+                "ticket_url=CASE WHEN excluded.ticket_url != '' THEN excluded.ticket_url ELSE runs.ticket_url END, "
+                "sprint_id=CASE WHEN excluded.sprint_id != '' THEN excluded.sprint_id ELSE runs.sprint_id END, "
                 "tokens_used=MAX(runs.tokens_used, excluded.tokens_used), "
                 "cost_usd=MAX(runs.cost_usd, excluded.cost_usd), "
                 "is_backlog=CASE WHEN ? = 1 THEN excluded.is_backlog ELSE runs.is_backlog END, "
@@ -331,6 +469,9 @@ class StateStore:
                     json.dumps(redact_value(pr_urls or {}), sort_keys=True),
                     redact_value(diff_text),
                     redact_value(summary),
+                    clean_title,
+                    clean_url,
+                    clean_sprint,
                     tokens_used,
                     cost_usd,
                     bl_val,
@@ -365,6 +506,237 @@ class StateStore:
             ).fetchall()
         return [self._decode_run(r) for r in rows]
 
+    def list_runs_for_task(self, project_id: str, task_key: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT run_id, project_id, board_id, task_key, task_version, work_type, complexity, "
+                "status, branch, repos_json, pr_urls_json, summary, task_title, ticket_url, "
+                "board_status, board_synced_at, sprint_id, tokens_used, cost_usd, is_backlog, updated_at "
+                "FROM runs WHERE project_id = ? AND task_key = ? "
+                "ORDER BY updated_at DESC, task_version DESC LIMIT ?",
+                (project_id, task_key, limit),
+            ).fetchall()
+        return [self._decode_run(r) for r in rows]
+
+    def list_tasks_for_board_sync(self, *, limit: int = 40) -> list[tuple[str, str]]:
+        """Return distinct (project_id, task_key) whose latest run is not running and not yet closed on board."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT r.project_id, r.task_key, r.status, r.board_status, r.updated_at "
+                "FROM runs r "
+                "INNER JOIN ("
+                "  SELECT project_id, task_key, MAX(updated_at) AS max_u "
+                "  FROM runs GROUP BY project_id, task_key"
+                ") m ON r.project_id = m.project_id AND r.task_key = m.task_key AND r.updated_at = m.max_u "
+                "ORDER BY r.updated_at DESC"
+            ).fetchall()
+        seen: set[tuple[str, str]] = set()
+        out: list[tuple[str, str]] = []
+        for r in rows:
+            key = (str(r["project_id"]), str(r["task_key"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            if str(r["status"]) == "running":
+                continue
+            if str(r["board_status"] or "").strip().lower() in TERMINAL_BOARD_STATUSES:
+                continue
+            out.append(key)
+            if len(out) >= limit:
+                break
+        return out
+
+    def sync_task_board_state(
+        self,
+        project_id: str,
+        task_key: str,
+        *,
+        board_status: str = "",
+        task_title: str = "",
+        ticket_url: str = "",
+        sprint_id: str = "",
+    ) -> int:
+        clean_bs = redact_text(str(board_status or "")).strip()[:80]
+        clean_title = self._sanitize_title(task_title)
+        clean_url = self._sanitize_ticket_url(ticket_url)
+        clean_sprint = str(sprint_id or "").strip()[:80]
+        now = _now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE runs SET "
+                "board_status = CASE WHEN ? != '' THEN ? ELSE board_status END, "
+                "board_synced_at = CASE WHEN ? != '' THEN ? ELSE board_synced_at END, "
+                "task_title = CASE WHEN ? != '' THEN ? ELSE task_title END, "
+                "ticket_url = CASE WHEN ? != '' THEN ? ELSE ticket_url END, "
+                "sprint_id = CASE WHEN ? != '' THEN ? ELSE sprint_id END "
+                "WHERE project_id = ? AND task_key = ?",
+                (
+                    clean_bs,
+                    clean_bs,
+                    clean_bs,
+                    now,
+                    clean_title,
+                    clean_title,
+                    clean_url,
+                    clean_url,
+                    clean_sprint,
+                    clean_sprint,
+                    project_id,
+                    task_key,
+                ),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    def upsert_board_sprints(self, board_id: str, sprints: list[Any]) -> int:
+        now = _now_iso()
+        count = 0
+        with self._lock:
+            for sp in sprints:
+                sid = str(getattr(sp, "id", "") or (sp.get("id") if isinstance(sp, dict) else "")).strip()
+                if not sid:
+                    continue
+                name = str(getattr(sp, "name", "") or (sp.get("name") if isinstance(sp, dict) else "")).strip()[:160]
+                status = str(getattr(sp, "status", "") or (sp.get("status") if isinstance(sp, dict) else "")).strip().lower()[:32]
+                start_day = str(getattr(sp, "start_day", "") or (sp.get("start_day") if isinstance(sp, dict) else "")).strip()[:32]
+                end_day = str(getattr(sp, "end_day", "") or (sp.get("end_day") if isinstance(sp, dict) else "")).strip()[:32]
+                self._conn.execute(
+                    "INSERT INTO board_sprints(board_id, sprint_id, name, status, start_day, end_day, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(board_id, sprint_id) DO UPDATE SET "
+                    "name = excluded.name, status = excluded.status, "
+                    "start_day = CASE WHEN excluded.start_day != '' THEN excluded.start_day ELSE board_sprints.start_day END, "
+                    "end_day = CASE WHEN excluded.end_day != '' THEN excluded.end_day ELSE board_sprints.end_day END, "
+                    "updated_at = excluded.updated_at",
+                    (board_id, sid, name, status, start_day, end_day, now),
+                )
+                count += 1
+            self._conn.commit()
+        return count
+
+    def list_board_sprints(self, *, board_id: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        clauses = []
+        params: list[Any] = []
+        if board_id:
+            clauses.append("board_id = ?")
+            params.append(board_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT board_id, sprint_id, name, status, start_day, end_day, updated_at "
+                f"FROM board_sprints {where} ORDER BY start_day DESC, sprint_id DESC",
+                params,
+            ).fetchall()
+        out: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            item = dict(r)
+            out.setdefault(str(item["board_id"]), []).append(item)
+        return out
+
+    def list_tasks_missing_title(self, *, limit: int = 50) -> list[tuple[str, str]]:
+        """Return distinct (project_id, task_key) whose runs have empty task_title (excluding secret-rejected tasks)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT r.project_id, r.task_key, MAX(r.updated_at) AS last_at "
+                "FROM runs r "
+                "GROUP BY r.project_id, r.task_key "
+                "HAVING MAX(CASE WHEN r.task_title != '' THEN 1 ELSE 0 END) = 0 "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM events e "
+                "  WHERE e.project_id = r.project_id AND e.task_key = r.task_key "
+                "  AND e.stage = 'intake_sanitize' AND e.state = 'rejected'"
+                ") "
+                "ORDER BY last_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [(str(r["project_id"]), str(r["task_key"])) for r in rows]
+
+    def backfill_task_metadata(
+        self,
+        project_id: str,
+        task_key: str,
+        *,
+        task_title: str = "",
+        ticket_url: str = "",
+    ) -> int:
+        clean_title = self._sanitize_title(task_title)
+        clean_url = self._sanitize_ticket_url(ticket_url)
+        if not clean_title and not clean_url:
+            return 0
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE runs SET "
+                "task_title = CASE WHEN ? != '' AND task_title = '' THEN ? ELSE task_title END, "
+                "ticket_url = CASE WHEN ? != '' AND ticket_url = '' THEN ? ELSE ticket_url END "
+                "WHERE project_id = ? AND task_key = ? AND (task_title = '' OR ticket_url = '')",
+                (clean_title, clean_title, clean_url, clean_url, project_id, task_key),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    def list_all_runs_summary(self, *, project_id: str | None = None) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT run_id, project_id, board_id, task_key, task_version, work_type, complexity, "
+                f"status, branch, repos_json, pr_urls_json, summary, task_title, ticket_url, "
+                f"board_status, board_synced_at, sprint_id, tokens_used, cost_usd, is_backlog, updated_at "
+                f"FROM runs {where} ORDER BY updated_at DESC, task_version DESC",
+                params,
+            ).fetchall()
+        return [self._decode_run(r) for r in rows]
+
+    def get_latest_events_for_runs(self, run_ids: list[str]) -> dict[str, dict[str, Any]]:
+        unique_ids = [rid for rid in dict.fromkeys(run_ids) if rid]
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT run_id, stage, state, occurred_at FROM events "
+                f"WHERE run_id IN ({placeholders}) ORDER BY occurred_at DESC",
+                unique_ids,
+            ).fetchall()
+        latest: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            rid = str(r["run_id"])
+            if rid not in latest:
+                latest[rid] = {
+                    "stage": str(r["stage"]),
+                    "state": str(r["state"]),
+                    "occurred_at": str(r["occurred_at"]),
+                }
+        return latest
+
+    def get_latest_board_polls(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT project_id, occurred_at, state, details_json FROM events "
+                "WHERE stage = 'board_poll' AND project_id != '' "
+                "ORDER BY occurred_at DESC LIMIT 200"
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            pid = str(r["project_id"])
+            if pid in out:
+                continue
+            details = json.loads(r["details_json"])
+            raw_keys = details.get("keys") if isinstance(details, dict) else None
+            keys = [str(k) for k in raw_keys] if isinstance(raw_keys, list) else []
+            pending = int(details.get("pending", len(keys))) if isinstance(details, dict) else len(keys)
+            out[pid] = {
+                "occurred_at": str(r["occurred_at"]),
+                "state": str(r["state"]),
+                "pending": pending,
+                "keys": keys[:20],
+            }
+        return out
+
     @staticmethod
     def _decode_run(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
@@ -374,14 +746,215 @@ class StateStore:
 
     # -- Budgets --
 
-    def add_budget_usage(self, day: str, project_id: str, run_id: str, tokens: int, cost_usd: float) -> None:
+    def add_budget_usage(
+        self,
+        day: str,
+        project_id: str,
+        run_id: str,
+        tokens: int,
+        cost_usd: float,
+        *,
+        model: str = "",
+        provider: str = "",
+        tier: str = "",
+        stage: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO budget_usage(day, project_id, run_id, tokens, cost_usd, recorded_at) "
-                "VALUES(?, ?, ?, ?, ?, ?)",
-                (day, project_id, run_id, tokens, cost_usd, _now_iso()),
+                "INSERT INTO budget_usage("
+                "day, project_id, run_id, tokens, cost_usd, model, provider, tier, stage, input_tokens, output_tokens, recorded_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    day,
+                    project_id,
+                    run_id,
+                    tokens,
+                    cost_usd,
+                    str(model or "")[:120],
+                    str(provider or "")[:60],
+                    str(tier or "")[:60],
+                    str(stage or "")[:60],
+                    int(input_tokens or 0),
+                    int(output_tokens or 0),
+                    _now_iso(),
+                ),
             )
             self._conn.commit()
+
+    def get_cost_analytics(
+        self,
+        *,
+        since_day: str | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_day:
+            clauses.append("b.day >= ?")
+            params.append(since_day)
+        if project_id:
+            clauses.append("b.project_id = ?")
+            params.append(project_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT b.day, b.project_id, b.run_id, b.tokens, b.cost_usd, "
+                f"b.model, b.provider, b.tier, b.stage, b.input_tokens, b.output_tokens, "
+                f"r.task_key AS run_task_key, r.task_title, r.status, "
+                f"ds.session_id AS dlg_session_id, ds.task_key AS dlg_task_key "
+                f"FROM budget_usage b "
+                f"LEFT JOIN runs r ON r.run_id = b.run_id "
+                f"LEFT JOIN dialog_sessions ds ON ('dialog:' || ds.session_id) = b.run_id "
+                f"{where}",
+                params,
+            ).fetchall()
+
+        total_cost = 0.0
+        total_tokens = 0
+        total_in = 0
+        total_out = 0
+        total_calls = len(rows)
+        by_model: dict[tuple[str, str, str], dict[str, Any]] = {}
+        by_task: dict[tuple[str, str], dict[str, Any]] = {}
+        by_project: dict[str, dict[str, Any]] = {}
+        by_day: dict[str, dict[str, Any]] = {}
+        proj_tasks: dict[str, set[str]] = {}
+        all_tasks: set[tuple[str, str]] = set()
+
+        for r in rows:
+            pid = str(r["project_id"] or "")
+            run_tk = str(r["run_task_key"] or "").strip()
+            dlg_tk = str(r["dlg_task_key"] or "").strip()
+            is_dlg = bool(r["dlg_session_id"])
+            if run_tk:
+                tk = run_tk
+            elif dlg_tk:
+                tk = dlg_tk
+            elif is_dlg:
+                tk = "(project dialog)"
+            else:
+                tk = "(system/other)"
+            title = str(r["task_title"] or "")
+            st = str(r["status"] or "")
+            cost = float(r["cost_usd"] or 0.0)
+            toks = int(r["tokens"] or 0)
+            in_toks = int(r["input_tokens"] or 0)
+            out_toks = int(r["output_tokens"] or 0)
+            day = str(r["day"] or "")
+            raw_model = str(r["model"] or "").strip()
+            raw_prov = str(r["provider"] or "").strip()
+            raw_tier = str(r["tier"] or "").strip()
+
+            total_cost += cost
+            total_tokens += toks
+            total_in += in_toks
+            total_out += out_toks
+            if tk not in ("(system/other)", "(project dialog)"):
+                all_tasks.add((pid, tk))
+                proj_tasks.setdefault(pid, set()).add(tk)
+
+            mkey = (raw_model or "(legacy)", raw_prov, raw_tier)
+            m_entry = by_model.get(mkey)
+            if m_entry is None:
+                m_entry = {
+                    "model": raw_model or "(legacy)",
+                    "provider": raw_prov,
+                    "tier": raw_tier,
+                    "legacy": not bool(raw_model),
+                    "cost_usd": 0.0,
+                    "tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "calls": 0,
+                }
+                by_model[mkey] = m_entry
+            m_entry["cost_usd"] += cost
+            m_entry["tokens"] += toks
+            m_entry["input_tokens"] += in_toks
+            m_entry["output_tokens"] += out_toks
+            m_entry["calls"] += 1
+
+            tkey = (pid, tk)
+            t_entry = by_task.get(tkey)
+            if t_entry is None:
+                t_entry = {
+                    "project_id": pid,
+                    "task_key": tk,
+                    "task_title": title,
+                    "status": st,
+                    "cost_usd": 0.0,
+                    "tokens": 0,
+                    "calls": 0,
+                }
+                by_task[tkey] = t_entry
+            t_entry["cost_usd"] += cost
+            t_entry["tokens"] += toks
+            t_entry["calls"] += 1
+            if not t_entry["task_title"] and title:
+                t_entry["task_title"] = title
+            if not t_entry["status"] and st:
+                t_entry["status"] = st
+
+            p_entry = by_project.get(pid)
+            if p_entry is None:
+                p_entry = {
+                    "project_id": pid,
+                    "cost_usd": 0.0,
+                    "tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "calls": 0,
+                    "tasks_count": 0,
+                }
+                by_project[pid] = p_entry
+            p_entry["cost_usd"] += cost
+            p_entry["tokens"] += toks
+            p_entry["input_tokens"] += in_toks
+            p_entry["output_tokens"] += out_toks
+            p_entry["calls"] += 1
+
+            d_entry = by_day.get(day)
+            if d_entry is None:
+                d_entry = {"day": day, "cost_usd": 0.0, "tokens": 0, "calls": 0}
+                by_day[day] = d_entry
+            d_entry["cost_usd"] += cost
+            d_entry["tokens"] += toks
+            d_entry["calls"] += 1
+
+        def _finalize(entries: list[dict[str, Any]], limit: int | None = None) -> list[dict[str, Any]]:
+            entries.sort(key=lambda x: (-float(x["cost_usd"]), -int(x["tokens"])))
+            if limit is not None:
+                entries = entries[:limit]
+            for e in entries:
+                c = float(e["cost_usd"])
+                e["cost_usd"] = round(c, 6)
+                e["share_pct"] = round((c / total_cost * 100.0) if total_cost > 0 else 0.0, 1)
+            return entries
+
+        for pid, p_entry in by_project.items():
+            p_entry["tasks_count"] = len(proj_tasks.get(pid, set()))
+
+        days_list = sorted(by_day.values(), key=lambda x: str(x["day"]), reverse=True)[:31]
+        for d_entry in days_list:
+            d_entry["cost_usd"] = round(float(d_entry["cost_usd"]), 6)
+
+        return {
+            "totals": {
+                "cost_usd": round(total_cost, 6),
+                "tokens": total_tokens,
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+                "calls": total_calls,
+                "tasks_count": len(all_tasks),
+                "projects_count": len(by_project),
+            },
+            "by_model": _finalize(list(by_model.values())),
+            "by_task": _finalize(list(by_task.values()), limit=50),
+            "by_project": _finalize(list(by_project.values())),
+            "by_day": days_list,
+        }
 
     def get_daily_usage(self, day: str, *, project_id: str | None = None) -> tuple[int, float]:
         with self._lock:
@@ -513,6 +1086,28 @@ class StateStore:
             "created_at": now,
         }
 
+    def update_idea_ticket(
+        self,
+        idea_id: str,
+        *,
+        project_id: str = "",
+        ticket_key: str = "",
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM ideas WHERE idea_id = ?", (idea_id,)).fetchone()
+            if row is None:
+                return None
+            new_project = project_id or str(row["project_id"] or "")
+            new_ticket = ticket_key or str(row["ticket_key"] or "")
+            new_status = "ticketed" if new_ticket else str(row["status"] or "inbox")
+            self._conn.execute(
+                "UPDATE ideas SET project_id = ?, ticket_key = ?, status = ? WHERE idea_id = ?",
+                (new_project, new_ticket, new_status, idea_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM ideas WHERE idea_id = ?", (idea_id,)).fetchone()
+        return dict(updated) if updated is not None else None
+
     def list_ideas(self, *, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -566,19 +1161,39 @@ class StateStore:
         since_iso: str,
         *,
         status: str | None = "ticketed",
+        exclude_closed: bool = False,
     ) -> int:
         with self._lock:
             if status:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) FROM monitor_fingerprints WHERE project_id = ? AND first_seen >= ? AND status = ?",
+                rows = self._conn.execute(
+                    "SELECT ticket_key FROM monitor_fingerprints WHERE project_id = ? AND first_seen >= ? AND status = ?",
                     (project_id, since_iso, status),
-                ).fetchone()
+                ).fetchall()
             else:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) FROM monitor_fingerprints WHERE project_id = ? AND first_seen >= ?",
+                rows = self._conn.execute(
+                    "SELECT ticket_key FROM monitor_fingerprints WHERE project_id = ? AND first_seen >= ?",
                     (project_id, since_iso),
+                ).fetchall()
+            if not exclude_closed:
+                return len(rows)
+            active = 0
+            for r in rows:
+                tk = str(r["ticket_key"] or "").strip()
+                if not tk:
+                    active += 1
+                    continue
+                latest = self._conn.execute(
+                    "SELECT status, board_status FROM runs WHERE project_id = ? AND task_key = ? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (project_id, tk),
                 ).fetchone()
-            return int(row[0])
+                if latest is not None:
+                    st = str(latest["status"] or "").strip().lower()
+                    bs = str(latest["board_status"] or "").strip().lower()
+                    if st in ("merged", "already_done", "obsolete") or bs in TERMINAL_BOARD_STATUSES:
+                        continue
+                active += 1
+            return active
 
     # -- Supervisor helpers (events since timestamp & task dependencies) --
 
@@ -1049,3 +1664,434 @@ class StateStore:
                 (max_attempts, clean_err, now, op_id),
             )
             self._conn.commit()
+
+    # -- Dialog messages (per-task when task_key != '', per-project when task_key == '') --
+
+    def add_dialog_message(
+        self,
+        *,
+        message_id: str,
+        project_id: str,
+        task_key: str = "",
+        run_id: str = "",
+        role: str,
+        author: str = "",
+        mode: str = "note",
+        content: str,
+        synced_to_tracker: bool = False,
+    ) -> dict[str, Any]:
+        raw = str(content or "").strip()
+        if not raw:
+            raise ValueError("dialog message content cannot be empty")
+        if contains_secrets(raw):
+            raise ValueError("dialog message rejected due to raw secrets or credentials")
+        clean = redact_text(raw)[:4000]
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO dialog_messages("
+                "message_id, project_id, task_key, run_id, role, author, mode, content, synced_to_tracker, created_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    message_id,
+                    project_id,
+                    task_key,
+                    run_id,
+                    role,
+                    redact_text(author)[:120],
+                    mode,
+                    clean,
+                    1 if synced_to_tracker else 0,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        return {
+            "message_id": message_id,
+            "project_id": project_id,
+            "task_key": task_key,
+            "run_id": run_id,
+            "role": role,
+            "author": redact_text(author)[:120],
+            "mode": mode,
+            "content": clean,
+            "synced_to_tracker": bool(synced_to_tracker),
+            "created_at": now,
+        }
+
+    def list_dialog_messages(
+        self,
+        project_id: str,
+        task_key: str = "",
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM dialog_messages WHERE project_id = ? AND task_key = ? "
+                "ORDER BY created_at ASC LIMIT ?",
+                (project_id, task_key, min(max(1, limit), 200)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["synced_to_tracker"] = bool(item.get("synced_to_tracker"))
+            out.append(item)
+        return out
+
+    def count_dialog_messages(self, *, project_id: str | None = None) -> dict[tuple[str, str], int]:
+        clauses = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT project_id, task_key, COUNT(*) AS cnt FROM dialog_messages {where} "
+                "GROUP BY project_id, task_key",
+                params,
+            ).fetchall()
+        return {(str(r["project_id"]), str(r["task_key"])): int(r["cnt"]) for r in rows}
+
+    # -- Interactive dialog sessions (usage metering & attribution) --
+
+    @staticmethod
+    def _decode_dialog_session(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            item["cursor"] = json.loads(item.pop("cursor_json") or "{}")
+        except ValueError:
+            item["cursor"] = {}
+        item["cost_usd"] = round(float(item.get("cost_usd") or 0.0), 6)
+        item["total_tokens"] = int(item.get("total_tokens") or 0)
+        item["input_tokens"] = int(item.get("input_tokens") or 0)
+        item["output_tokens"] = int(item.get("output_tokens") or 0)
+        return item
+
+    def create_dialog_session(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        task_key: str = "",
+        agent_key: str,
+        workspace_root: str = "",
+        terminal_id: str = "",
+    ) -> dict[str, Any]:
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO dialog_sessions("
+                "session_id, project_id, task_key, agent_key, workspace_root, terminal_id, "
+                "log_path, cursor_json, total_tokens, input_tokens, output_tokens, cost_usd, "
+                "last_model, status, started_at, last_synced_at, closed_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, '', '{}', 0, 0, 0, 0.0, '', 'active', ?, '', '')",
+                (
+                    session_id,
+                    project_id,
+                    task_key,
+                    agent_key,
+                    workspace_root,
+                    terminal_id,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM dialog_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return self._decode_dialog_session(row)
+
+    def get_dialog_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM dialog_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return self._decode_dialog_session(row) if row is not None else None
+
+    def list_dialog_sessions(
+        self,
+        *,
+        project_id: str | None = None,
+        task_key: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if task_key is not None:
+            clauses.append("task_key = ?")
+            params.append(task_key)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(min(max(1, limit), 500))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM dialog_sessions {where} ORDER BY started_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._decode_dialog_session(r) for r in rows]
+
+    def update_dialog_session_sync(
+        self,
+        session_id: str,
+        *,
+        terminal_id: str | None = None,
+        log_path: str | None = None,
+        cursor: dict[str, Any] | None = None,
+        delta_tokens: int = 0,
+        delta_input_tokens: int = 0,
+        delta_output_tokens: int = 0,
+        delta_cost_usd: float = 0.0,
+        last_model: str = "",
+        close: bool = False,
+    ) -> dict[str, Any] | None:
+        now = _now_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM dialog_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            next_term = terminal_id if terminal_id is not None else str(existing["terminal_id"] or "")
+            next_log = log_path if log_path is not None else str(existing["log_path"] or "")
+            next_cursor_json = (
+                json.dumps(cursor, ensure_ascii=False, sort_keys=True)
+                if cursor is not None
+                else str(existing["cursor_json"] or "{}")
+            )
+            next_model = last_model or str(existing["last_model"] or "")
+            next_status = "closed" if close else str(existing["status"] or "active")
+            next_closed = now if close else str(existing["closed_at"] or "")
+            self._conn.execute(
+                "UPDATE dialog_sessions SET "
+                "terminal_id = ?, log_path = ?, cursor_json = ?, "
+                "total_tokens = total_tokens + ?, input_tokens = input_tokens + ?, "
+                "output_tokens = output_tokens + ?, cost_usd = cost_usd + ?, "
+                "last_model = ?, status = ?, last_synced_at = ?, closed_at = ? "
+                "WHERE session_id = ?",
+                (
+                    next_term,
+                    next_log,
+                    next_cursor_json,
+                    max(0, int(delta_tokens)),
+                    max(0, int(delta_input_tokens)),
+                    max(0, int(delta_output_tokens)),
+                    max(0.0, float(delta_cost_usd)),
+                    next_model,
+                    next_status,
+                    now,
+                    next_closed,
+                    session_id,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM dialog_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return self._decode_dialog_session(row) if row is not None else None
+
+    def sum_dialog_usage_by_task(
+        self, *, project_id: str | None = None
+    ) -> dict[tuple[str, str], tuple[int, float]]:
+        clauses = ["task_key != ''"]
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = "WHERE " + " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT project_id, task_key, COALESCE(SUM(total_tokens), 0) AS tok, "
+                f"COALESCE(SUM(cost_usd), 0.0) AS cost "
+                f"FROM dialog_sessions {where} GROUP BY project_id, task_key",
+                params,
+            ).fetchall()
+        return {
+            (str(r["project_id"]), str(r["task_key"])): (int(r["tok"]), float(r["cost"]))
+            for r in rows
+        }
+
+    # -- Per-task queue controls (priority & hold) and pending board queue snapshot --
+
+    @staticmethod
+    def _decode_queue_control(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["priority"] = int(item.get("priority") or 0)
+        item["held"] = bool(item.get("held"))
+        return item
+
+    def get_task_queue_control(self, board_id: str, task_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM task_queue_controls WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            ).fetchone()
+        return self._decode_queue_control(row) if row is not None else None
+
+    def get_queue_controls_for_board(self, board_id: str) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM task_queue_controls WHERE board_id = ?",
+                (board_id,),
+            ).fetchall()
+        return {str(r["task_key"]): self._decode_queue_control(r) for r in rows}
+
+    def list_all_queue_controls(self) -> dict[tuple[str, str], dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM task_queue_controls").fetchall()
+        return {(str(r["board_id"]), str(r["task_key"])): self._decode_queue_control(r) for r in rows}
+
+    def upsert_task_queue_control(
+        self,
+        *,
+        board_id: str,
+        task_key: str,
+        project_id: str = "",
+        priority: int | None = None,
+        held: bool | None = None,
+        reason: str | None = None,
+        updated_by: str = "",
+    ) -> dict[str, Any]:
+        if reason is not None and contains_secrets(reason):
+            raise ValueError("queue hold reason rejected due to raw secrets or credentials")
+        now = _now_iso()
+        with self._lock:
+            existing = self.get_task_queue_control(board_id, task_key)
+            next_priority = int(existing["priority"]) if existing is not None else 0
+            if priority is not None:
+                if not (-1000 <= int(priority) <= 1000):
+                    raise ValueError("queue priority must be between -1000 and 1000")
+                next_priority = int(priority)
+            next_held = bool(existing["held"]) if existing is not None else False
+            if held is not None:
+                next_held = bool(held)
+            next_reason = str(existing["reason"]) if existing is not None else ""
+            if reason is not None:
+                next_reason = redact_text(reason.strip())[:300]
+            elif held is False:
+                next_reason = ""
+            next_proj = project_id or (str(existing["project_id"]) if existing is not None else "")
+            self._conn.execute(
+                "INSERT INTO task_queue_controls("
+                "board_id, task_key, project_id, priority, held, reason, updated_by, updated_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(board_id, task_key) DO UPDATE SET "
+                "project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE task_queue_controls.project_id END, "
+                "priority = excluded.priority, "
+                "held = excluded.held, "
+                "reason = excluded.reason, "
+                "updated_by = excluded.updated_by, "
+                "updated_at = excluded.updated_at",
+                (
+                    board_id,
+                    task_key,
+                    next_proj,
+                    next_priority,
+                    1 if next_held else 0,
+                    next_reason,
+                    redact_text(updated_by)[:120],
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM task_queue_controls WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            ).fetchone()
+        return self._decode_queue_control(row)
+
+    def replace_board_queue_items(self, board_id: str, items: list[dict[str, Any]]) -> None:
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute("DELETE FROM board_queue_items WHERE board_id = ?", (board_id,))
+            for idx, it in enumerate(items):
+                tk = str(it.get("task_key") or "").strip()
+                if not tk:
+                    continue
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO board_queue_items("
+                    "board_id, task_key, title, status, ticket_url, task_type, sprint_id, "
+                    "created_at, board_position, synced_at"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        board_id,
+                        tk,
+                        self._sanitize_title(str(it.get("title") or "")),
+                        str(it.get("status") or ""),
+                        self._sanitize_ticket_url(str(it.get("ticket_url") or "")),
+                        str(it.get("task_type") or ""),
+                        str(it.get("sprint_id") or ""),
+                        str(it.get("created_at") or ""),
+                        int(it.get("board_position", idx)),
+                        now,
+                    ),
+                )
+            self._conn.commit()
+
+    def upsert_board_queue_item(self, board_id: str, item: dict[str, Any]) -> None:
+        tk = str(item.get("task_key") or "").strip()
+        if not tk:
+            return
+        now = _now_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT board_position FROM board_queue_items WHERE board_id = ? AND task_key = ?",
+                (board_id, tk),
+            ).fetchone()
+            if "board_position" in item and item["board_position"] is not None:
+                pos = int(item["board_position"])
+            elif existing is not None:
+                pos = int(existing["board_position"])
+            else:
+                max_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(board_position) + 1, 0) AS next_pos FROM board_queue_items WHERE board_id = ?",
+                    (board_id,),
+                ).fetchone()
+                pos = int(max_row["next_pos"]) if max_row is not None else 0
+            self._conn.execute(
+                "INSERT OR REPLACE INTO board_queue_items("
+                "board_id, task_key, title, status, ticket_url, task_type, sprint_id, "
+                "created_at, board_position, synced_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    board_id,
+                    tk,
+                    self._sanitize_title(str(item.get("title") or "")),
+                    str(item.get("status") or ""),
+                    self._sanitize_ticket_url(str(item.get("ticket_url") or "")),
+                    str(item.get("task_type") or ""),
+                    str(item.get("sprint_id") or ""),
+                    str(item.get("created_at") or now),
+                    pos,
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def list_board_queue_items(self, *, board_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if board_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM board_queue_items WHERE board_id = ? ORDER BY board_position ASC",
+                    (board_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM board_queue_items ORDER BY board_id ASC, board_position ASC"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_board_queue_item(self, board_id: str, task_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM board_queue_items WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            ).fetchone()
+        return dict(row) if row is not None else None

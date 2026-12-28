@@ -1,23 +1,514 @@
-// Native Herdr Desktop (gpui-kit) panel consuming Autofixer Control API (/api/v1/*).
+// Native Herdr Desktop (gpui-kit) three-tab panel & modal dialogs consuming Autofixer Control API (/api/v1/*).
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
-import { checking, exec, props, theme } from "herdr";
+import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
+import { agents, checking, closeOverlay, exec, hc, knownAgents, openOverlay, props, run, setShared, shared, spaces, terminals, theme } from "herdr";
+
+const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const DEFAULT_URL = "http://127.0.0.1:8420";
+
+const STATUS_BUCKETS = [
+  { id: "all", label: "Все" },
+  { id: "active", label: "В работе" },
+  { id: "queued", label: "Очередь" },
+  { id: "attention", label: "Действие" },
+  { id: "problem", label: "Проблемы" },
+  { id: "done", label: "Готово" },
+];
+
+const SORT_OPTIONS = [
+  { id: "attention", label: "Внимание" },
+  { id: "updated", label: "Свежие" },
+  { id: "cost", label: "Цена" },
+  { id: "attempts", label: "Попытки" },
+];
+
+const COST_PERIODS = [
+  { id: "today", label: "Сегодня" },
+  { id: "7d", label: "7д" },
+  { id: "30d", label: "30д" },
+  { id: "all", label: "Всё" },
+];
+
+const COST_DIMS = [
+  { id: "model", label: "Модели" },
+  { id: "task", label: "Задачи" },
+  { id: "project", label: "Проекты" },
+];
+
+const STATUS_LABELS = {
+  running: "в работе",
+  queued: "в очереди",
+  awaiting_approval: "аппрув",
+  published: "PR готов",
+  in_review: "на ревью",
+  approved: "одобрено",
+  merged: "смёржено",
+  already_done: "уже готово",
+  closed_externally: "закрыто",
+  failed: "ошибка",
+  blocked: "ждёт блокер",
+  rejected: "отклонено",
+  needs_info: "нужно инфо",
+  needs_human: "нужен чел.",
+  budget_exhausted: "лимит",
+  paused: "пауза",
+  held: "не брать",
+  skipped_type: "пропущено",
+  obsolete: "устарело",
+};
+
+const LIMIT_FIELDS = [
+  { key: "daily_cost_usd", label: "Дневной лимит (USD)", placeholder: "20" },
+  { key: "daily_tokens", label: "Дневной лимит токенов", placeholder: "10000000" },
+  { key: "max_cost_usd_per_task", label: "Лимит на задачу (USD)", placeholder: "5" },
+  { key: "max_tokens_per_task", label: "Лимит токенов на задачу", placeholder: "1500000" },
+  { key: "max_concurrency", label: "Макс. параллельных задач", placeholder: "1" },
+];
 
 export default class AutofixerPanel extends View {
   constructor() {
     super();
+    this.dialogMode = ""; // "" | "limits" | "task" | "project"
+    this.activeTab = "tasks"; // "tasks" | "projects" | "costs"
     this.status = null;
-    this.runs = [];
-    this.events = [];
-    this.approvals = [];
+    this.projects = [];
+    this.tasks = [];
+    this.statusCounts = { all: 0, active: 0, queued: 0, attention: 0, problem: 0, done: 0 };
+    this.archivedDoneCount = 0;
+
+    // Task feed filters & sorting
+    this.filterStatusGroup = "all";
+    this.filterProject = "";
+    this.filterQuery = "";
+    this.searchInput = null;
+    this._searchSeq = 0;
+    this.includeArchived = false;
+    this.sortBy = "attention";
+
+    // Task detail state
+    this.selectedTaskRef = null; // { project_id, task_key }
+    this.taskDetail = null;
+    this.selectedAttemptId = "";
+    this.attemptRunDetail = null;
+    this.diffState = null;
+
+    // Project detail state
+    this.selectedProjectId = null;
+    this.projectDetail = null;
+    this.sprintState = null;
+
+    // Costs tab state
+    this.costPeriod = "7d";
+    this.costProject = "";
+    this.costDim = "model"; // "model" | "task" | "project"
+    this.costsData = null;
+
+    // Inline analyzer-first ticket/idea intake view state
+    this.intakeOpen = false;
+    this.intakeInput = null;
+    this.intakeText = "";
+    this.intakeProject = "";
+    this.intakeTaskType = "";
+    this.intakeBusy = false;
+    this.intakeResult = null;
+    this.intakeLastText = "";
+
+    // Modal state (created in init() when dialogMode != "")
+    this.handle = null;
+    this.limitInputs = {};
+    this.limitValues = {};
+    this.limitProject = null;
+    this.msgInput = null;
+    this.msgText = "";
+    this.dialogMessages = [];
+    this.dialogContext = null;
+    this.installedAgents = [];
+    this.selectedAgentKey = "";
+    this.sessionStats = null;
+    this.dialogBusy = false;
+    this.dialogNotice = "";
+
+    this.detailLoading = false;
     this.error = null;
     this.loading = false;
     this._copiedKey = "";
     this._mergeState = {};
     this._loopTask = null;
     this._actionTask = null;
+  }
+
+  baseUrl() {
+    return (props()?.url || DEFAULT_URL).replace(/\/$/, "");
+  }
+
+  init(_p, cx) {
+    const p = props() || {};
+    this.dialogMode = String(p.dialog || "");
+
+    if (this.dialogMode === "limits") {
+      this.handle = cx.focus_handle();
+      for (const f of LIMIT_FIELDS) {
+        const inp = InputState.new({ value: "", placeholder: f.placeholder });
+        inp.on("change", (_ev, c) => {
+          this.limitValues[f.key] = inp.value();
+          c.notify();
+        });
+        this.limitInputs[f.key] = inp;
+        this.limitValues[f.key] = "";
+      }
+      if (checking()) return;
+      this._actionTask = cx.spawn(async (taskCx) => {
+        await this.loadLimitsModal(taskCx, String(p.project_id || ""));
+      });
+      return;
+    }
+
+    if (this.dialogMode === "term-header") {
+      this.handle = cx.focus_handle();
+      this.selectedAgentKey = String(p.agent_key || "");
+      const cached = shared("new-menu.agents")?.[""] || [];
+      this.installedAgents = cached.filter((a) => a && a.installed);
+      if (checking()) return;
+      const sid = String(p.session_id || "");
+      this._actionTask = cx.spawn(async (taskCx) => {
+        try {
+          const allAgents = await knownAgents({});
+          this.installedAgents = (allAgents || []).filter((a) => a && a.installed);
+          taskCx.notify();
+        } catch (_) {}
+      });
+      if (sid) {
+        this._loopTask = cx.spawn(async (taskCx) => {
+          while (true) {
+            try {
+              const res = await this.api(`/api/v1/dialog-sessions/${encodeURIComponent(sid)}/sync`, "POST", {});
+              if (res && res.session) {
+                this.sessionStats = res.session;
+                taskCx.notify();
+              }
+            } catch (_) {}
+            await taskCx.sleep(15000);
+          }
+        });
+      }
+      return;
+    }
+
+    if (this.dialogMode === "notes" || this.dialogMode === "task" || this.dialogMode === "project") {
+      this.handle = cx.focus_handle();
+      const scopeType = String(p.scope_type || (this.dialogMode === "project" ? "project" : "task"));
+      const ph =
+        scopeType === "task"
+          ? "Уточнение для задачи или вопрос AI (Enter — перенос строки)..."
+          : "Заметка, идея для проекта или вопрос AI (Enter — перенос строки)...";
+      this.msgInput = TextareaState.new({ value: "", placeholder: ph, rows: 3 });
+      this.msgInput.set_auto_grow(2, 6);
+      this.msgInput.set_soft_wrap(true);
+      this.msgInput.on("change", (_ev, c) => {
+        this.msgText = this.msgInput.value();
+        c.notify();
+      });
+      this.msgInput.focus();
+      if (checking()) return;
+      cx.timer.after(180, () => {
+        if (this.msgInput) this.msgInput.focus();
+      });
+      this._actionTask = cx.spawn(async (taskCx) => {
+        await this.loadDialogMessages(taskCx);
+      });
+      return;
+    }
+
+    this.searchInput = InputState.new({ value: "", placeholder: "Поиск по ключу, названию, итогу..." });
+    this.searchInput.on("change", (_ev, c) => {
+      this.filterQuery = String(this.searchInput.value() || "");
+      const seq = ++this._searchSeq;
+      c.notify();
+      if (checking()) return;
+      c.timer.after(220, () => {
+        if (seq === this._searchSeq) this.reloadTasks(c);
+      });
+    });
+
+    this.intakeInput = TextareaState.new({
+      value: "",
+      placeholder: "Опишите баг, задачу или идею — анализатор сам определит проект и тип...",
+      rows: 3,
+    });
+    this.intakeInput.set_auto_grow(2, 6);
+    this.intakeInput.set_soft_wrap(true);
+    this.intakeInput.on("change", (_ev, c) => {
+      this.intakeText = String(this.intakeInput.value() || "");
+      c.notify();
+    });
+
+    if (checking()) return;
+    this._loopTask = cx.spawn(async (taskCx) => {
+      while (true) {
+        await this.refresh(taskCx);
+        await taskCx.sleep(10000);
+      }
+    });
+  }
+
+  async api(path, method = "GET", body = null, timeoutMs = 12000) {
+    const url = `${this.baseUrl()}${path}`;
+    const bodyJson = body !== null ? JSON.stringify(body) : "";
+    const curlSec = Math.max(8, Math.floor((timeoutMs - 2000) / 1000));
+    const script =
+      'set -e; ' +
+      'if [ -f "$HOME/.config/autofixer/control.env" ]; then . "$HOME/.config/autofixer/control.env"; fi; ' +
+      'TOK="${AUTOFIXER_CONTROL_TOKEN:-${AUTOFIXER_READ_TOKEN:-}}"; ' +
+      'METHOD="$1"; URL="$2"; BODY="$3"; MAXT="$4"; ' +
+      'if [ "$METHOD" = "POST" ]; then ' +
+      '  IDEM="herdr-$(date +%s%N)"; ' +
+      '  exec curl -fsS --max-time "$MAXT" -X POST -H "Authorization: Bearer $TOK" -H "Content-Type: application/json" -H "Idempotency-Key: $IDEM" --data "$BODY" "$URL"; ' +
+      'else ' +
+      '  exec curl -fsS --max-time "$MAXT" -H "Authorization: Bearer $TOK" "$URL"; ' +
+      'fi';
+    const res = await exec("sh", ["-c", script, "autofixer-herdr", method, url, bodyJson, String(curlSec)], {
+      timeout: timeoutMs,
+    });
+    if (res.code !== 0) {
+      throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim().slice(0, 180));
+    }
+    return JSON.parse(res.stdout);
+  }
+
+  buildTasksQuery() {
+    const params = [];
+    if (this.filterProject) params.push(`project_id=${encodeURIComponent(this.filterProject)}`);
+    if (this.filterStatusGroup && this.filterStatusGroup !== "all") {
+      params.push(`status_group=${encodeURIComponent(this.filterStatusGroup)}`);
+    }
+    const q = String(this.filterQuery || "").trim();
+    if (q) params.push(`q=${encodeURIComponent(q)}`);
+    if (this.includeArchived) params.push("include_archived=true");
+    if (this.sortBy) params.push(`sort=${encodeURIComponent(this.sortBy)}`);
+    params.push("limit=100");
+    return `/api/v1/tasks?${params.join("&")}`;
+  }
+
+  trackerLabel(type) {
+    const t = String(type || "").toLowerCase();
+    if (t === "github") return "GitHub";
+    if (t === "vibe") return "Vibe";
+    if (t === "forgejo") return "Forgejo";
+    if (t === "memory") return "Memory";
+    return type ? String(type) : "";
+  }
+
+  formatBoardLabel(task) {
+    const tr = this.trackerLabel(task?.tracker_type);
+    const bid = task?.board_id || "";
+    if (tr && bid) return `${tr} (${bid})`;
+    return tr || bid || "";
+  }
+
+  buildCostsQuery() {
+    const params = [`period=${encodeURIComponent(this.costPeriod || "7d")}`];
+    if (this.costProject) params.push(`project_id=${encodeURIComponent(this.costProject)}`);
+    return `/api/v1/costs?${params.join("&")}`;
+  }
+
+  async refresh(cx) {
+    this.loading = true;
+    cx.notify();
+    try {
+      const reqs = [
+        this.api("/api/v1/status"),
+        this.api("/api/v1/projects"),
+        this.api(this.buildTasksQuery()),
+      ];
+      if (this.activeTab === "costs") reqs.push(this.api(this.buildCostsQuery()));
+      const [status, projData, tasksData, costsData] = await Promise.all(reqs);
+      this.status = status;
+      this.projects = projData.projects || [];
+      this.tasks = tasksData.tasks || [];
+      this.statusCounts = tasksData.status_counts || this.statusCounts;
+      this.archivedDoneCount = Number(tasksData.archived_done_count ?? 0);
+      if (costsData) this.costsData = costsData;
+
+      if (this.activeTab === "tasks" && this.selectedTaskRef) {
+        const { project_id, task_key } = this.selectedTaskRef;
+        try {
+          this.taskDetail = await this.api(
+            `/api/v1/tasks/${encodeURIComponent(project_id)}/${encodeURIComponent(task_key)}`
+          );
+        } catch (_) {}
+      } else if (this.activeTab === "projects" && this.selectedProjectId) {
+        try {
+          this.projectDetail = await this.api(`/api/v1/projects/${encodeURIComponent(this.selectedProjectId)}`);
+        } catch (_) {}
+      }
+      this.error = null;
+    } catch (err) {
+      this.error = String(err);
+    } finally {
+      this.loading = false;
+      cx.notify();
+    }
+  }
+
+  reloadTasks(cx) {
+    this._actionTask = cx.spawn(async (taskCx) => {
+      this.loading = true;
+      taskCx.notify();
+      try {
+        const tasksData = await this.api(this.buildTasksQuery());
+        this.tasks = tasksData.tasks || [];
+        this.statusCounts = tasksData.status_counts || this.statusCounts;
+        this.archivedDoneCount = Number(tasksData.archived_done_count ?? 0);
+        this.error = null;
+      } catch (err) {
+        this.error = String(err);
+      } finally {
+        this.loading = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  reloadCosts(cx) {
+    this._actionTask = cx.spawn(async (taskCx) => {
+      this.loading = true;
+      taskCx.notify();
+      try {
+        this.costsData = await this.api(this.buildCostsQuery());
+        this.error = null;
+      } catch (err) {
+        this.error = String(err);
+      } finally {
+        this.loading = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  openTaskDetail(cx, projectId, taskKey) {
+    this.selectedTaskRef = { project_id: projectId, task_key: taskKey };
+    this.taskDetail = null;
+    this.selectedAttemptId = "";
+    this.attemptRunDetail = null;
+    this.diffState = null;
+    this.detailLoading = true;
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        this.taskDetail = await this.api(
+          `/api/v1/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(taskKey)}`
+        );
+        this.selectedAttemptId = this.taskDetail?.latest_run?.run_id || "";
+        this.error = null;
+      } catch (err) {
+        this.error = String(err);
+      } finally {
+        this.detailLoading = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  selectAttempt(cx, runId) {
+    if (!runId || runId === this.selectedAttemptId) return;
+    this.selectedAttemptId = runId;
+    this.diffState = null;
+    if (this.taskDetail?.latest_run?.run_id === runId) {
+      this.attemptRunDetail = null;
+      cx.notify();
+      return;
+    }
+    this.attemptRunDetail = null;
+    this.detailLoading = true;
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        this.attemptRunDetail = await this.api(`/api/v1/runs/${encodeURIComponent(runId)}`);
+      } catch (err) {
+        this.error = String(err);
+      } finally {
+        this.detailLoading = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  toggleDiff(cx, runId) {
+    if (!runId) return;
+    if (this.diffState && this.diffState.runId === runId && !this.diffState.loading) {
+      this.diffState = null;
+      cx.notify();
+      return;
+    }
+    this.diffState = { runId, loading: true, diff: "", error: null };
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        const res = await this.api(`/api/v1/runs/${encodeURIComponent(runId)}/diff`);
+        this.diffState = { runId, loading: false, diff: res.diff || "", error: null };
+      } catch (err) {
+        this.diffState = { runId, loading: false, diff: "", error: String(err) };
+      }
+      taskCx.notify();
+    });
+  }
+
+  openProjectDetail(cx, projectId) {
+    this.selectedProjectId = projectId;
+    this.projectDetail = null;
+    this.sprintState = null;
+    this.detailLoading = true;
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        this.projectDetail = await this.api(`/api/v1/projects/${encodeURIComponent(projectId)}`);
+        this.error = null;
+        if (this.projectDetail?.sprint_config?.use_active_sprint) {
+          this.sprintState = { projectId, loading: true, data: null, error: null };
+          taskCx.notify();
+          try {
+            const sp = await this.api(`/api/v1/sprints?project_id=${encodeURIComponent(projectId)}`);
+            this.sprintState = { projectId, loading: false, data: sp, error: null };
+          } catch (spErr) {
+            this.sprintState = { projectId, loading: false, data: null, error: String(spErr) };
+          }
+        }
+      } catch (err) {
+        this.error = String(err);
+      } finally {
+        this.detailLoading = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  triggerAction(cx, path, body = {}) {
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        await this.api(path, "POST", body);
+        await this.refresh(taskCx);
+        if (this.activeTab === "projects" && this.selectedProjectId && path.startsWith("/api/v1/sprints/refill")) {
+          const pid = this.selectedProjectId;
+          try {
+            const sp = await this.api(`/api/v1/sprints?project_id=${encodeURIComponent(pid)}`);
+            this.sprintState = { projectId: pid, loading: false, data: sp, error: null };
+            taskCx.notify();
+          } catch (_) {}
+        }
+      } catch (err) {
+        this.error = String(err);
+        taskCx.notify();
+      }
+    });
+  }
+
+  setTaskQueue(cx, projectId, taskKey, payload) {
+    this.triggerAction(
+      cx,
+      `/api/v1/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(taskKey)}/queue`,
+      payload
+    );
   }
 
   requestMergePreflight(cx, runId) {
@@ -55,75 +546,343 @@ export default class AutofixerPanel extends View {
     });
   }
 
-  stripPrBlock(text) {
-    return String(text || "")
-      .replace(/\n?PR:\n(?:- [^\n]+\n?)*/g, "")
-      .trim();
-  }
+  // --- Modal Helpers ---
 
-  baseUrl() {
-    return (props()?.url || DEFAULT_URL).replace(/\/$/, "");
-  }
-
-  init(_p, cx) {
-    if (checking()) return;
-    this._loopTask = cx.spawn(async (taskCx) => {
-      while (true) {
-        await this.refresh(taskCx);
-        await taskCx.sleep(10000);
-      }
+  openLimitsModal(projectId) {
+    openOverlay({
+      mod: "autofixer-panel",
+      kind: "dialog",
+      modal: true,
+      width: 430,
+      height: 470,
+      props: { dialog: "limits", project_id: projectId, url: this.baseUrl() },
     });
   }
 
-  async api(path, method = "GET", body = null) {
-    const url = `${this.baseUrl()}${path}`;
-    const bodyJson = body !== null ? JSON.stringify(body) : "";
-    const script =
-      'set -e; ' +
-      'if [ -f "$HOME/.config/autofixer/control.env" ]; then . "$HOME/.config/autofixer/control.env"; fi; ' +
-      'TOK="${AUTOFIXER_CONTROL_TOKEN:-${AUTOFIXER_READ_TOKEN:-}}"; ' +
-      'METHOD="$1"; URL="$2"; BODY="$3"; ' +
-      'if [ "$METHOD" = "POST" ]; then ' +
-      '  IDEM="herdr-$(date +%s%N)"; ' +
-      '  exec curl -fsS --max-time 8 -X POST -H "Authorization: Bearer $TOK" -H "Content-Type: application/json" -H "Idempotency-Key: $IDEM" --data "$BODY" "$URL"; ' +
-      'else ' +
-      '  exec curl -fsS --max-time 8 -H "Authorization: Bearer $TOK" "$URL"; ' +
-      'fi';
-    const res = await exec("sh", ["-c", script, "autofixer-herdr", method, url, bodyJson], { timeout: 12000 });
+  dialogScopeKey(scopeType, projectId, taskKey = "") {
+    return scopeType === "task" ? `task:${projectId}/${taskKey}` : `project:${projectId}`;
+  }
+
+  dialogWinKey(scopeKey) {
+    return `af-dlg-${String(scopeKey).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  }
+
+  findDialogTerminal(scopeKey, agentKey = "") {
+    const live = (terminals() || []).filter(
+      (term) => term && term.state === "live" && term.labels?.["autofixer.dialog"] === scopeKey
+    );
+    if (agentKey) {
+      return live.find((term) => term.labels?.["autofixer.agent"] === agentKey) || null;
+    }
+    return live[0] || null;
+  }
+
+  buildAgentPrompt(scopeType, projectId, taskKey, ctx, messages = [], isSystemPrompt = false, marker = "") {
+    const lines = [];
+    if (marker) lines.push(marker);
+
+    if (scopeType === "task" && ctx?.task) {
+      const t = ctx.task;
+      lines.push(`Контекст задачи Autofixer: ${t.project_id}/${t.task_key}`);
+      if (t.task_title) lines.push(`Название: ${t.task_title}`);
+      lines.push(
+        `Статус: ${t.effective_status || t.status} | Доска: ${t.board_status || "-"} | Посл. попытка: ${t.last_run_status || "-"} (попыток: ${t.attempts_count || 1})`
+      );
+      if (t.branch) lines.push(`Ветка: ${t.branch}`);
+      const prs = t.pr_urls ? Object.entries(t.pr_urls) : [];
+      if (prs.length) lines.push(`PR: ${prs.map(([a, u]) => `${a}=${u}`).join(", ")}`);
+      if (t.workspace_root) lines.push(`Рабочий каталог: ${t.workspace_root}`);
+      const repos = t.project_repos ? Object.entries(t.project_repos).sort() : [];
+      if (repos.length) {
+        lines.push("Репозитории проекта:");
+        for (const [alias, r] of repos) {
+          const v = Array.isArray(r.verify_commands) && r.verify_commands.length ? ` | verify: ${r.verify_commands.join("; ")}` : "";
+          lines.push(`- ${alias}: ${r.path || "-"} (base: ${r.base || "-"}${v})`);
+        }
+      }
+      if (t.human_summary) {
+        lines.push("", "Итог последней попытки:", t.human_summary);
+      }
+    } else if (ctx && ctx.id) {
+      lines.push(`Контекст проекта Autofixer: ${ctx.id}`);
+      lines.push(`Режим: ${ctx.mode} | Трекер: ${ctx.tracker?.type || "-"} (${ctx.tracker?.board_id || "-"}) | Пауза: ${ctx.paused ? "да" : "нет"}`);
+      if (ctx.workspace_root) lines.push(`Рабочий каталог: ${ctx.workspace_root}`);
+      lines.push(
+        `Бюджет сегодня: $${Number(ctx.usage?.daily_cost_usd || 0).toFixed(2)} / $${Number(ctx.budgets?.daily_cost_usd || 0).toFixed(0)} | Токены: ${this.formatTokens(ctx.usage?.daily_tokens)} / ${this.formatTokens(ctx.budgets?.daily_tokens)}`
+      );
+      const repos = ctx.repos ? Object.entries(ctx.repos).sort() : [];
+      if (repos.length) {
+        lines.push("Репозитории проекта:");
+        for (const [alias, r] of repos) {
+          const v = Array.isArray(r.verify_commands) && r.verify_commands.length ? ` | verify: ${r.verify_commands.join("; ")}` : "";
+          lines.push(`- ${alias}: ${r.path || "-"} (base: ${r.base || "-"}, delivery: ${r.delivery || "-"}${v})`);
+        }
+      }
+    } else {
+      lines.push(scopeType === "task" ? `Контекст задачи Autofixer: ${projectId}/${taskKey}` : `Контекст проекта Autofixer: ${projectId}`);
+    }
+
+    if (Array.isArray(messages) && messages.length > 0) {
+      const recent = messages.slice(-6);
+      lines.push("", "Последние заметки / переписка в Autofixer:");
+      for (const m of recent) {
+        const who = m.role === "assistant" ? "AI" : "Оператор";
+        lines.push(`- [${who} / ${m.mode || "note"}]: ${String(m.content || "").trim()}`);
+      }
+    }
+
+    lines.push(
+      "",
+      "Работа с трекером проекта (Vibe / доска) через Autofixer (переменные AUTOFIXER_* уже выставлены в окружении):",
+      "- Показать тикет и комментарии: python3 -m autofixer.cli dialog-tracker show",
+      "- Добавить комментарий / найденную инфу: python3 -m autofixer.cli dialog-tracker comment --text \"...\"",
+      "- Дополнить описание / вернуть в очередь: python3 -m autofixer.cli dialog-tracker update --append-description \"...\" --requeue",
+      "- Список задач / создать задачу: python3 -m autofixer.cli dialog-tracker list | python3 -m autofixer.cli dialog-tracker create --title \"...\" --description \"...\""
+    );
+
+    if (!isSystemPrompt) {
+      lines.push(
+        "",
+        "Прими этот контекст для дальнейшей работы в сессии. Пока ничего не меняй и не запускай — кратко подтверди готовность (1–2 строки) и жди мой запрос."
+      );
+    }
+    return lines.join("\n");
+  }
+
+  buildAgentArgv(agent, contextPrompt, sessionId = "") {
+    if (!agent || agent.key === "shell") return null;
+    const runCmd = Array.isArray(agent.run) ? agent.run : [];
+    if (!runCmd.length) return null;
+    const bin = String(runCmd[0] || "").split("/").pop();
+    if (bin === "claude" || agent.key === "claude") {
+      const extra = sessionId ? ["--session-id", sessionId] : [];
+      return [...runCmd, ...extra, "--append-system-prompt", contextPrompt];
+    }
+    if (bin === "agy" || agent.key === "antigravity") {
+      return [...runCmd, "-i", contextPrompt];
+    }
+    if (bin === "opencode" || agent.key === "opencode") {
+      return [...runCmd, "--prompt", contextPrompt];
+    }
+    return [...runCmd, contextPrompt];
+  }
+
+  async fetchDialogContext(scopeType, projectId, taskKey = "") {
+    const ctxPath =
+      scopeType === "task"
+        ? `/api/v1/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(taskKey)}`
+        : `/api/v1/projects/${encodeURIComponent(projectId)}`;
+    const msgPath =
+      scopeType === "task"
+        ? `/api/v1/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(taskKey)}/messages`
+        : `/api/v1/projects/${encodeURIComponent(projectId)}/messages`;
+    const [ctxRes, msgRes] = await Promise.all([
+      this.api(ctxPath).catch(() => null),
+      this.api(msgPath).catch(() => ({ messages: [] })),
+    ]);
+    return { ctx: ctxRes, messages: msgRes?.messages || [] };
+  }
+
+  async spawnDialogTerminal({ scopeType, projectId, taskKey, scopeKey, agent }) {
+    const agentKey = agent?.key || "shell";
+    const [{ ctx, messages }, reg] = await Promise.all([
+      this.fetchDialogContext(scopeType, projectId, taskKey),
+      this.api("/api/v1/dialog-sessions", "POST", {
+        project_id: projectId,
+        task_key: scopeType === "task" ? taskKey : "",
+        agent_key: agentKey,
+      }).catch(() => null),
+    ]);
+    const sessionId = String(reg?.session?.session_id || "");
+    const marker = String(reg?.marker || (sessionId ? `[autofixer-session:${sessionId}]` : ""));
+    const afRoot = String(reg?.autofixer_root || "");
+    const folder =
+      scopeType === "task"
+        ? ctx?.task?.workspace_root || ""
+        : ctx?.workspace_root || "";
+    const isSystemPrompt = agentKey === "claude" || String(agent?.run?.[0] || "").split("/").pop() === "claude";
+    const promptText = this.buildAgentPrompt(scopeType, projectId, taskKey, ctx, messages, isSystemPrompt, marker);
+    const agentArgv = this.buildAgentArgv(agent, promptText, sessionId);
+    const hcArgs = [
+      "run",
+      "--bg",
+      "--no-parent",
+      "--outlive-parent",
+      "--label",
+      `autofixer.dialog=${scopeKey}`,
+      "--label",
+      `autofixer.agent=${agentKey}`,
+    ];
+    if (sessionId) hcArgs.push("--label", `autofixer.session=${sessionId}`);
+    hcArgs.push("--json");
+    if (folder) hcArgs.push("--cwd", folder);
+
+    const envPrefix = [
+      "env",
+      `AUTOFIXER_URL=${this.baseUrl()}`,
+      `AUTOFIXER_PROJECT_ID=${projectId}`,
+      `AUTOFIXER_TASK_KEY=${scopeType === "task" ? taskKey : ""}`,
+      `AUTOFIXER_SESSION_ID=${sessionId}`,
+    ];
+    if (agentArgv && agentArgv.length) {
+      hcArgs.push(
+        "--",
+        ...envPrefix,
+        "/bin/sh",
+        "-c",
+        'AF_ROOT="$1"; shift; if [ -n "$AF_ROOT" ]; then export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$AF_ROOT"; fi; SH="${SHELL:-/bin/sh}"; exec "$SH" -ic "\\"\\$@\\"; exec \\"\\$0\\" -i" "$SH" "$@"',
+        "autofixer-agent",
+        afRoot,
+        ...agentArgv
+      );
+    } else {
+      hcArgs.push(
+        "--",
+        ...envPrefix,
+        "/bin/sh",
+        "-c",
+        'AF_ROOT="$1"; if [ -n "$AF_ROOT" ]; then export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$AF_ROOT"; fi; SH="${SHELL:-/bin/sh}"; exec "$SH" -i',
+        "autofixer-shell",
+        afRoot
+      );
+    }
+    const res = await hc(hcArgs);
     if (res.code !== 0) {
-      throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim().slice(0, 120));
+      throw new Error((res.stderr || res.stdout || `hc exit ${res.code}`).trim().slice(0, 180));
     }
-    return JSON.parse(res.stdout);
+    const parsed = JSON.parse(res.stdout);
+    const address = String(parsed.address || "");
+    if (sessionId && address) {
+      this.api(`/api/v1/dialog-sessions/${encodeURIComponent(sessionId)}/sync`, "POST", { terminal_id: address }).catch(() => {});
+    }
+    return { address, folder, agentKey, sessionId };
   }
 
-  async refresh(cx) {
-    this.loading = true;
-    cx.notify();
-    try {
-      const [status, runsData, ap, ev] = await Promise.all([
-        this.api("/api/v1/status"),
-        this.api("/api/v1/runs?limit=8"),
-        this.api("/api/v1/approvals?status=pending"),
-        this.api("/api/v1/events/recent?limit=10"),
-      ]);
-      this.status = status;
-      this.runs = runsData.runs || [];
-      this.approvals = ap.approvals || [];
-      this.events = ev.events || [];
-      this.error = null;
-    } catch (err) {
-      this.error = String(err);
-    } finally {
-      this.loading = false;
-      cx.notify();
+  openDialogWindow({ scopeType, projectId, taskKey = "", title = "", scopeKey, winKey, viewMode = "terminal", terminal = "", agentKey = "", folder = "", sessionId = "" }) {
+    const showNotes = viewMode === "notes" || !terminal;
+    const bodyBlock = showNotes
+      ? {
+          id: "af-win-body",
+          type: "block",
+          content: {
+            mod: "autofixer-panel",
+            props: {
+              dialog: "notes",
+              scope_type: scopeType,
+              project_id: projectId,
+              task_key: taskKey,
+              title,
+              url: this.baseUrl(),
+              win_key: winKey,
+              scope_key: scopeKey,
+            },
+          },
+        }
+      : {
+          id: "af-win-body",
+          type: "block",
+          content: { terminal },
+        };
+
+    openOverlay({
+      kind: "window",
+      key: winKey,
+      width: 860,
+      height: 620,
+      layout: {
+        id: "af-win-root",
+        type: "column",
+        divider: { width: 1, color: "border" },
+        resizable: false,
+        children: [
+          {
+            id: "af-win-head",
+            type: "block",
+            size: { px: 76 },
+            content: {
+              mod: "autofixer-panel",
+              props: {
+                dialog: "term-header",
+                scope_type: scopeType,
+                project_id: projectId,
+                task_key: taskKey,
+                title,
+                url: this.baseUrl(),
+                win_key: winKey,
+                scope_key: scopeKey,
+                view_mode: showNotes ? "notes" : "terminal",
+                terminal,
+                agent_key: agentKey,
+                folder,
+                session_id: sessionId,
+              },
+            },
+          },
+          bodyBlock,
+        ],
+      },
+    });
+    if (!showNotes && terminal) {
+      run("pane.focus", { terminal });
     }
   }
 
-  triggerAction(cx, path, body = {}) {
+  openEmbeddedDialog(cx, { scopeType, projectId, taskKey = "", title = "" }) {
+    const scopeKey = this.dialogScopeKey(scopeType, projectId, taskKey);
+    const winKey = this.dialogWinKey(scopeKey);
+    const existing = this.findDialogTerminal(scopeKey);
+    if (existing) {
+      this.openDialogWindow({
+        scopeType,
+        projectId,
+        taskKey,
+        title,
+        scopeKey,
+        winKey,
+        viewMode: "terminal",
+        terminal: existing.address,
+        agentKey: String(existing.labels?.["autofixer.agent"] || ""),
+        folder: existing.cwd || "",
+        sessionId: String(existing.labels?.["autofixer.session"] || ""),
+      });
+      return;
+    }
+
     this._actionTask = cx.spawn(async (taskCx) => {
       try {
-        await this.api(path, "POST", body);
-        await this.refresh(taskCx);
+        let installed = [];
+        try {
+          const allAgents = await knownAgents({});
+          installed = (allAgents || []).filter((a) => a && a.installed);
+        } catch (_) {
+          const cached = shared("new-menu.agents")?.[""] || [];
+          installed = cached.filter((a) => a && a.installed);
+        }
+        const pref = String(shared("autofixer.preferred_agent") || "");
+        const chosen =
+          pref === "shell"
+            ? { key: "shell", name: "Shell" }
+            : installed.find((a) => a.key === pref) || installed[0] || { key: "shell", name: "Shell" };
+        const spawned = await this.spawnDialogTerminal({
+          scopeType,
+          projectId,
+          taskKey,
+          scopeKey,
+          agent: chosen,
+        });
+        this.openDialogWindow({
+          scopeType,
+          projectId,
+          taskKey,
+          title,
+          scopeKey,
+          winKey,
+          viewMode: "terminal",
+          terminal: spawned.address,
+          agentKey: spawned.agentKey,
+          folder: spawned.folder,
+          sessionId: spawned.sessionId,
+        });
       } catch (err) {
         this.error = String(err);
         taskCx.notify();
@@ -131,46 +890,3184 @@ export default class AutofixerPanel extends View {
     });
   }
 
-  statusColor(t, status) {
+  openTaskDialogModal(cx, projectId, taskKey, title = "") {
+    this.openEmbeddedDialog(cx, { scopeType: "task", projectId, taskKey, title });
+  }
+
+  openProjectDialogModal(cx, projectId) {
+    this.openEmbeddedDialog(cx, { scopeType: "project", projectId, taskKey: "", title: "" });
+  }
+
+  switchDialogAgent(cx, agentObj, forceRestart = false) {
+    const p = props() || {};
+    const scopeType = String(p.scope_type || "project");
+    const projectId = String(p.project_id || "");
+    const taskKey = String(p.task_key || "");
+    const title = String(p.title || "");
+    const scopeKey = String(p.scope_key || this.dialogScopeKey(scopeType, projectId, taskKey));
+    const winKey = String(p.win_key || this.dialogWinKey(scopeKey));
+    const agentKey = agentObj?.key || "shell";
+
+    setShared("autofixer.preferred_agent", agentKey);
+    this.selectedAgentKey = agentKey;
+
+    if (!forceRestart) {
+      const existing = this.findDialogTerminal(scopeKey, agentKey);
+      if (existing) {
+        this.openDialogWindow({
+          scopeType,
+          projectId,
+          taskKey,
+          title,
+          scopeKey,
+          winKey,
+          viewMode: "terminal",
+          terminal: existing.address,
+          agentKey,
+          folder: existing.cwd || p.folder || "",
+          sessionId: String(existing.labels?.["autofixer.session"] || ""),
+        });
+        return;
+      }
+    } else if (p.terminal) {
+      if (p.session_id) {
+        this.api(`/api/v1/dialog-sessions/${encodeURIComponent(String(p.session_id))}/close`, "POST", {}).catch(() => {});
+      }
+      run("terminal.kill", { terminal: p.terminal });
+    }
+
+    this.dialogBusy = true;
+    this.error = null;
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        const spawned = await this.spawnDialogTerminal({
+          scopeType,
+          projectId,
+          taskKey,
+          scopeKey,
+          agent: agentObj,
+        });
+        this.dialogBusy = false;
+        this.openDialogWindow({
+          scopeType,
+          projectId,
+          taskKey,
+          title,
+          scopeKey,
+          winKey,
+          viewMode: "terminal",
+          terminal: spawned.address,
+          agentKey: spawned.agentKey,
+          folder: spawned.folder || p.folder || "",
+          sessionId: spawned.sessionId,
+        });
+      } catch (err) {
+        this.dialogBusy = false;
+        this.error = String(err);
+        taskCx.notify();
+      }
+    });
+  }
+
+  switchDialogViewMode(viewMode) {
+    const p = props() || {};
+    const scopeType = String(p.scope_type || "project");
+    const projectId = String(p.project_id || "");
+    const taskKey = String(p.task_key || "");
+    const title = String(p.title || "");
+    const scopeKey = String(p.scope_key || this.dialogScopeKey(scopeType, projectId, taskKey));
+    const winKey = String(p.win_key || this.dialogWinKey(scopeKey));
+    const curTerm = String(p.terminal || "");
+    const liveObj = curTerm
+      ? (terminals() || []).find((t) => t.address === curTerm && t.state === "live")
+      : this.findDialogTerminal(scopeKey);
+    const liveTerm = liveObj?.address || "";
+    const sid = String(p.session_id || liveObj?.labels?.["autofixer.session"] || "");
+    this.openDialogWindow({
+      scopeType,
+      projectId,
+      taskKey,
+      title,
+      scopeKey,
+      winKey,
+      viewMode,
+      terminal: liveTerm,
+      agentKey: String(p.agent_key || this.selectedAgentKey || ""),
+      folder: String(p.folder || ""),
+      sessionId: sid,
+    });
+  }
+
+  async loadLimitsModal(cx, projectId) {
+    this.dialogBusy = true;
+    cx.notify();
+    try {
+      const p = await this.api(`/api/v1/projects/${encodeURIComponent(projectId)}`);
+      this.limitProject = p;
+      const b = p.budgets || {};
+      const initial = {
+        daily_cost_usd: String(b.daily_cost_usd ?? ""),
+        daily_tokens: String(b.daily_tokens ?? ""),
+        max_cost_usd_per_task: String(b.max_cost_usd_per_task ?? ""),
+        max_tokens_per_task: String(b.max_tokens_per_task ?? ""),
+        max_concurrency: String(p.max_concurrency ?? 1),
+      };
+      for (const f of LIMIT_FIELDS) {
+        const val = initial[f.key] || "";
+        this.limitValues[f.key] = val;
+        if (this.limitInputs[f.key]) this.limitInputs[f.key].set_value(val);
+      }
+      this.error = null;
+    } catch (err) {
+      this.error = String(err);
+    } finally {
+      this.dialogBusy = false;
+      cx.notify();
+    }
+  }
+
+  saveLimitsModal(cx, reset = false) {
+    const p = props() || {};
+    const projectId = String(p.project_id || "");
+    this.dialogBusy = true;
+    this.error = null;
+    this.dialogNotice = "";
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        let body;
+        if (reset) {
+          body = { reset: true };
+        } else {
+          body = {};
+          for (const f of LIMIT_FIELDS) {
+            const raw = String(this.limitValues[f.key] ?? "").trim();
+            if (!raw) continue;
+            const num = Number(raw);
+            if (!Number.isFinite(num)) throw new Error(`Некорректное число: ${f.label}`);
+            body[f.key] = num;
+          }
+        }
+        const res = await this.api(`/api/v1/projects/${encodeURIComponent(projectId)}/limits`, "POST", body);
+        this.limitProject = res.project || this.limitProject;
+        this.dialogNotice = reset ? "Лимиты сброшены к профилю" : "Лимиты сохранены";
+        if (reset && this.limitProject) {
+          await this.loadLimitsModal(taskCx, projectId);
+          this.dialogNotice = "Лимиты сброшены к профилю";
+        }
+      } catch (err) {
+        this.error = String(err);
+      } finally {
+        this.dialogBusy = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  async loadDialogMessages(cx) {
+    const p = props() || {};
+    const scopeType = String(p.scope_type || (this.dialogMode === "project" ? "project" : "task"));
+    const pid = String(p.project_id || "");
+    const tk = String(p.task_key || "");
+    const msgPath =
+      scopeType === "task"
+        ? `/api/v1/tasks/${encodeURIComponent(pid)}/${encodeURIComponent(tk)}/messages`
+        : `/api/v1/projects/${encodeURIComponent(pid)}/messages`;
+    const ctxPath =
+      scopeType === "task"
+        ? `/api/v1/tasks/${encodeURIComponent(pid)}/${encodeURIComponent(tk)}`
+        : `/api/v1/projects/${encodeURIComponent(pid)}`;
+    this.dialogBusy = true;
+    cx.notify();
+    try {
+      const [msgRes, ctxRes] = await Promise.all([this.api(msgPath), this.api(ctxPath)]);
+      this.dialogMessages = msgRes.messages || [];
+      this.dialogContext = ctxRes;
+      this.error = null;
+    } catch (err) {
+      this.error = String(err);
+    } finally {
+      this.dialogBusy = false;
+      cx.notify();
+    }
+  }
+
+  sendDialogMessage(cx, mode) {
+    const p = props() || {};
+    const scopeType = String(p.scope_type || (this.dialogMode === "project" ? "project" : "task"));
+    const pid = String(p.project_id || "");
+    const tk = String(p.task_key || "");
+    const text = String(this.msgText || "").trim();
+    if (!text || this.dialogBusy) return;
+    const path =
+      scopeType === "task"
+        ? `/api/v1/tasks/${encodeURIComponent(pid)}/${encodeURIComponent(tk)}/messages`
+        : `/api/v1/projects/${encodeURIComponent(pid)}/messages`;
+    const timeoutMs = mode === "chat" ? 55000 : 15000;
+    this.dialogBusy = true;
+    this.error = null;
+    this.dialogNotice = mode === "chat" ? "AI готовит ответ..." : "Отправка...";
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        const res = await this.api(path, "POST", { mode, text }, timeoutMs);
+        this.dialogMessages = res.messages || this.dialogMessages;
+        this.msgText = "";
+        if (this.msgInput) this.msgInput.set_value("");
+        this.dialogNotice =
+          mode === "note_and_requeue"
+            ? "Информация добавлена, задача возвращена в очередь"
+            : mode === "intake"
+              ? "Идея записана в проект"
+              : mode === "note"
+                ? "Сохранено"
+                : "";
+      } catch (err) {
+        this.error = String(err);
+        this.dialogNotice = "";
+      } finally {
+        this.dialogBusy = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  // --- Formatters ---
+
+  stripPrBlock(text) {
+    return String(text || "")
+      .replace(/\n?PR:\n(?:- [^\n]+\n?)*/g, "")
+      .trim();
+  }
+
+  formatTokens(n) {
+    const val = Number(n || 0);
+    if (val >= 1000000) return `${(val / 1000000).toFixed(1)}M`;
+    if (val >= 1000) return `${(val / 1000).toFixed(1)}k`;
+    return String(val);
+  }
+
+  formatRelTime(iso) {
+    if (!iso) return "";
+    const ts = Date.parse(iso);
+    if (Number.isNaN(ts)) return String(iso).slice(11, 16);
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return `${diffSec}с`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}м`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}ч`;
+    return `${Math.floor(diffSec / 86400)}д`;
+  }
+
+  bucketColor(t, bucket) {
+    if (bucket === "active") return t.working;
+    if (bucket === "queued") return t.muted;
+    if (bucket === "attention") return t.accent || t.working;
+    if (bucket === "problem") return t.blocked;
+    if (bucket === "done") return t.done;
+    return t.foreground;
+  }
+
+  statusColor(t, status, group = "") {
     const s = String(status || "").toLowerCase();
-    if (["running", "working", "in_progress", "queued", "pending"].includes(s)) return t.working;
-    if (["failed", "error", "rejected", "cancelled", "timed_out", "blocked"].includes(s)) return t.blocked;
-    if (["completed", "published", "succeeded", "done", "merged", "ok"].includes(s)) return t.done;
+    if (s === "held") return t.dim;
+    if (group) return this.bucketColor(t, group);
+    if (["running", "working", "in_progress"].includes(s)) return t.working;
+    if (["queued", "pending"].includes(s)) return t.muted;
+    if (["awaiting_approval", "published", "in_review"].includes(s)) return t.accent || t.working;
+    if (["failed", "error", "rejected", "cancelled", "timed_out", "blocked", "budget_exhausted", "needs_info", "needs_human", "paused"].includes(s)) {
+      return t.blocked;
+    }
+    if (["completed", "succeeded", "done", "merged", "approved", "already_done", "closed_externally", "ok", "confirmed"].includes(s)) return t.done;
     return t.muted;
   }
 
-  render(cx) {
-    const t = theme();
-    const paused = Boolean(this.status?.budgets?.global_paused);
-    const cost = Number(this.status?.budgets?.global_daily_cost_usd ?? 0).toFixed(3);
-    const projects = this.status?.projects || [];
+  statusBadgeText(task) {
+    const eff = task.effective_status || task.status || "";
+    if (eff === "running" && task.current_stage) return `в работе: ${task.current_stage}`;
+    if (eff === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length) {
+      return task.blocked_by[0].badge || `ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`;
+    }
+    if (task.pending_approval) return "аппрув";
+    return STATUS_LABELS[eff] || eff || "-";
+  }
 
-    const btn = (id, label, onClick, danger = false) =>
-      div()
+  serviceColor(t, status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "ok") return t.done;
+    if (s === "auth_error" || s === "unreachable" || s === "error") return t.blocked;
+    return t.dim;
+  }
+
+  serviceStatusLabel(status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "ok") return "OK";
+    if (s === "auth_error") return "Auth";
+    if (s === "unreachable") return "Недоступен";
+    if (s === "error") return "Ошибка";
+    return "...";
+  }
+
+  serviceTooltip(svc) {
+    const lbl = this.serviceStatusLabel(svc.status);
+    const parts = [`${svc.name} (${svc.kind}): ${lbl}`];
+    if (svc.detail) parts.push(svc.detail);
+    if (svc.latency_ms) parts.push(`${svc.latency_ms}ms`);
+    if (svc.checked_at) parts.push(`${this.formatRelTime(svc.checked_at)} назад`);
+    return parts.join(" · ");
+  }
+
+  renderServicePill(t, id, svc, onClick = null) {
+    const col = this.serviceColor(t, svc.status);
+    const bad = ["auth_error", "unreachable", "error"].includes(String(svc.status || ""));
+    const tip = `${this.serviceTooltip(svc)}${onClick ? "\nКлик — перепроверить" : ""}`;
+    const el = h_flex()
+      .id(id)
+      .flex_none()
+      .items_center()
+      .gap(4)
+      .px(6)
+      .py(1)
+      .rounded(4)
+      .bg(t.raised)
+      .border_1()
+      .border_color(bad ? t.blocked : t.border)
+      .text_size(9.5)
+      .font_medium()
+      .text_color(bad ? t.blocked : t.muted)
+      .tooltip(tip)
+      .child(div().size(6).rounded_full().flex_none().bg(col))
+      .child(svc.name)
+      .when(bad, (b) => b.child(div().text_size(9).text_color(t.blocked).child(`(${this.serviceStatusLabel(svc.status)})`)));
+    if (onClick) {
+      return el
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .cursor_pointer()
+        .on_mouse_down("left", (_ev, downCx) => downCx.stop_propagation())
+        .on_click((ev, clickCx) => {
+          clickCx.stop_propagation();
+          onClick(ev, clickCx);
+        });
+    }
+    return el;
+  }
+
+  renderBtn(t, id, label, onClick, opts = {}) {
+    const danger = Boolean(opts.danger);
+    const active = Boolean(opts.active);
+    const compact = Boolean(opts.compact);
+    const btn = div()
+      .id(id)
+      .flex_none()
+      .px(compact ? 7 : 9)
+      .py(compact ? 2 : 4)
+      .rounded(compact ? 5 : 6)
+      .bg(danger ? t.blocked : active ? t.selected : t.raised)
+      .border_1()
+      .border_color(danger ? t.blocked : active ? t.accent || t.foreground : t.border)
+      .text_size(compact ? 10.5 : 11.5)
+      .font_medium()
+      .text_color(t.foreground)
+      .hover((s) => s.bg(danger ? t.blocked : t.hover))
+      .cursor_pointer()
+      .on_mouse_down("left", (_ev, downCx) => {
+        if (opts.stopProp) downCx.stop_propagation();
+      })
+      .on_click((ev, clickCx) => {
+        if (opts.stopProp) clickCx.stop_propagation();
+        onClick(ev, clickCx);
+      })
+      .child(label);
+    return opts.tooltip ? btn.tooltip(opts.tooltip) : btn;
+  }
+
+  renderChip(t, id, label, active, onClick, accentColor = null, opts = {}) {
+    const chip = div()
+      .id(id)
+      .flex_none()
+      .px(7)
+      .py(2)
+      .rounded(5)
+      .bg(active ? t.selected : t.raised)
+      .border_1()
+      .border_color(active ? accentColor || t.accent || t.foreground : t.border)
+      .text_size(10.5)
+      .font_medium()
+      .text_color(active ? accentColor || t.foreground : accentColor || t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .cursor_pointer()
+      .on_mouse_down("left", (_ev, downCx) => {
+        if (opts.stopProp) downCx.stop_propagation();
+      })
+      .on_click((ev, clickCx) => {
+        if (opts.stopProp) clickCx.stop_propagation();
+        onClick(ev, clickCx);
+      })
+      .child(label);
+    return opts.tooltip ? chip.tooltip(opts.tooltip) : chip;
+  }
+
+  // --- Modal Renderers ---
+
+  renderLimitsModal(t) {
+    const p = props() || {};
+    const pid = String(p.project_id || "");
+    const defs = this.limitProject?.default_budgets || {};
+    return v_flex()
+      .id("af-limits-modal")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeOverlay(p.overlay);
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .min_h(0)
+      .p(16)
+      .gap(10)
+      .bg(t.popover || t.background)
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(8)
+          .child(div().flex_1().text_size(14).font_semibold().truncate().child(`Лимиты: ${pid}`))
+          .child(div().text_size(10.5).text_color(t.dim).child("Esc"))
+      )
+      .when(Boolean(this.error), (el) =>
+        el.child(div().p(7).rounded(6).bg(t.raised).border_1().border_color(t.blocked).text_size(11).text_color(t.blocked).whitespace_normal().child(this.error))
+      )
+      .when(Boolean(this.dialogNotice), (el) =>
+        el.child(div().p(7).rounded(6).bg(t.raised).border_1().border_color(t.done).text_size(11).text_color(t.done).child(this.dialogNotice))
+      )
+      .child(
+        v_flex()
+          .id("af-limits-scroll")
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .gap(8)
+          .overflow_y_scrollbar()
+          .mode("hover")
+          .children(
+            LIMIT_FIELDS.map((f) => {
+              const defVal = defs[f.key];
+              return v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(3)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .child(div().flex_1().text_size(11).text_color(t.muted).child(f.label))
+                    .when(defVal !== undefined, (el) =>
+                      el.child(div().text_size(10).text_color(t.dim).child(`профиль: ${defVal}`))
+                    )
+                )
+                .child(
+                  Input.new(this.limitInputs[f.key])
+                    .h(32)
+                    .px(9)
+                    .rounded(6)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.background)
+                    .text_size(12)
+                    .text_color(t.foreground)
+                );
+            })
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .pt(4)
+          .gap(6)
+          .items_center()
+          .child(
+            this.renderBtn(t, "af-lim-reset", "Сбросить", (_ev, cx) => this.saveLimitsModal(cx, true), {
+              compact: true,
+              tooltip: "Сбросить переопределённые лимиты обратно к значениям из профиля",
+            })
+          )
+          .child(div().flex_1())
+          .child(
+            this.renderBtn(t, "af-lim-close", "Закрыть", () => closeOverlay(p.overlay), {
+              compact: true,
+              tooltip: "Закрыть окно без сохранения изменений",
+            })
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-lim-save",
+              this.dialogBusy ? "..." : "Сохранить",
+              (_ev, cx) => this.saveLimitsModal(cx, false),
+              { active: true, compact: true, tooltip: "Применить новые лимиты бюджета и параллельности для проекта" }
+            )
+          )
+      );
+  }
+
+  renderTermHeader(t) {
+    const p = props() || {};
+    const scopeType = String(p.scope_type || "project");
+    const isTask = scopeType === "task";
+    const pid = String(p.project_id || "");
+    const tk = String(p.task_key || "");
+    const scopeKey = String(p.scope_key || this.dialogScopeKey(scopeType, pid, tk));
+    const viewMode = String(p.view_mode || "terminal");
+    const curTerminal = String(p.terminal || "");
+    const curAgentKey = String(p.agent_key || this.selectedAgentKey || "");
+    const folder = String(p.folder || "");
+
+    const liveTerm = curTerminal ? (terminals() || []).find((k) => k.address === curTerminal) : null;
+    const agentState = curTerminal
+      ? agents().find((a) => a.address === curTerminal)?.status ?? liveTerm?.status ?? null
+      : null;
+    const glyph = agentState === "working" ? SPIN[0] : agentState === "idle" ? "○" : agentState ? "●" : "·";
+    const titleMain = isTask ? `${pid} / ${tk}` : `Проект: ${pid}`;
+    const titleSub = p.title ? String(p.title) : folder;
+
+    const liveByAgent = new Set(
+      (terminals() || [])
+        .filter((k) => k && k.state === "live" && k.labels?.["autofixer.dialog"] === scopeKey)
+        .map((k) => String(k.labels?.["autofixer.agent"] || ""))
+    );
+
+    const agentChoices = [
+      ...this.installedAgents.slice(0, 6),
+      { key: "shell", name: "Shell" },
+    ];
+    const activeAgentObj =
+      agentChoices.find((a) => a.key === curAgentKey) || agentChoices[0] || { key: "shell", name: "Shell" };
+
+    return v_flex()
+      .id("af-term-header")
+      .size_full()
+      .px(10)
+      .py(6)
+      .gap(5)
+      .justify_center()
+      .bg(t.surface || t.raised)
+      .text_color(t.foreground)
+      // Row 1: draggable title bar + terminal/window actions
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .items_center()
+          .gap(7)
+          .child(
+            div()
+              .w(12)
+              .flex_none()
+              .text_size(11.5)
+              .text_color(t[agentState] ?? t.dim)
+              .when(agentState === "working", (el) => el.frames(SPIN, 90))
+              .child(glyph)
+          )
+          .child(div().flex_none().text_size(12.5).font_semibold().child(titleMain))
+          .when(Boolean(titleSub), (el) =>
+            el.child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(11)
+                .text_color(t.dim)
+                .tooltip(folder ? `${titleSub}\n${folder}` : titleSub)
+                .child(titleSub)
+            )
+          )
+          .when(!titleSub, (el) => el.child(div().flex_1().min_w(0)))
+          .when(Boolean(this.sessionStats && (this.sessionStats.total_tokens > 0 || this.sessionStats.cost_usd > 0)), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .px(6)
+                .py(1)
+                .rounded(4)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.border)
+                .text_size(10)
+                .text_color(t.muted)
+                .tooltip("Расход этой интерактивной сессии (записывается в задачу и вкладку «Расходы»)")
+                .child(
+                  `$${Number(this.sessionStats.cost_usd || 0).toFixed(3)} · ${this.formatTokens(this.sessionStats.total_tokens)} tok`
+                )
+            )
+          )
+          .when(Boolean(this.dialogBusy), (el) =>
+            el.child(div().flex_none().text_size(10.5).text_color(t.working).child("запуск..."))
+          )
+          .when(Boolean(this.error), (el) =>
+            el.child(
+              div()
+                .max_w(200)
+                .truncate()
+                .text_size(10)
+                .text_color(t.blocked)
+                .tooltip(this.error)
+                .child(this.error)
+            )
+          )
+          .when(Boolean(curTerminal && liveTerm?.state === "live"), (el) =>
+            el
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-th-keep",
+                  "В таб ↗",
+                  () => {
+                    run("terminal.keep", { terminal: curTerminal });
+                    closeOverlay(p.overlay);
+                  },
+                  { compact: true, stopProp: true, tooltip: "Вынести этот терминал в обычную вкладку активного Space" }
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-th-restart",
+                  "↻",
+                  (_ev, clickCx) => this.switchDialogAgent(clickCx, activeAgentObj, true),
+                  { compact: true, stopProp: true, tooltip: "Перезапустить агента с чистого листа и свежим контекстом" }
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-th-kill",
+                  "Стоп",
+                  () => {
+                    if (p.session_id) {
+                      this.api(`/api/v1/dialog-sessions/${encodeURIComponent(String(p.session_id))}/close`, "POST", {}).catch(() => {});
+                    }
+                    run("terminal.kill", { terminal: curTerminal });
+                    closeOverlay(p.overlay);
+                  },
+                  { danger: true, compact: true, stopProp: true, tooltip: "Завершить процесс агента и закрыть окно" }
+                )
+              )
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-th-close",
+              "✕",
+              () => {
+                if (p.session_id) {
+                  this.api(`/api/v1/dialog-sessions/${encodeURIComponent(String(p.session_id))}/sync`, "POST", {}).catch(() => {});
+                }
+                closeOverlay(p.overlay);
+              },
+              {
+                compact: true,
+                stopProp: true,
+                tooltip: "Свернуть окно (агент продолжит работу в фоне; вернётесь через «Диалог»)",
+              }
+            )
+          )
+      )
+      // Row 2: top agent selector + Notes/Tracker tab switch
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .items_center()
+          .gap(5)
+          .child(div().flex_none().text_size(10.5).font_medium().text_color(t.dim).child("Агент:"))
+          .children(
+            agentChoices.map((a) => {
+              const isSelected = viewMode === "terminal" && curAgentKey === a.key;
+              const isAlive = liveByAgent.has(a.key);
+              const lbl = isAlive ? `● ${a.name || a.key}` : a.name || a.key;
+              const tip = isAlive
+                ? `Переключиться на уже запущенную сессию ${a.name || a.key}`
+                : a.key === "shell"
+                  ? "Открыть интерактивный shell в рабочем каталоге проекта"
+                  : `Запустить агента ${a.name || a.key} в контексте этого ${isTask ? "задания" : "проекта"}`;
+              return this.renderChip(
+                t,
+                `af-top-ag-${a.key}`,
+                lbl,
+                isSelected,
+                (_ev, clickCx) => this.switchDialogAgent(clickCx, a, false),
+                isAlive ? t.done : null,
+                { stopProp: true, tooltip: tip }
+              );
+            })
+          )
+          .child(div().flex_1().min_w(0))
+          .child(
+            this.renderChip(
+              t,
+              "af-top-notes",
+              isTask ? "Заметки / Трекер" : "Заметки / Идеи",
+              viewMode === "notes",
+              () => this.switchDialogViewMode(viewMode === "notes" ? "terminal" : "notes"),
+              t.accent || t.working,
+              {
+                stopProp: true,
+                tooltip: isTask
+                  ? "Переключиться на заметки задачи, отправку уточнений в трекер и быстрый AI-чат"
+                  : "Переключиться на заметки проекта, отправку идей и быстрый AI-чат",
+              }
+            )
+          )
+      );
+  }
+
+  renderDialogModal(t) {
+    const p = props() || {};
+    const scopeType = String(p.scope_type || (this.dialogMode === "project" ? "project" : "task"));
+    const isTask = scopeType === "task";
+    const modeLabels = { chat: "AI-чат", note: "инфо", note_and_requeue: "инфо + в работу", intake: "идея" };
+
+    return v_flex()
+      .id("af-dialog-modal")
+      .track_focus(this.handle)
+      .size_full()
+      .min_h(0)
+      .p(12)
+      .gap(8)
+      .bg(t.popover || t.background)
+      .text_color(t.foreground)
+      .when(Boolean(this.error), (el) =>
+        el.child(div().p(7).rounded(6).bg(t.raised).border_1().border_color(t.blocked).text_size(11).text_color(t.blocked).whitespace_normal().child(this.error))
+      )
+      .when(Boolean(this.dialogNotice), (el) =>
+        el.child(div().p(6).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.done).child(this.dialogNotice))
+      )
+      .child(
+        v_flex()
+          .id("af-dlg-thread")
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .gap(6)
+          .p(8)
+          .rounded(6)
+          .bg(t.background)
+          .border_1()
+          .border_color(t.border)
+          .overflow_y_scrollbar()
+          .mode("hover")
+          .when(this.dialogMessages.length === 0, (el) =>
+            el.child(
+              div()
+                .p(8)
+                .text_size(11)
+                .text_color(t.dim)
+                .whitespace_normal()
+                .child(
+                  isTask
+                    ? "Заметок пока нет. Напишите уточнение для задачи (отправится в трекер / вернёт в очередь) или задайте быстрый вопрос AI."
+                    : "Заметок пока нет. Оставьте заметку по проекту, отправьте идею или задайте быстрый вопрос AI."
+                )
+            )
+          )
+          .children(
+            this.dialogMessages.map((m) => {
+              const isAi = m.role === "assistant";
+              return v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(3)
+                .p(8)
+                .rounded(6)
+                .bg(t.raised)
+                .border_1()
+                .border_color(isAi ? t.accent || t.border : t.border)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(6)
+                    .child(
+                      div()
+                        .text_size(10.5)
+                        .font_semibold()
+                        .text_color(isAi ? t.accent || t.done : t.foreground)
+                        .child(isAi ? "AI" : "Оператор")
+                    )
+                    .child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.background)
+                        .text_size(9.5)
+                        .text_color(t.dim)
+                        .child(modeLabels[m.mode] || m.mode || "note")
+                    )
+                    .when(Boolean(m.synced_to_tracker), (el) =>
+                      el.child(div().text_size(9.5).text_color(t.done).child("✓ в трекере"))
+                    )
+                    .child(div().flex_1())
+                    .child(div().text_size(9.5).text_color(t.dim).child((m.created_at || "").slice(11, 19)))
+                )
+                .child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .whitespace_normal()
+                    .text_size(11.5)
+                    .text_color(t.foreground)
+                    .child(m.content || "")
+                );
+            })
+          )
+      )
+      .child(
+        Textarea.new(this.msgInput)
+          .w_full()
+          .min_h(72)
+          .px(10)
+          .py(6)
+          .rounded(7)
+          .border_1()
+          .border_color(t.accent || t.border)
+          .bg(t.background)
+          .text_size(12)
+          .text_color(t.foreground)
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .flex_wrap()
+          .gap(6)
+          .items_center()
+          .child(div().flex_none().text_size(10).text_color(t.dim).child("Enter — перенос строки"))
+          .child(div().flex_1().min_w(0))
+          .child(
+            this.renderBtn(
+              t,
+              "af-dlg-chat",
+              this.dialogBusy ? "..." : "Спросить AI",
+              (_ev, cx) => this.sendDialogMessage(cx, "chat"),
+              { compact: true, tooltip: "Задать быстрый read-only вопрос LLM по контексту (расход запишется в бюджет)" }
+            )
+          )
+          .when(isTask, (el) =>
+            el
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-dlg-note",
+                  "Добавить инфо",
+                  (_ev, cx) => this.sendDialogMessage(cx, "note"),
+                  { compact: true, tooltip: "Сохранить уточнение в Autofixer и отправить комментарием в трекер" }
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-dlg-requeue",
+                  "Инфо + в работу",
+                  (_ev, cx) => this.sendDialogMessage(cx, "note_and_requeue"),
+                  { active: true, compact: true, tooltip: "Сохранить уточнение, снять карантин и вернуть задачу в TODO для повторного запуска" }
+                )
+              )
+          )
+          .when(!isTask, (el) =>
+            el
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-dlg-pnote",
+                  "Заметка",
+                  (_ev, cx) => this.sendDialogMessage(cx, "note"),
+                  { compact: true, tooltip: "Сохранить заметку в историю диалога проекта" }
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-dlg-pintake",
+                  "В идеи проекта",
+                  (_ev, cx) => this.sendDialogMessage(cx, "intake"),
+                  { active: true, compact: true, tooltip: "Отправить текст в входящие идеи (intake) для этого проекта" }
+                )
+              )
+          )
+      );
+  }
+
+  // --- Main Panel Header & Tabs ---
+
+  renderHeader(t) {
+    const budgets = this.status?.budgets || {};
+    const paused = Boolean(budgets.global_paused);
+    const cost = Number(budgets.global_daily_cost_usd ?? 0).toFixed(2);
+    const limitCost = Number(budgets.global_limits?.daily_cost_usd ?? 0).toFixed(0);
+    const activeSlots = Number(budgets.active_global ?? 0);
+    const maxSlots = Number(budgets.global_limits?.max_concurrency ?? 0);
+    const costText = limitCost > 0 ? `$${cost}/$${limitCost}` : `$${cost}`;
+    const slotsText = maxSlots > 0 ? `${activeSlots}/${maxSlots}` : `${activeSlots}`;
+    const attentionCount = Number(this.statusCounts?.attention ?? 0);
+    const pausedProjects = this.projects.filter((p) => p.paused).length;
+
+    const tabBtn = (id, label, countText, isActive, badgeDotColor, onClick) =>
+      h_flex()
         .id(id)
-        .flex_none()
-        .px(9)
-        .py(4)
+        .flex_1()
+        .min_w(0)
+        .justify_center()
+        .items_center()
+        .gap(4)
+        .py(5)
+        .px(4)
         .rounded(6)
-        .bg(danger ? t.blocked : t.raised)
+        .bg(isActive ? t.selected : t.raised)
         .border_1()
-        .border_color(danger ? t.blocked : t.border)
-        .text_size(11.5)
+        .border_color(isActive ? t.accent || t.foreground : t.border)
+        .text_size(11)
         .font_medium()
-        .text_color(t.foreground)
-        .hover((s) => s.bg(danger ? t.blocked : t.hover))
+        .text_color(isActive ? t.foreground : t.muted)
+        .hover((s) => s.bg(isActive ? t.selected : t.hover).text_color(t.foreground))
         .cursor_pointer()
         .on_click(onClick)
+        .when(Boolean(badgeDotColor), (el) => el.child(div().size(6).rounded_full().flex_none().bg(badgeDotColor)))
+        .child(div().truncate().child(label))
+        .when(Boolean(countText !== ""), (el) =>
+          el.child(div().flex_none().text_size(10).text_color(t.dim).child(String(countText)))
+        );
+
+    return v_flex()
+      .flex_none()
+      .w_full()
+      .min_w(0)
+      .gap(7)
+      .px(10)
+      .pt(10)
+      .pb(8)
+      .border_b_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .items_center()
+          .gap(6)
+          .child(div().size(8).rounded_full().flex_none().bg(paused ? t.blocked : t.done))
+          .child(div().min_w(0).truncate().text_size(13).font_semibold().child("Autofixer"))
+          .child(
+            div()
+              .flex_none()
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .bg(t.raised)
+              .border_1()
+              .border_color(paused ? t.blocked : t.border)
+              .text_size(9.5)
+              .font_medium()
+              .text_color(paused ? t.blocked : t.done)
+              .child(paused ? "PAUSED" : "ACTIVE")
+          )
+          .child(div().flex_1().min_w(0))
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).tooltip("Активные слоты").child(slotsText))
+          .child(div().flex_none().text_size(11).text_color(t.muted).tooltip("Расход за день / лимит").child(costText))
+      )
+      .when(Array.isArray(this.status?.services) && this.status.services.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .flex_wrap()
+            .items_center()
+            .gap(4)
+            .children(
+              (this.status.services || []).map((svc, idx) =>
+                this.renderServicePill(t, `af-top-svc-${idx}`, svc, (_ev, clickCx) =>
+                  this.triggerAction(clickCx, "/api/v1/services/check", {})
+                )
+              )
+            )
+        )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .gap(6)
+          .items_center()
+          .child(
+            this.renderBtn(t, "af-refresh", this.loading ? "..." : "Refresh", (_ev, clickCx) => {
+              this._actionTask = clickCx.spawn(async (taskCx) => {
+                await this.refresh(taskCx);
+              });
+            }, { compact: true, tooltip: "Обновить данные панели из Control API" })
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-poll",
+              "Poll",
+              (_ev, clickCx) => this.triggerAction(clickCx, "/api/v1/control/poll"),
+              { compact: true, tooltip: "Немедленно опросить трекеры всех проектов и обновить статусы задач" }
+            )
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-intake-toggle",
+              this.intakeOpen ? "✕ Тикет" : "+ Тикет",
+              (_ev, clickCx) => {
+                this.intakeOpen = !this.intakeOpen;
+                this.error = null;
+                if (this.intakeOpen && this.intakeInput) {
+                  this.intakeInput.focus();
+                }
+                clickCx.notify();
+              },
+              {
+                compact: true,
+                primary: this.intakeOpen,
+                tooltip: "Создать тикет или идею — анализатор сам определит проект и тип",
+              }
+            )
+          )
+          .child(div().flex_1().min_w(0))
+          .child(
+            this.renderBtn(
+              t,
+              "af-toggle-pause",
+              paused ? "Resume" : "Pause",
+              (_ev, clickCx) =>
+                this.triggerAction(
+                  clickCx,
+                  paused ? "/api/v1/control/resume" : "/api/v1/control/pause",
+                  { reason: "herdr" }
+                ),
+              {
+                danger: !paused,
+                compact: true,
+                tooltip: paused
+                  ? "Возобновить глобальный запуск задач Autofixer"
+                  : "Поставить весь Autofixer на глобальную паузу",
+              }
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .gap(5)
+          .child(
+            tabBtn(
+              "af-tab-tasks",
+              "Задачи",
+              this.statusCounts.all ?? this.tasks.length,
+              this.activeTab === "tasks",
+              attentionCount > 0 ? t.accent || t.working : null,
+              (_ev, clickCx) => {
+                this.activeTab = "tasks";
+                this.selectedProjectId = null;
+                this.intakeOpen = false;
+                clickCx.notify();
+              }
+            )
+          )
+          .child(
+            tabBtn(
+              "af-tab-projects",
+              "Проекты",
+              this.projects.length,
+              this.activeTab === "projects",
+              pausedProjects > 0 ? t.blocked : null,
+              (_ev, clickCx) => {
+                this.activeTab = "projects";
+                this.selectedTaskRef = null;
+                this.intakeOpen = false;
+                clickCx.notify();
+              }
+            )
+          )
+          .child(
+            tabBtn(
+              "af-tab-costs",
+              "Расходы",
+              `$${cost}`,
+              this.activeTab === "costs",
+              null,
+              (_ev, clickCx) => {
+                this.activeTab = "costs";
+                this.selectedTaskRef = null;
+                this.selectedProjectId = null;
+                this.intakeOpen = false;
+                this.reloadCosts(clickCx);
+                clickCx.notify();
+              }
+            )
+          )
+      );
+  }
+
+  renderTasksFilterBar(t) {
+    const counts = this.statusCounts || { all: 0, active: 0, queued: 0, attention: 0, problem: 0, done: 0 };
+
+    return v_flex()
+      .flex_none()
+      .w_full()
+      .min_w(0)
+      .px(10)
+      .py(7)
+      .gap(6)
+      .border_b_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .flex_wrap()
+          .gap(4)
+          .children(
+            STATUS_BUCKETS.map((b) => {
+              const count = Number(counts[b.id] ?? 0);
+              const isSelected = this.filterStatusGroup === b.id;
+              const col = b.id === "all" ? null : this.bucketColor(t, b.id);
+              return this.renderChip(
+                t,
+                `af-st-${b.id}`,
+                `${b.label} ${count}`,
+                isSelected,
+                (_ev, clickCx) => {
+                  this.filterStatusGroup = b.id;
+                  this.reloadTasks(clickCx);
+                },
+                count > 0 ? col : null
+              );
+            })
+          )
+          .when(this.archivedDoneCount > 0 || this.includeArchived, (el) =>
+            el.child(
+              this.renderChip(
+                t,
+                "af-toggle-archived",
+                `Архив ${this.archivedDoneCount}`,
+                this.includeArchived,
+                (_ev, clickCx) => {
+                  this.includeArchived = !this.includeArchived;
+                  this.reloadTasks(clickCx);
+                },
+                null
+              )
+            )
+          )
+      )
+      .when(this.projects.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .flex_wrap()
+            .items_center()
+            .gap(4)
+            .child(
+              this.renderChip(t, "af-proj-all", "Все проекты", !this.filterProject, (_ev, clickCx) => {
+                this.filterProject = "";
+                this.reloadTasks(clickCx);
+              })
+            )
+            .children(
+              this.projects.map((p) =>
+                this.renderChip(t, `af-proj-${p.id}`, p.id, this.filterProject === p.id, (_ev, clickCx) => {
+                  this.filterProject = this.filterProject === p.id ? "" : p.id;
+                  this.reloadTasks(clickCx);
+                })
+              )
+            )
+        )
+      )
+      .when(Boolean(this.searchInput), (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .items_center()
+            .gap(4)
+            .child(
+              Input.new(this.searchInput)
+                .flex_1()
+                .min_w(0)
+                .h(28)
+                .px(8)
+                .rounded(5)
+                .border_1()
+                .border_color(this.filterQuery.trim() ? t.accent || t.foreground : t.border)
+                .bg(t.background)
+                .text_size(11.5)
+                .text_color(t.foreground)
+            )
+            .when(Boolean(this.filterQuery.trim()), (row) =>
+              row.child(
+                this.renderBtn(
+                  t,
+                  "af-search-clear",
+                  "✕",
+                  (_ev, clickCx) => {
+                    this._searchSeq++;
+                    this.filterQuery = "";
+                    if (this.searchInput) this.searchInput.set_value("");
+                    this.reloadTasks(clickCx);
+                  },
+                  { compact: true, tooltip: "Очистить поиск" }
+                )
+              )
+            )
+        )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .flex_wrap()
+          .items_center()
+          .gap(4)
+          .child(div().flex_none().text_size(10).text_color(t.dim).child("Сорт:"))
+          .children(
+            SORT_OPTIONS.map((opt) =>
+              this.renderChip(t, `af-sort-${opt.id}`, opt.label, this.sortBy === opt.id, (_ev, clickCx) => {
+                this.sortBy = opt.id;
+                this.reloadTasks(clickCx);
+              })
+            )
+          )
+      );
+  }
+
+  renderTasksFeed(t) {
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      .when(this.tasks.length === 0, (el) =>
+        el.child(
+          div()
+            .w_full()
+            .px(8)
+            .py(12)
+            .rounded(6)
+            .bg(t.raised)
+            .text_size(11)
+            .text_color(t.dim)
+            .child("Нет задач по текущему фильтру")
+        )
+      )
+      .children(
+        this.tasks.map((task) => {
+          const effStatus = task.effective_status || task.status;
+          const isHeld = Boolean(task.held) || effStatus === "held";
+          const col = this.statusColor(t, effStatus, task.status_group);
+          const badge = this.statusBadgeText(task);
+          const totalCost = `$${Number(task.total_cost_usd || 0).toFixed(2)}`;
+          const showCost = Number(task.attempts_count || 0) > 0 || Number(task.total_cost_usd || 0) > 0;
+          const rel = this.formatRelTime(task.updated_at);
+          const attemptsStr =
+            task.attempts_count > 1
+              ? `v${task.task_version} · ×${task.attempts_count}`
+              : task.attempts_count > 0
+                ? `v${task.task_version}`
+                : "ожидает";
+          const boardSrc = this.formatBoardLabel(task);
+          const boardNote = task.board_status
+            ? boardSrc
+              ? `${boardSrc}: ${task.board_status}`
+              : `доска: ${task.board_status}`
+            : boardSrc;
+          const lastNote =
+            task.last_run_status && task.last_run_status !== effStatus
+              ? `посл.: ${STATUS_LABELS[task.last_run_status] || task.last_run_status}`
+              : "";
+          const metaLine = [task.project_id, task.work_type, attemptsStr, boardNote, lastNote, rel].filter(Boolean).join(" · ");
+          const prCount = task.pr_urls ? Object.keys(task.pr_urls).length : 0;
+          const msgCount = Number(task.messages_count || 0);
+          const qPos = task.queue_position;
+          const qPrio = Number(task.queue_priority || 0);
+          const prioArrow = qPrio > 0 ? "▲" : qPrio < 0 ? "▼" : "";
+          const qPosLabel = qPos !== null && qPos !== undefined ? `#${qPos}${prioArrow}` : "";
+          const qPosTip =
+            qPos !== null && qPos !== undefined
+              ? `Позиция в очереди: #${qPos}${qPrio ? ` (приоритет ${qPrio > 0 ? "+" : ""}${qPrio})` : ""}`
+              : "";
+          const canQueueCtrl = task.status_group === "queued" || isHeld;
+          const previewRaw = task.pending_approval
+            ? `Аппрув (${task.pending_approval.kind}): ${task.pending_approval.human_summary || ""}`
+            : isHeld && task.hold_reason
+              ? `Не брать: ${task.hold_reason}`
+              : this.stripPrBlock(task.human_summary || "");
+          const preview = previewRaw.replace(/\s+/g, " ").trim();
+          const cardId = `af-task-${task.project_id}-${task.task_key}`;
+
+          return v_flex()
+            .id(cardId)
+            .w_full()
+            .min_w(0)
+            .gap(3)
+            .px(8)
+            .py(7)
+            .rounded(6)
+            .bg(t.raised)
+            .border_1()
+            .border_color(task.pending_approval ? t.accent || t.working : t.border)
+            .hover((s) => s.bg(t.hover))
+            .cursor_pointer()
+            .on_click((_ev, clickCx) => this.openTaskDetail(clickCx, task.project_id, task.task_key))
+            .child(
+              h_flex()
+                .w_full()
+                .min_w(0)
+                .items_center()
+                .gap(5)
+                .child(div().size(7).rounded_full().flex_none().bg(col))
+                .when(Boolean(qPosLabel), (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .px(4)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(qPrio > 0 ? t.accent || t.working : t.border)
+                      .text_size(9.5)
+                      .font_semibold()
+                      .text_color(qPrio > 0 ? t.accent || t.working : t.muted)
+                      .tooltip(qPosTip)
+                      .child(qPosLabel)
+                  )
+                )
+                .child(div().flex_none().text_size(12).font_semibold().text_color(isHeld ? t.muted : t.foreground).child(task.task_key))
+                .child(
+                  div()
+                    .min_w(0)
+                    .truncate()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.background)
+                    .text_size(10)
+                    .font_medium()
+                    .text_color(col)
+                    .child(badge)
+                )
+                .child(div().flex_1().min_w(0))
+                .when(msgCount > 0, (el) =>
+                  el.child(div().flex_none().text_size(9.5).text_color(t.muted).child(`💬${msgCount}`))
+                )
+                .when(prCount > 0, (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .px(4)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .text_size(9.5)
+                      .text_color(t.accent || t.done)
+                      .child(`PR:${prCount}`)
+                  )
+                )
+                .when(showCost, (el) =>
+                  el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(totalCost))
+                )
+            )
+            .when(Boolean(task.task_title), (el) =>
+              el.child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .pl(13)
+                  .truncate()
+                  .text_size(11.5)
+                  .text_color(isHeld ? t.muted : t.foreground)
+                  .tooltip(task.task_title)
+                  .child(task.task_title)
+              )
+            )
+            .child(div().w_full().min_w(0).pl(13).truncate().text_size(10).text_color(t.dim).tooltip(metaLine).child(metaLine))
+            .when(Boolean(preview && preview !== "В работе"), (el) =>
+              el.child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .pl(13)
+                  .truncate()
+                  .text_size(10.5)
+                  .text_color(task.pending_approval ? t.accent || t.working : t.muted)
+                  .tooltip(preview)
+                  .child(preview)
+              )
+            )
+            .when(canQueueCtrl, (el) =>
+              el.child(
+                h_flex()
+                  .w_full()
+                  .min_w(0)
+                  .pl(13)
+                  .pt(2)
+                  .flex_wrap()
+                  .items_center()
+                  .gap(4)
+                  .when(!isHeld, (row) =>
+                    row
+                      .child(
+                        this.renderBtn(
+                          t,
+                          `${cardId}-qtop`,
+                          "⤒",
+                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "top" }),
+                          { compact: true, stopProp: true, tooltip: "Поднять в начало очереди" }
+                        )
+                      )
+                      .child(
+                        this.renderBtn(
+                          t,
+                          `${cardId}-qup`,
+                          "↑",
+                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "up" }),
+                          { compact: true, stopProp: true, tooltip: "Подвинуть на позицию выше в очереди" }
+                        )
+                      )
+                      .child(
+                        this.renderBtn(
+                          t,
+                          `${cardId}-qdown`,
+                          "↓",
+                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "down" }),
+                          { compact: true, stopProp: true, tooltip: "Опустить на позицию ниже в очереди" }
+                        )
+                      )
+                      .child(
+                        this.renderBtn(
+                          t,
+                          `${cardId}-qhold`,
+                          "⏸ Не брать",
+                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "hold" }),
+                          { compact: true, stopProp: true, tooltip: "Исключить задачу из автоматического запуска" }
+                        )
+                      )
+                  )
+                  .when(isHeld, (row) =>
+                    row.child(
+                      this.renderBtn(
+                        t,
+                        `${cardId}-qunhold`,
+                        "▶ В очередь",
+                        (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "unhold" }),
+                        { active: true, compact: true, stopProp: true, tooltip: "Снять блокировку и вернуть задачу в очередь исполнения" }
+                      )
+                    )
+                  )
+              )
+            );
+        })
+      );
+  }
+
+  renderTaskDetail(t) {
+    const ref = this.selectedTaskRef;
+    const det = this.taskDetail;
+    const task = det?.task;
+    const latestRun = det?.latest_run;
+    const attempts = det?.attempts || [];
+    const activeRun =
+      this.attemptRunDetail && this.attemptRunDetail.run_id === this.selectedAttemptId
+        ? this.attemptRunDetail
+        : latestRun;
+    const activeRunId = activeRun?.run_id || this.selectedAttemptId || "";
+    const events = activeRun?.events || [];
+    const ap = det?.pending_approval;
+    const quarantined = Boolean(det?.quarantined);
+    const prEntries = activeRun?.pr_urls ? Object.entries(activeRun.pr_urls).sort() : [];
+    const cleanSummary = activeRun?.human_summary
+      ? prEntries.length
+        ? this.stripPrBlock(activeRun.human_summary)
+        : activeRun.human_summary
+      : "";
+
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .flex_wrap()
+          .items_center()
+          .gap(5)
+          .child(
+            this.renderBtn(
+              t,
+              "af-back-tasks",
+              "← К задачам",
+              (_ev, clickCx) => {
+                this.selectedTaskRef = null;
+                this.taskDetail = null;
+                this.diffState = null;
+                clickCx.notify();
+              },
+              { compact: true }
+            )
+          )
+          .child(div().flex_1().min_w(0))
+          .when(Boolean(task), (el) => {
+            const blockers = Array.isArray(task.blocked_by) ? task.blocked_by : [];
+            const canUnblock =
+              task.status_group === "problem" ||
+              (task.effective_status || task.status) === "blocked" ||
+              Boolean(det?.quarantined) ||
+              blockers.length > 0;
+            return el
+              .when(canUnblock, (b) =>
+                b.child(
+                  this.renderBtn(
+                    t,
+                    "af-unblock-task",
+                    "Разблокировать",
+                    (_ev, clickCx) =>
+                      this.triggerAction(
+                        clickCx,
+                        `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/unblock`
+                      ),
+                    {
+                      active: true,
+                      compact: true,
+                      tooltip: "Снять карантин и блокеры и вернуть задачу в очередь (TO DO)",
+                    }
+                  )
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-open-task-dialog",
+                  task.messages_count > 0 ? `Диалог (${task.messages_count})` : "Диалог",
+                  (_ev, clickCx) => this.openTaskDialogModal(clickCx, task.project_id, task.task_key, task.task_title || ""),
+                  { active: !canUnblock, compact: true, tooltip: "Открыть интерактивный терминал агента и заметки по этой задаче" }
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-sync-task",
+                  "Синхр.",
+                  (_ev, clickCx) =>
+                    this.triggerAction(
+                      clickCx,
+                      `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/sync`
+                    ),
+                  { compact: true, tooltip: "Подтянуть актуальный статус задачи с доски трекера" }
+                )
+              );
+          })
+          .when(Boolean(task?.ticket_url), (el) => {
+            const trName = this.trackerLabel(task.tracker_type);
+            return el.child(
+              this.renderBtn(
+                t,
+                "af-open-ticket",
+                `${trName || "Тикет"} ↗`,
+                (_ev, clickCx) => clickCx.open_url(task.ticket_url),
+                {
+                  compact: true,
+                  tooltip: `Открыть задачу в ${this.formatBoardLabel(task) || "трекере"}`,
+                }
+              )
+            );
+          })
+          .when(Boolean(activeRunId), (el) =>
+            el.child(
+              this.renderBtn(
+                t,
+                "af-toggle-diff",
+                this.diffState?.runId === activeRunId ? "Скрыть Diff" : "Diff",
+                (_ev, clickCx) => this.toggleDiff(clickCx, activeRunId),
+                {
+                  compact: true,
+                  active: this.diffState?.runId === activeRunId,
+                  tooltip: "Показать или скрыть патч (unified diff) выбранной попытки",
+                }
+              )
+            )
+          )
+      )
+      .when(this.detailLoading && !det, (el) =>
+        el.child(div().px(4).text_size(11).text_color(t.dim).child("Загрузка деталей задачи..."))
+      )
+      .when(Boolean(task), (el) => {
+        const effStatus = task.effective_status || task.status;
+        const isHeld = Boolean(task.held) || effStatus === "held";
+        const qPos = task.queue_position;
+        const qPrio = Number(task.queue_priority || 0);
+        const col = this.statusColor(t, effStatus, task.status_group);
+        const queueSummary = isHeld
+          ? `Исключена из автозапуска${task.hold_reason ? ` (${task.hold_reason})` : ""}`
+          : qPos !== null && qPos !== undefined
+            ? `Позиция #${qPos}${qPrio ? ` · приоритет ${qPrio > 0 ? "+" : ""}${qPrio}` : ""}`
+            : qPrio
+              ? `Приоритет ${qPrio > 0 ? "+" : ""}${qPrio}`
+              : "Обычный порядок";
+        return el
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .gap(5)
+              .p(9)
+              .rounded(6)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .child(
+                h_flex()
+                  .w_full()
+                  .min_w(0)
+                  .items_center()
+                  .gap(6)
+                  .child(div().size(8).rounded_full().flex_none().bg(col))
+                  .when(qPos !== null && qPos !== undefined, (b) =>
+                    b.child(
+                      div()
+                        .flex_none()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(qPrio > 0 ? t.accent || t.working : t.border)
+                        .text_size(10)
+                        .font_semibold()
+                        .text_color(qPrio > 0 ? t.accent || t.working : t.muted)
+                        .child(`#${qPos}`)
+                    )
+                  )
+                  .child(div().flex_none().text_size(12.5).font_semibold().child(task.task_key))
+                  .child(
+                    div()
+                      .flex_none()
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .text_size(10)
+                      .font_medium()
+                      .text_color(col)
+                      .child(this.statusBadgeText(task))
+                  )
+                  .child(div().flex_1().min_w(0))
+                  .child(div().flex_none().text_size(10.5).text_color(t.dim).child(task.project_id))
+              )
+              .when(Boolean(task.task_title), (b) =>
+                b.child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .whitespace_normal()
+                    .text_size(12)
+                    .font_medium()
+                    .text_color(t.foreground)
+                    .child(task.task_title)
+                )
+              )
+              .when(Array.isArray(task.blocked_by) && task.blocked_by.length > 0, (b) =>
+                b.child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .whitespace_normal()
+                    .text_size(10.5)
+                    .text_color(t.accent || t.working)
+                    .child(
+                      `Ждёт блокер: ${task.blocked_by.map((d) => `${d.label || d.blocker_key}${d.reason ? ` (${d.reason})` : ""}`).join(", ")}`
+                    )
+                )
+              )
+              .child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .whitespace_normal()
+                  .text_size(10.5)
+                  .text_color(t.dim)
+                  .child(
+                    `Доска: ${[this.formatBoardLabel(task), task.board_status].filter(Boolean).join(" · ") || "-"} · Посл. попытка: ${STATUS_LABELS[task.last_run_status] || task.last_run_status || "-"} · Попыток: ${task.attempts_count} · Всего: $${Number(task.total_cost_usd || 0).toFixed(3)} (${this.formatTokens(task.total_tokens)} tok)`
+                  )
+              )
+              .when(Boolean(activeRun?.branch), (b) =>
+                b.child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .truncate()
+                    .text_size(10.5)
+                    .text_color(t.muted)
+                    .tooltip(activeRun.branch)
+                    .child(`Ветка: ${activeRun.branch}`)
+                )
+              )
+          )
+          .when(task.status_group !== "done", (b) =>
+            b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(6)
+                .p(8)
+                .rounded(6)
+                .bg(t.raised)
+                .border_1()
+                .border_color(isHeld ? t.blocked : t.border)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .min_w(0)
+                    .items_center()
+                    .gap(6)
+                    .child(div().flex_none().text_size(10.5).font_medium().text_color(t.dim).child("Очередь:"))
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .text_size(10.5)
+                        .font_medium()
+                        .text_color(isHeld ? t.blocked : t.foreground)
+                        .tooltip(queueSummary)
+                        .child(queueSummary)
+                    )
+                )
+                .child(
+                  h_flex()
+                    .w_full()
+                    .min_w(0)
+                    .flex_wrap()
+                    .gap(4)
+                    .when(!isHeld, (row) =>
+                      row
+                        .child(
+                          this.renderBtn(
+                            t,
+                            "af-det-qtop",
+                            "⤒ В начало",
+                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "top" }),
+                            { compact: true, tooltip: "Поставить задачу первой в очереди" }
+                          )
+                        )
+                        .child(
+                          this.renderBtn(
+                            t,
+                            "af-det-qup",
+                            "↑ Выше",
+                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "up" }),
+                            { compact: true, tooltip: "Подвинуть на одну позицию выше в очереди" }
+                          )
+                        )
+                        .child(
+                          this.renderBtn(
+                            t,
+                            "af-det-qdown",
+                            "↓ Ниже",
+                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "down" }),
+                            { compact: true, tooltip: "Опустить на одну позицию ниже в очереди" }
+                          )
+                        )
+                        .child(
+                          this.renderBtn(
+                            t,
+                            "af-det-qbottom",
+                            "⤓ В конец",
+                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "bottom" }),
+                            { compact: true, tooltip: "Поставить задачу последней в очереди" }
+                          )
+                        )
+                        .when(qPrio !== 0, (r) =>
+                          r.child(
+                            this.renderBtn(
+                              t,
+                              "af-det-qreset",
+                              "Сброс",
+                              (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "reset" }),
+                              { compact: true, tooltip: "Сбросить ручной приоритет к обычному порядку" }
+                            )
+                          )
+                        )
+                        .child(
+                          this.renderBtn(
+                            t,
+                            "af-det-qhold",
+                            "⏸ Не брать",
+                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "hold" }),
+                            { danger: true, compact: true, tooltip: "Исключить задачу из автоматического запуска (можно вернуть в любой момент)" }
+                          )
+                        )
+                    )
+                    .when(isHeld, (row) =>
+                      row.child(
+                        this.renderBtn(
+                          t,
+                          "af-det-qunhold",
+                          "▶ Вернуть в очередь",
+                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "unhold" }),
+                          { active: true, compact: true, tooltip: "Разрешить Autofixer снова брать эту задачу в работу" }
+                        )
+                      )
+                    )
+                )
+            )
+          )
+          .when(quarantined, (b) =>
+            b.child(
+              h_flex()
+                .w_full()
+                .min_w(0)
+                .items_center()
+                .gap(6)
+                .p(8)
+                .rounded(6)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.blocked)
+                .child(div().flex_1().min_w(0).text_size(11).text_color(t.blocked).child("Задача в карантине"))
+                .child(
+                  this.renderBtn(
+                    t,
+                    "af-release-q",
+                    "Снять карантин",
+                    (_ev, clickCx) =>
+                      this.triggerAction(
+                        clickCx,
+                        `/api/v1/quarantine/${encodeURIComponent(ref.project_id)}/${encodeURIComponent(ref.task_key)}/release`
+                      ),
+                    { compact: true, tooltip: "Разрешить Autofixer снова брать эту задачу в работу" }
+                  )
+                )
+            )
+          )
+          .when(Boolean(ap), (b) =>
+            b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(6)
+                .p(9)
+                .rounded(6)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.accent || t.working)
+                .child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(t.accent || t.working)
+                    .child(`Требуется одобрение: ${ap.kind}`)
+                )
+                .when(Boolean(ap.human_summary), (c) =>
+                  c.child(div().w_full().min_w(0).whitespace_normal().text_size(11).text_color(t.foreground).child(ap.human_summary))
+                )
+                .child(
+                  h_flex()
+                    .w_full()
+                    .gap(6)
+                    .justify_end()
+                    .child(
+                      this.renderBtn(
+                        t,
+                        `ap-ok-${ap.approval_id}`,
+                        "Approve",
+                        (_ev, clickCx) => this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/approve`),
+                        { compact: true, tooltip: "Одобрить план / шаг и продолжить выполнение задачи" }
+                      )
+                    )
+                    .child(
+                      this.renderBtn(
+                        t,
+                        `ap-no-${ap.approval_id}`,
+                        "Reject",
+                        (_ev, clickCx) => this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/reject`),
+                        { danger: true, compact: true, tooltip: "Отклонить запрос на одобрение" }
+                      )
+                    )
+                )
+            )
+          )
+          .when(Boolean(cleanSummary), (b) =>
+            b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(3)
+                .p(8)
+                .rounded(6)
+                .bg(t.raised)
+                .child(div().text_size(10).font_medium().text_color(t.dim).child("Итог"))
+                .child(div().w_full().min_w(0).whitespace_normal().text_size(11).text_color(t.foreground).child(cleanSummary))
+            )
+          )
+          .when(prEntries.length > 0, (b) => {
+            const ms = this._mergeState[activeRunId];
+            const pre = ms?.preflight;
+            const orderTxt = pre && Array.isArray(pre.order) ? pre.order.join(" -> ") : "";
+            const blockers = pre && Array.isArray(pre.blockers) ? pre.blockers : [];
+            return b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(5)
+                .p(8)
+                .rounded(6)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .child(div().text_size(10).font_medium().text_color(t.dim).child(`Pull Requests (${prEntries.length})`))
+                .children(
+                  prEntries.map(([alias, rawUrl]) => {
+                    const url = String(rawUrl || "");
+                    const key = `${activeRunId}:${alias}`;
+                    const copied = this._copiedKey === key;
+                    return h_flex()
+                      .w_full()
+                      .min_w(0)
+                      .items_center()
+                      .gap(6)
+                      .child(
+                        div()
+                          .id(`af-pr-open-${key}`)
+                          .flex_1()
+                          .min_w(0)
+                          .px(6)
+                          .py(3)
+                          .rounded(4)
+                          .bg(t.background)
+                          .border_1()
+                          .border_color(t.border)
+                          .truncate()
+                          .text_size(10.5)
+                          .text_color(t.accent || t.working)
+                          .hover((s) => s.bg(t.hover).border_color(t.accent || t.working))
+                          .cursor_pointer()
+                          .tooltip(`Open: ${url}`)
+                          .on_click((_ev, clickCx) => {
+                            if (url.startsWith("https://") || url.startsWith("http://")) clickCx.open_url(url);
+                          })
+                          .child(`PR ${alias} ↗`)
+                      )
+                      .child(
+                        div()
+                          .id(`af-pr-copy-${key}`)
+                          .flex_none()
+                          .px(6)
+                          .py(3)
+                          .rounded(4)
+                          .bg(t.background)
+                          .border_1()
+                          .border_color(copied ? t.done : t.border)
+                          .text_size(10)
+                          .text_color(copied ? t.done : t.muted)
+                          .hover((s) => s.bg(t.hover))
+                          .cursor_pointer()
+                          .tooltip(`Copy: ${url}`)
+                          .on_click((_ev, clickCx) => {
+                            clickCx.write_to_clipboard(url);
+                            this._copiedKey = key;
+                            clickCx.notify();
+                          })
+                          .child(copied ? "Copied" : "Copy")
+                      );
+                  })
+                )
+                .when(activeRun?.status === "published", (m) => {
+                  if (!ms) {
+                    return m.child(
+                      h_flex()
+                        .w_full()
+                        .pt(2)
+                        .gap(6)
+                        .child(
+                          this.renderBtn(
+                            t,
+                            `af-merge-ask-${activeRunId}`,
+                            "Merge PRs",
+                            (_ev, clickCx) => this.requestMergePreflight(clickCx, activeRunId),
+                            { compact: true, tooltip: "Запустить проверку конфликтов и готовности PR перед мёржем" }
+                          )
+                        )
+                    );
+                  }
+                  return m.child(
+                    v_flex()
+                      .w_full()
+                      .min_w(0)
+                      .pt(3)
+                      .gap(4)
+                      .when(Boolean(ms.loading), (x) =>
+                        x.child(div().text_size(10.5).text_color(t.working).child("Проверка конфликтов и статуса PR..."))
+                      )
+                      .when(Boolean(!ms.loading && orderTxt), (x) =>
+                        x.child(div().whitespace_normal().text_size(10.5).text_color(t.foreground).child(`Порядок мёржа: ${orderTxt}`))
+                      )
+                      .when(Boolean(!ms.loading && (ms.error || blockers.length)), (x) =>
+                        x.child(div().whitespace_normal().text_size(10.5).text_color(t.blocked).child(ms.error || blockers.join("; ")))
+                      )
+                      .when(Boolean(!ms.loading), (x) =>
+                        x.child(
+                          h_flex()
+                            .gap(6)
+                            .when(Boolean(pre && pre.ready), (row) =>
+                              row.child(
+                                this.renderBtn(
+                                  t,
+                                  `af-merge-confirm-${activeRunId}`,
+                                  "Confirm Merge",
+                                  (_ev, clickCx) => this.confirmMerge(clickCx, activeRunId),
+                                  { danger: true, compact: true, tooltip: "Подтвердить и влить все PR в указанном порядке" }
+                                )
+                              )
+                            )
+                            .child(
+                              this.renderBtn(
+                                t,
+                                `af-merge-cancel-${activeRunId}`,
+                                "Cancel",
+                                (_ev, clickCx) => {
+                                  delete this._mergeState[activeRunId];
+                                  clickCx.notify();
+                                },
+                                { compact: true }
+                              )
+                            )
+                        )
+                      )
+                  );
+                })
+            );
+          })
+          .when(Boolean(this.diffState && this.diffState.runId === activeRunId), (b) => {
+            const ds = this.diffState;
+            const snippet = ds.diff
+              ? ds.diff.length > 8000
+                ? ds.diff.slice(0, 8000) + "\n... (diff truncated; use Copy)"
+                : ds.diff
+              : "(no diff recorded)";
+            return b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(5)
+                .p(8)
+                .rounded(6)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(6)
+                    .child(div().text_size(10.5).font_medium().text_color(t.dim).child("Unified Diff"))
+                    .child(div().flex_1().min_w(0))
+                    .when(Boolean(ds.diff), (row) =>
+                      row.child(
+                        this.renderBtn(
+                          t,
+                          "af-copy-diff",
+                          this._copiedKey === `diff:${activeRunId}` ? "Copied" : "Copy Diff",
+                          (_ev, clickCx) => {
+                            clickCx.write_to_clipboard(ds.diff);
+                            this._copiedKey = `diff:${activeRunId}`;
+                            clickCx.notify();
+                          },
+                          { compact: true }
+                        )
+                      )
+                    )
+                )
+                .child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .p(6)
+                    .rounded(4)
+                    .bg(t.background)
+                    .whitespace_normal()
+                    .text_size(10)
+                    .text_color(ds.error ? t.blocked : t.muted)
+                    .child(ds.loading ? "Загрузка diff..." : ds.error || snippet)
+                )
+            );
+          })
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .gap(4)
+              .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`Этапы прогона (${events.length})`))
+              .when(events.length === 0, (x) =>
+                x.child(
+                  div()
+                    .px(2)
+                    .text_size(10.5)
+                    .text_color(t.dim)
+                    .child(attempts.length === 0 ? "Попыток ещё не было — задача ожидает в очереди" : "Событий пока нет")
+                )
+              )
+              .children(
+                events
+                  .slice()
+                  .reverse()
+                  .map((ev) => {
+                    const evCol = this.statusColor(t, ev.state);
+                    const timeStr = (ev.occurred_at || "").slice(11, 19);
+                    const details = ev.details || {};
+                    const model = details.model ? ` · ${details.model}` : "";
+                    const detailNote = String(details.summary || details.cause || details.reason || details.error || "").trim();
+                    return v_flex()
+                      .w_full()
+                      .min_w(0)
+                      .gap(2)
+                      .px(8)
+                      .py(5)
+                      .rounded(5)
+                      .bg(t.raised)
+                      .child(
+                        h_flex()
+                          .w_full()
+                          .min_w(0)
+                          .items_center()
+                          .gap(6)
+                          .child(div().size(6).rounded_full().flex_none().bg(evCol))
+                          .child(div().flex_none().text_size(10).text_color(t.dim).child(timeStr))
+                          .child(
+                            div()
+                              .flex_1()
+                              .min_w(0)
+                              .truncate()
+                              .text_size(10.5)
+                              .font_medium()
+                              .text_color(t.foreground)
+                              .child(`${ev.stage}:${ev.state}${model}`)
+                          )
+                      )
+                      .when(Boolean(detailNote), (x) =>
+                        x.child(div().w_full().min_w(0).pl(12).whitespace_normal().text_size(10).text_color(t.muted).child(detailNote.slice(0, 220)))
+                      );
+                  })
+              )
+          )
+          .when(attempts.length > 0, (b) =>
+            b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(4)
+                .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`История попыток (${attempts.length})`))
+                .children(
+                  attempts.slice(0, 12).map((att) => {
+                    const isCur = att.run_id === activeRunId;
+                    const aCol = this.statusColor(t, att.status);
+                    return h_flex()
+                      .id(`af-att-${att.run_id}`)
+                      .w_full()
+                      .min_w(0)
+                      .items_center()
+                      .gap(6)
+                      .px(8)
+                      .py(5)
+                      .rounded(5)
+                      .bg(isCur ? t.selected : t.raised)
+                      .border_1()
+                      .border_color(isCur ? t.accent || t.foreground : t.border)
+                      .hover((s) => s.bg(t.hover))
+                      .cursor_pointer()
+                      .on_click((_ev, clickCx) => this.selectAttempt(clickCx, att.run_id))
+                      .child(div().size(6).rounded_full().flex_none().bg(aCol))
+                      .child(div().flex_none().text_size(10.5).font_medium().child(`v${att.task_version}`))
+                      .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(aCol).child(STATUS_LABELS[att.status] || att.status))
+                      .child(div().flex_none().text_size(10).text_color(t.dim).child(`$${Number(att.cost_usd || 0).toFixed(2)}`))
+                      .child(div().flex_none().text_size(10).text_color(t.dim).child(this.formatRelTime(att.updated_at)));
+                  })
+                )
+            )
+          );
+      });
+  }
+
+  renderProjectsList(t) {
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .gap(6)
+      .when(this.projects.length === 0, (el) =>
+        el.child(div().px(4).text_size(11).text_color(t.dim).child("Нет настроенных проектов"))
+      )
+      .children(
+        this.projects.map((p) => {
+          const repos = Object.keys(p.repos || {});
+          const usedCost = Number(p.usage?.daily_cost_usd ?? 0).toFixed(2);
+          const limCost = Number(p.budgets?.daily_cost_usd ?? 0).toFixed(0);
+          const usedTok = this.formatTokens(p.usage?.daily_tokens ?? 0);
+          const limTok = this.formatTokens(p.budgets?.daily_tokens ?? 0);
+          const activeRuns = Number(p.usage?.active_runs ?? 0);
+          const poll = p.last_poll;
+          const pollStr = poll ? `Опрос: ${this.formatRelTime(poll.occurred_at)} · очередь: ${poll.pending}` : "Опроса ещё не было";
+
+          return v_flex()
+            .id(`af-proj-card-${p.id}`)
+            .w_full()
+            .min_w(0)
+            .gap(4)
+            .px(8)
+            .py(7)
+            .rounded(6)
+            .bg(t.raised)
+            .border_1()
+            .border_color(p.paused ? t.blocked : t.border)
+            .hover((s) => s.bg(t.hover))
+            .cursor_pointer()
+            .on_click((_ev, clickCx) => this.openProjectDetail(clickCx, p.id))
+            .child(
+              h_flex()
+                .w_full()
+                .min_w(0)
+                .items_center()
+                .gap(5)
+                .child(div().size(7).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
+                .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().tooltip(p.id).child(p.id))
+                .when(Boolean(p.limits_overridden), (el) =>
+                  el.child(div().flex_none().px(4).py(1).rounded(4).bg(t.background).text_size(9).text_color(t.working).child("custom"))
+                )
+                .child(
+                  this.renderBtn(t, `af-p-lim-${p.id}`, "Лимиты", () => this.openLimitsModal(p.id), {
+                    compact: true,
+                    stopProp: true,
+                    tooltip: "Настроить дневные лимиты бюджета, токенов и параллельности для проекта",
+                  })
+                )
+                .child(
+                  this.renderBtn(
+                    t,
+                    `af-p-toggle-${p.id}`,
+                    p.paused ? "Resume" : "Pause",
+                    (_ev, clickCx) =>
+                      this.triggerAction(
+                        clickCx,
+                        p.paused ? "/api/v1/control/resume" : "/api/v1/control/pause",
+                        { project_id: p.id, reason: "herdr" }
+                      ),
+                    {
+                      danger: !p.paused,
+                      compact: true,
+                      stopProp: true,
+                      tooltip: p.paused ? "Возобновить обработку задач этого проекта" : "Поставить проект на паузу",
+                    }
+                  )
+                )
+            )
+            .child(
+              div()
+                .w_full()
+                .min_w(0)
+                .pl(12)
+                .truncate()
+                .text_size(10.5)
+                .text_color(t.muted)
+                .child(`Бюджет: $${usedCost}/$${limCost} · ${usedTok}/${limTok} tok · репо: ${repos.length}`)
+            )
+            .child(
+              div()
+                .w_full()
+                .min_w(0)
+                .pl(12)
+                .truncate()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(`${pollStr}${activeRuns > 0 ? ` · активно: ${activeRuns}` : ""}${p.sprint_enabled ? " · спринт" : ""}`)
+            )
+            .when(Array.isArray(p.services) && p.services.length > 0, (el) =>
+              el.child(
+                h_flex()
+                  .w_full()
+                  .min_w(0)
+                  .pl(12)
+                  .flex_wrap()
+                  .gap(4)
+                  .children(
+                    p.services.map((svc, idx) =>
+                      this.renderServicePill(t, `af-psvc-${p.id}-${idx}`, svc)
+                    )
+                  )
+              )
+            );
+        })
+      );
+  }
+
+  renderProjectDetail(t) {
+    const pid = this.selectedProjectId;
+    const p = this.projectDetail || this.projects.find((x) => x.id === pid);
+    const repos = p ? Object.entries(p.repos || {}).sort() : [];
+    const poll = p?.last_poll;
+    const sp = this.sprintState && this.sprintState.projectId === pid ? this.sprintState : null;
+    const spItem = sp?.data?.items?.[0] || null;
+    const events = p?.recent_events || [];
+
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .flex_wrap()
+          .items_center()
+          .gap(5)
+          .child(
+            this.renderBtn(
+              t,
+              "af-back-projects",
+              "← К проектам",
+              (_ev, clickCx) => {
+                this.selectedProjectId = null;
+                this.projectDetail = null;
+                this.sprintState = null;
+                clickCx.notify();
+              },
+              { compact: true }
+            )
+          )
+          .child(div().flex_1().min_w(0))
+          .when(Boolean(p), (el) =>
+            el
+              .child(
+                this.renderBtn(t, `af-pdet-lim-${p.id}`, "Лимиты", () => this.openLimitsModal(p.id), {
+                  compact: true,
+                  tooltip: "Настроить дневные лимиты бюджета, токенов и параллельности для проекта",
+                })
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  `af-pdet-dlg-${p.id}`,
+                  p.messages_count > 0 ? `Диалог (${p.messages_count})` : "Диалог",
+                  (_ev, clickCx) => this.openProjectDialogModal(clickCx, p.id),
+                  { active: true, compact: true, tooltip: "Открыть интерактивный терминал агента и заметки по проекту" }
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  `af-pdet-toggle-${p.id}`,
+                  p.paused ? "Resume" : "Pause",
+                  (_ev, clickCx) =>
+                    this.triggerAction(
+                      clickCx,
+                      p.paused ? "/api/v1/control/resume" : "/api/v1/control/pause",
+                      { project_id: p.id, reason: "herdr" }
+                    ),
+                  {
+                    danger: !p.paused,
+                    compact: true,
+                    tooltip: p.paused ? "Возобновить обработку задач этого проекта" : "Поставить проект на паузу",
+                  }
+                )
+              )
+          )
+      )
+      .when(!p, (el) => el.child(div().px(4).text_size(11).text_color(t.dim).child("Загрузка проекта...")))
+      .when(Boolean(p), (el) => {
+        const usedCost = Number(p.usage?.daily_cost_usd ?? 0).toFixed(3);
+        const limCost = Number(p.budgets?.daily_cost_usd ?? 0).toFixed(2);
+        const usedTok = this.formatTokens(p.usage?.daily_tokens ?? 0);
+        const limTok = this.formatTokens(p.budgets?.daily_tokens ?? 0);
+        const taskLimTok = this.formatTokens(p.budgets?.max_tokens_per_task ?? 0);
+        const taskLimCost = Number(p.budgets?.max_cost_usd_per_task ?? 0).toFixed(2);
+
+        return el
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .gap(4)
+              .p(9)
+              .rounded(6)
+              .bg(t.raised)
+              .border_1()
+              .border_color(p.paused ? t.blocked : t.border)
+              .child(
+                h_flex()
+                  .w_full()
+                  .min_w(0)
+                  .items_center()
+                  .gap(6)
+                  .child(div().size(8).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(p.id))
+                  .when(Boolean(p.limits_overridden), (b) =>
+                    b.child(div().flex_none().px(5).py(1).rounded(4).bg(t.background).text_size(9.5).text_color(t.working).child("лимиты изменены"))
+                  )
+                  .child(div().flex_none().text_size(10.5).font_medium().text_color(p.paused ? t.blocked : t.done).child(p.paused ? "paused" : "active"))
+              )
+              .child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .whitespace_normal()
+                  .text_size(10.5)
+                  .text_color(t.dim)
+                  .child(
+                    `Режим: ${p.mode} · Трекер: ${p.tracker?.type || "-"} (${p.tracker?.board_id || "-"}) · Слоты: ${p.usage?.active_runs ?? 0}/${p.max_concurrency ?? 1}`
+                  )
+              )
+              .child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .whitespace_normal()
+                  .text_size(11)
+                  .text_color(t.foreground)
+                  .child(`Дневной бюджет: $${usedCost} / $${limCost} · На задачу: $${taskLimCost}`)
+              )
+              .child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .whitespace_normal()
+                  .text_size(10.5)
+                  .text_color(t.muted)
+                  .child(`Токены за день: ${usedTok} / ${limTok} · На задачу: ${taskLimTok}`)
+              )
+          )
+          .when(Array.isArray(p.services) && p.services.length > 0, (b) =>
+            b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(4)
+                .p(8)
+                .rounded(6)
+                .bg(t.raised)
+                .border_1()
+                .border_color(p.services.some((s) => ["auth_error", "unreachable", "error"].includes(s.status)) ? t.blocked : t.border)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(6)
+                    .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`Связанные сервисы (${p.services.length})`))
+                    .child(div().flex_1().min_w(0))
+                    .child(
+                      this.renderBtn(
+                        t,
+                        `af-pdet-svc-check-${p.id}`,
+                        "Проверить",
+                        (_ev, clickCx) => this.triggerAction(clickCx, "/api/v1/services/check", { project_id: p.id }),
+                        { compact: true, tooltip: "Проверить доступность сервисов этого проекта прямо сейчас" }
+                      )
+                    )
+                )
+                .children(
+                  p.services.map((svc, idx) => {
+                    const col = this.serviceColor(t, svc.status);
+                    const lbl = this.serviceStatusLabel(svc.status);
+                    const meta = [svc.kind, svc.detail, svc.latency_ms ? `${svc.latency_ms}ms` : ""].filter(Boolean).join(" · ");
+                    return h_flex()
+                      .id(`af-pdet-svc-${idx}`)
+                      .w_full()
+                      .min_w(0)
+                      .items_center()
+                      .gap(6)
+                      .px(7)
+                      .py(4)
+                      .rounded(5)
+                      .bg(t.background)
+                      .tooltip(this.serviceTooltip(svc))
+                      .child(div().size(7).rounded_full().flex_none().bg(col))
+                      .child(div().flex_none().text_size(11).font_medium().text_color(t.foreground).child(svc.name))
+                      .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(meta))
+                      .child(div().flex_none().text_size(10).font_semibold().text_color(col).child(lbl));
+                  })
+                )
+            )
+          )
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .gap(3)
+              .p(8)
+              .rounded(6)
+              .bg(t.raised)
+              .child(div().text_size(10.5).font_medium().text_color(t.dim).child("Последний опрос доски"))
+              .child(
+                div()
+                  .w_full()
+                  .min_w(0)
+                  .whitespace_normal()
+                  .text_size(10.5)
+                  .text_color(t.foreground)
+                  .child(
+                    poll
+                      ? `${(poll.occurred_at || "").slice(11, 19)} (${this.formatRelTime(poll.occurred_at)} назад) · в очереди: ${poll.pending}`
+                      : "Событий опроса ещё нет"
+                  )
+              )
+              .when(Boolean(poll && poll.keys && poll.keys.length), (b) =>
+                b.child(div().w_full().min_w(0).whitespace_normal().text_size(10).text_color(t.muted).child(`Ключи: ${poll.keys.join(", ")}`))
+              )
+          )
+          .when(Boolean(p.sprint_config?.use_active_sprint || p.sprint_enabled), (b) =>
+            b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(5)
+                .p(8)
+                .rounded(6)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(6)
+                    .child(div().text_size(10.5).font_medium().text_color(t.dim).child("Спринт"))
+                    .child(div().flex_1().min_w(0))
+                    .child(
+                      this.renderBtn(
+                        t,
+                        `af-sprint-refill-${p.id}`,
+                        "Refill",
+                        (_ev, clickCx) => this.triggerAction(clickCx, "/api/v1/sprints/refill", { project_id: p.id }),
+                        { compact: true, tooltip: "Добрать свежие задачи из бэклога в активный спринт" }
+                      )
+                    )
+                )
+                .child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .whitespace_normal()
+                    .text_size(10.5)
+                    .text_color(sp?.error ? t.blocked : t.muted)
+                    .child(
+                      sp?.loading
+                        ? "Загрузка статуса спринта..."
+                        : sp?.error
+                          ? `Ошибка: ${sp.error}`
+                          : spItem
+                            ? `${spItem.sprint_name || "Активный спринт"} · задач: ${spItem.active_count ?? spItem.total ?? "-"} · зависших: ${spItem.stalled_count ?? 0}`
+                            : `Порог автодобора: ${p.sprint_config?.min_active_tasks ?? "-"}–${p.sprint_config?.max_active_tasks ?? "-"}`
+                    )
+                )
+            )
+          )
+          .child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .gap(4)
+              .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`Репозитории (${repos.length})`))
+              .children(
+                repos.map(([alias, r]) =>
+                  h_flex()
+                    .w_full()
+                    .min_w(0)
+                    .items_center()
+                    .gap(6)
+                    .px(8)
+                    .py(5)
+                    .rounded(5)
+                    .bg(t.raised)
+                    .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().tooltip(alias).child(alias))
+                    .child(div().flex_none().text_size(10).text_color(t.dim).child(r.base || "-"))
+                    .child(
+                      div()
+                        .flex_none()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.background)
+                        .text_size(9.5)
+                        .text_color(r.delivery === "draft_pr" ? t.accent || t.done : t.muted)
+                        .child(r.delivery || "-")
+                    )
+                )
+              )
+          )
+          .when(events.length > 0, (b) =>
+            b.child(
+              v_flex()
+                .w_full()
+                .min_w(0)
+                .gap(4)
+                .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`События проекта (${events.length})`))
+                .children(
+                  events.slice(0, 10).map((e) => {
+                    const timeStr = (e.occurred_at || "").slice(11, 19);
+                    const evCol = this.statusColor(t, e.state);
+                    const msg = `${e.stage}:${e.state}${e.task_key ? ` [${e.task_key}]` : ""}`;
+                    return h_flex()
+                      .w_full()
+                      .min_w(0)
+                      .items_center()
+                      .gap(6)
+                      .px(8)
+                      .py(4)
+                      .rounded(5)
+                      .bg(t.raised)
+                      .child(div().flex_none().text_size(10).text_color(t.dim).child(timeStr))
+                      .child(
+                        div()
+                          .flex_1()
+                          .min_w(0)
+                          .truncate()
+                          .text_size(10.5)
+                          .text_color(evCol === t.done ? t.muted : evCol)
+                          .tooltip(`${timeStr} ${msg}`)
+                          .child(msg)
+                      );
+                  })
+                )
+            )
+          );
+      });
+  }
+
+  renderCostsTab(t) {
+    const data = this.costsData;
+    const totals = data?.totals || { cost_usd: 0, tokens: 0, input_tokens: 0, output_tokens: 0, calls: 0, tasks_count: 0 };
+    const rows =
+      this.costDim === "model"
+        ? data?.by_model || []
+        : this.costDim === "task"
+          ? data?.by_task || []
+          : data?.by_project || [];
+
+    const shareBar = (pct, col) => {
+      const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+      return h_flex()
+        .w_full()
+        .h(4)
+        .rounded_full()
+        .overflow_hidden()
+        .bg(t.background)
+        .when(clamped > 0, (el) => el.child(div().h_full().bg(col).flex_grow(Math.max(1, Math.round(clamped)))))
+        .when(clamped < 100, (el) => el.child(div().h_full().flex_grow(Math.max(1, Math.round(100 - clamped)))));
+    };
+
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      // Period selector
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .flex_wrap()
+          .gap(4)
+          .children(
+            COST_PERIODS.map((pr) =>
+              this.renderChip(t, `af-cp-${pr.id}`, pr.label, this.costPeriod === pr.id, (_ev, cx) => {
+                this.costPeriod = pr.id;
+                this.reloadCosts(cx);
+              })
+            )
+          )
+      )
+      // Project filter
+      .when(this.projects.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .min_w(0)
+            .flex_wrap()
+            .gap(4)
+            .child(
+              this.renderChip(t, "af-cproj-all", "Все проекты", !this.costProject, (_ev, cx) => {
+                this.costProject = "";
+                this.reloadCosts(cx);
+              })
+            )
+            .children(
+              this.projects.map((p) =>
+                this.renderChip(t, `af-cproj-${p.id}`, p.id, this.costProject === p.id, (_ev, cx) => {
+                  this.costProject = this.costProject === p.id ? "" : p.id;
+                  this.reloadCosts(cx);
+                })
+              )
+            )
+        )
+      )
+      // KPI summary card
+      .child(
+        v_flex()
+          .w_full()
+          .min_w(0)
+          .gap(3)
+          .p(9)
+          .rounded(6)
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .gap(6)
+              .child(div().text_size(14).font_semibold().text_color(t.foreground).child(`$${Number(totals.cost_usd || 0).toFixed(2)}`))
+              .child(div().flex_1())
+              .child(div().text_size(10.5).text_color(t.muted).child(`${this.formatTokens(totals.tokens)} tok`))
+          )
+          .child(
+            div()
+              .w_full()
+              .text_size(10)
+              .text_color(t.dim)
+              .child(
+                `Вызовов: ${totals.calls} · Задач: ${totals.tasks_count}${totals.input_tokens || totals.output_tokens ? ` · in/out: ${this.formatTokens(totals.input_tokens)}/${this.formatTokens(totals.output_tokens)}` : ""}`
+              )
+          )
+      )
+      // Dimension switcher
+      .child(
+        h_flex()
+          .w_full()
+          .min_w(0)
+          .gap(4)
+          .children(
+            COST_DIMS.map((d) =>
+              this.renderChip(t, `af-cdim-${d.id}`, d.label, this.costDim === d.id, (_ev, cx) => {
+                this.costDim = d.id;
+                cx.notify();
+              })
+            )
+          )
+      )
+      .when(!data, (el) => el.child(div().px(4).text_size(11).text_color(t.dim).child("Загрузка статистики расходов...")))
+      .when(Boolean(data && rows.length === 0), (el) =>
+        el.child(div().px(4).text_size(11).text_color(t.dim).child("Нет расходов за выбранный период"))
+      )
+      .children(
+        rows.slice(0, 30).map((row, idx) => {
+          const pct = Number(row.share_pct || 0);
+          const costStr = `$${Number(row.cost_usd || 0).toFixed(2)}`;
+          let title = "";
+          let sub = "";
+          if (this.costDim === "model") {
+            title = row.legacy ? "(до учёта моделей)" : row.model;
+            sub = [row.provider, row.tier, `${this.formatTokens(row.tokens)} tok`, `${row.calls} выз.`].filter(Boolean).join(" · ");
+          } else if (this.costDim === "task") {
+            title = row.task_title ? `${row.task_key} — ${row.task_title}` : `${row.project_id}/${row.task_key}`;
+            sub = [row.project_id, `${this.formatTokens(row.tokens)} tok`, `${row.calls} выз.`].filter(Boolean).join(" · ");
+          } else {
+            title = row.project_id || "-";
+            sub = [
+              `${this.formatTokens(row.tokens)} tok`,
+              `${row.calls} выз.`,
+              `${row.tasks_count} зад.`,
+              row.daily_limit_usd ? `лим./день: $${Number(row.daily_limit_usd).toFixed(0)}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+          }
+
+          return v_flex()
+            .id(`af-crow-${this.costDim}-${idx}`)
+            .w_full()
+            .min_w(0)
+            .gap(4)
+            .px(8)
+            .py(6)
+            .rounded(6)
+            .bg(t.raised)
+            .child(
+              h_flex()
+                .w_full()
+                .min_w(0)
+                .items_center()
+                .gap(6)
+                .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().tooltip(title).child(title))
+                .child(div().flex_none().text_size(10).text_color(t.dim).child(`${pct}%`))
+                .child(div().flex_none().text_size(11).font_semibold().text_color(t.foreground).child(costStr))
+            )
+            .child(shareBar(pct, row.legacy ? t.muted : t.accent || t.working))
+            .child(div().w_full().min_w(0).truncate().text_size(10).text_color(t.dim).child(sub));
+        })
+      );
+  }
+
+  submitIntakeForm(
+    cx,
+    { create_ticket = true, auto_intent = true, dry_run = false, overrideProject = null, overrideText = null } = {}
+  ) {
+    if (this.intakeBusy) return;
+    const text = String(overrideText !== null ? overrideText : this.intakeText || "").trim();
+    if (!text) return;
+    this.intakeLastText = text;
+    const project_id = overrideProject !== null ? overrideProject : this.intakeProject;
+    const task_type = this.intakeTaskType;
+    this.intakeBusy = true;
+    this.error = null;
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        const res = await this.api(
+          "/api/v1/intake",
+          "POST",
+          {
+            source: "herdr",
+            text,
+            project_id,
+            create_ticket: dry_run ? false : create_ticket,
+            auto_intent: project_id ? false : auto_intent,
+            dry_run,
+            task_type,
+          },
+          30000
+        );
+        this.intakeResult = res;
+        if (!dry_run) {
+          this.intakeText = "";
+          if (this.intakeInput && typeof this.intakeInput.set_value === "function") {
+            this.intakeInput.set_value("");
+          }
+          await this.refresh(taskCx);
+        }
+      } catch (err) {
+        this.error = String(err?.message || err);
+      } finally {
+        this.intakeBusy = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  resolveIntakeApproval(cx, approvalId, decision, projectId) {
+    if (this.intakeBusy) return;
+    this.intakeBusy = true;
+    this.error = null;
+    cx.notify();
+    this._actionTask = cx.spawn(async (taskCx) => {
+      try {
+        const body = decision === "approve" && projectId ? { project_id: projectId } : {};
+        const res = await this.api(
+          `/api/v1/approvals/${encodeURIComponent(approvalId)}/${decision}`,
+          "POST",
+          body,
+          30000
+        );
+        this.intakeResult = res;
+        await this.refresh(taskCx);
+      } catch (err) {
+        this.error = String(err?.message || err);
+      } finally {
+        this.intakeBusy = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  renderIntakeView(t) {
+    const res = this.intakeResult;
+    const cls = res && typeof res.classification === "object" ? res.classification : {};
+    const action = String(res?.action || "");
+    const rationale = String(cls?.rationale || "").trim();
+    const confPct =
+      typeof cls?.confidence === "number" && cls.confidence > 0 ? `${Math.round(cls.confidence * 100)}%` : "";
+    const candidates = Array.isArray(res?.candidates) ? res.candidates : [];
+
+    const projChip = (id, label, active) =>
+      div()
+        .id(`af-in-proj-${id || "auto"}`)
+        .px(7)
+        .py(3)
+        .rounded(5)
+        .cursor_pointer()
+        .bg(active ? t.selected : t.raised)
+        .border_1()
+        .border_color(active ? t.accent || t.working : t.border)
+        .text_size(10.5)
+        .text_color(active ? t.foreground : t.muted)
+        .on_click((_ev, clickCx) => {
+          this.intakeProject = id;
+          clickCx.notify();
+        })
         .child(label);
 
-    const sectionTitle = (label, count) =>
-      h_flex()
+    const typeChip = (val, label) =>
+      div()
+        .id(`af-in-type-${val || "auto"}`)
+        .px(7)
+        .py(3)
+        .rounded(5)
+        .cursor_pointer()
+        .bg(this.intakeTaskType === val ? t.selected : t.raised)
+        .border_1()
+        .border_color(this.intakeTaskType === val ? t.accent || t.working : t.border)
+        .text_size(10.5)
+        .text_color(this.intakeTaskType === val ? t.foreground : t.muted)
+        .on_click((_ev, clickCx) => {
+          this.intakeTaskType = val;
+          clickCx.notify();
+        })
+        .child(label);
+
+    const renderResultCard = () => {
+      if (!res) return null;
+      let borderCol = t.accent || t.working;
+      let heading = "";
+      const meta = [];
+      const btns = [];
+
+      if (res.analyzed) {
+        borderCol = res.ambiguous ? t.warn || t.working : t.accent || t.working;
+        if (action === "ticket_created") {
+          heading = `Анализ: тикет → ${res.project_id || "проект"}${confPct ? ` (${confPct})` : ""}`;
+        } else if (action === "saved_idea") {
+          heading = `Анализ: идея в инбокс${res.project_id ? ` (${res.project_id})` : ""}${confPct ? ` (${confPct})` : ""}`;
+        } else {
+          heading = `Анализ: нужно уточнить проект или тип${confPct ? ` (${confPct})` : ""}`;
+        }
+        if (rationale) meta.push(`Обоснование: ${rationale}`);
+        if (res.draft && res.draft.title) meta.push(`Черновик: ${res.draft.title}`);
+        btns.push(
+          this.renderBtn(
+            t,
+            "af-in-confirm-auto",
+            "Подтвердить и отправить",
+            (_ev, clickCx) => this.submitIntakeForm(clickCx, { create_ticket: true, auto_intent: true }),
+            { compact: true, primary: true }
+          )
+        );
+        if (res.project_id) {
+          btns.push(
+            this.renderBtn(
+              t,
+              "af-in-confirm-proj",
+              `Тикет в ${res.project_id}`,
+              (_ev, clickCx) =>
+                this.submitIntakeForm(clickCx, {
+                  create_ticket: true,
+                  auto_intent: false,
+                  overrideProject: res.project_id,
+                }),
+              { compact: true }
+            )
+          );
+        }
+        btns.push(
+          this.renderBtn(
+            t,
+            "af-in-confirm-idea",
+            "Сохранить как идею",
+            (_ev, clickCx) => this.submitIntakeForm(clickCx, { create_ticket: false, auto_intent: false }),
+            { compact: true }
+          )
+        );
+      } else if (action === "ticket_created" || res.ticket_key) {
+        borderCol = t.done;
+        const tk = res.ticket_key || res.idea?.ticket_key || "";
+        const pid = res.project_id || res.idea?.project_id || "";
+        heading = `Создан тикет ${tk}${pid ? ` в проекте ${pid}` : ""}`;
+        if (rationale) meta.push(`Анализ: ${rationale}`);
+        if (res.ticket_url && /^https?:\/\//.test(String(res.ticket_url))) {
+          meta.push(`Ссылка: ${res.ticket_url}`);
+          btns.push(
+            this.renderBtn(
+              t,
+              "af-in-open-url",
+              `Открыть ${tk} ↗`,
+              (_ev, clickCx) => clickCx.open_url(String(res.ticket_url)),
+              { compact: true }
+            )
+          );
+        }
+      } else if (action === "needs_clarification") {
+        borderCol = t.warn || t.working;
+        const apId = String(res.pending_approval_id || "");
+        heading = "Уточни, куда положить запрос";
+        if (res.project_id) meta.push(`Предположение: ${res.project_id}${confPct ? ` (${confPct})` : ""}`);
+        if (rationale) meta.push(`Анализ: ${rationale}`);
+        if (apId) {
+          for (const c of candidates) {
+            const cid = String(c.id || "").trim();
+            if (!cid) continue;
+            btns.push(
+              this.renderBtn(
+                t,
+                `af-in-pick-${cid}`,
+                `Тикет: ${cid}`,
+                (_ev, clickCx) => this.resolveIntakeApproval(clickCx, apId, "approve", cid),
+                { compact: true, primary: cid === res.project_id }
+              )
+            );
+          }
+          btns.push(
+            this.renderBtn(
+              t,
+              "af-in-keep-idea",
+              "Оставить как идею",
+              (_ev, clickCx) => this.resolveIntakeApproval(clickCx, apId, "reject", ""),
+              { compact: true }
+            )
+          );
+        }
+      } else {
+        const ideaId = String(res.idea?.idea_id || res.idea_id || "").slice(0, 8);
+        const pid = res.project_id || res.idea?.project_id || "";
+        heading = `Сохранено как идея в инбокс${ideaId ? ` (${ideaId})` : ""}${pid ? ` · ${pid}` : ""}`;
+        if (rationale) meta.push(`Анализ: ${rationale}`);
+        if (this.intakeLastText && !res.kept_in_inbox) {
+          btns.push(
+            this.renderBtn(
+              t,
+              "af-in-force-ticket",
+              "Всё равно создать тикет",
+              (_ev, clickCx) =>
+                this.submitIntakeForm(clickCx, {
+                  create_ticket: true,
+                  auto_intent: false,
+                  overrideText: this.intakeLastText,
+                }),
+              { compact: true }
+            )
+          );
+        }
+      }
+
+      return v_flex()
         .w_full()
         .min_w(0)
-        .items_center()
         .gap(6)
-        .child(div().text_size(11).font_medium().text_color(t.dim).child(label))
-        .child(div().text_size(10.5).text_color(t.muted).child(String(count)));
+        .p(8)
+        .rounded(6)
+        .bg(t.raised)
+        .border_1()
+        .border_color(borderCol)
+        .child(div().text_size(11.5).font_semibold().whitespace_normal().child(heading))
+        .when(meta.length > 0, (el) =>
+          el.child(div().text_size(10.5).text_color(t.muted).whitespace_normal().child(meta.join("\n")))
+        )
+        .when(btns.length > 0, (el) => el.child(h_flex().w_full().flex_wrap().gap(5).children(btns)));
+    };
+
+    const resultCard = renderResultCard();
+
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(6)
+          .child(
+            this.renderBtn(
+              t,
+              "af-in-back",
+              "← Назад",
+              (_ev, clickCx) => {
+                this.intakeOpen = false;
+                clickCx.notify();
+              },
+              { compact: true }
+            )
+          )
+          .child(div().text_size(12).font_semibold().child("Новый тикет или идея"))
+      )
+      .child(
+        div()
+          .w_full()
+          .min_w(0)
+          .p(6)
+          .rounded(6)
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
+          .child(Textarea(this.intakeInput))
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .flex_wrap()
+          .gap(6)
+          .child(
+            this.renderBtn(
+              t,
+              "af-in-submit",
+              this.intakeBusy ? "Анализирую..." : "Отправить (авто)",
+              (_ev, clickCx) => this.submitIntakeForm(clickCx, { create_ticket: true, auto_intent: true }),
+              { compact: true, primary: true }
+            )
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-in-analyze",
+              "Анализ",
+              (_ev, clickCx) => this.submitIntakeForm(clickCx, { create_ticket: false, auto_intent: true, dry_run: true }),
+              { compact: true }
+            )
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-in-idea-only",
+              "Только идея",
+              (_ev, clickCx) => this.submitIntakeForm(clickCx, { create_ticket: false, auto_intent: false }),
+              { compact: true }
+            )
+          )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .gap(4)
+          .child(div().text_size(10).text_color(t.dim).child("Проект (по умолчанию определит анализатор):"))
+          .child(
+            h_flex()
+              .w_full()
+              .flex_wrap()
+              .gap(4)
+              .child(projChip("", "Авто (анализ)", this.intakeProject === ""))
+              .children(
+                (this.projects || []).map((p) => projChip(p.id, p.id, this.intakeProject === p.id))
+              )
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .flex_wrap()
+          .gap(4)
+          .child(div().text_size(10).text_color(t.dim).child("Тип:"))
+          .child(typeChip("", "Авто"))
+          .child(typeChip("Bug", "Bug"))
+          .child(typeChip("Task", "Task"))
+      )
+      .when(Boolean(resultCard), (el) => el.child(resultCard));
+  }
+
+  render(_cx) {
+    const t = theme();
+    if (this.dialogMode === "limits") return this.renderLimitsModal(t);
+    if (this.dialogMode === "term-header") return this.renderTermHeader(t);
+    if (this.dialogMode === "notes" || this.dialogMode === "task" || this.dialogMode === "project") return this.renderDialogModal(t);
 
     return v_flex()
       .id("autofixer-panel")
@@ -179,78 +4076,14 @@ export default class AutofixerPanel extends View {
       .overflow_hidden()
       .bg(t.background)
       .text_color(t.foreground)
-      .child(
-        v_flex()
-          .flex_none()
-          .w_full()
-          .min_w(0)
-          .gap(8)
-          .px(12)
-          .pt(10)
-          .pb(10)
-          .border_b_1()
-          .border_color(t.border)
-          .child(
-            h_flex()
-              .w_full()
-              .min_w(0)
-              .items_center()
-              .gap(6)
-              .child(div().size(8).rounded_full().flex_none().bg(paused ? t.blocked : t.done))
-              .child(div().min_w(0).truncate().text_size(13.5).font_semibold().child("Autofixer"))
-              .child(
-                div()
-                  .flex_none()
-                  .px(6)
-                  .py(1)
-                  .rounded(4)
-                  .bg(t.raised)
-                  .border_1()
-                  .border_color(paused ? t.blocked : t.border)
-                  .text_size(10)
-                  .font_medium()
-                  .text_color(paused ? t.blocked : t.done)
-                  .child(paused ? "PAUSED" : "ACTIVE")
-              )
-              .child(div().flex_1().min_w(0))
-              .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`$${cost}`))
-          )
-          .child(
-            h_flex()
-              .w_full()
-              .min_w(0)
-              .gap(6)
-              .items_center()
-              .child(
-                btn("af-refresh", this.loading ? "..." : "Refresh", (_ev, clickCx) => {
-                  this._actionTask = clickCx.spawn(async (taskCx) => {
-                    await this.refresh(taskCx);
-                  });
-                })
-              )
-              .child(btn("af-poll", "Poll", (_ev, clickCx) => this.triggerAction(clickCx, "/api/v1/control/poll")))
-              .child(div().flex_1().min_w(0))
-              .child(
-                btn(
-                  "af-toggle-pause",
-                  paused ? "Resume" : "Pause",
-                  (_ev, clickCx) =>
-                    this.triggerAction(
-                      clickCx,
-                      paused ? "/api/v1/control/resume" : "/api/v1/control/pause",
-                      { reason: "herdr" }
-                    ),
-                  !paused
-                )
-              )
-          )
-      )
+      .child(this.renderHeader(t))
+      .when(!this.intakeOpen && this.activeTab === "tasks" && !this.selectedTaskRef, (el) => el.child(this.renderTasksFilterBar(t)))
       .when(Boolean(this.error), (el) =>
         el.child(
           div()
             .flex_none()
-            .mx(12)
-            .mt(8)
+            .mx(10)
+            .mt(6)
             .px(8)
             .py(6)
             .rounded(6)
@@ -259,7 +4092,7 @@ export default class AutofixerPanel extends View {
             .border_color(t.blocked)
             .min_w(0)
             .whitespace_normal()
-            .text_size(11)
+            .text_size(10.5)
             .text_color(t.blocked)
             .child(`Error: ${this.error}`)
         )
@@ -270,395 +4103,23 @@ export default class AutofixerPanel extends View {
           .flex_1()
           .min_h(0)
           .w_full()
-          .px(12)
-          .py(10)
-          .gap(12)
+          .px(10)
+          .py(8)
+          .gap(10)
           .overflow_y_scrollbar()
           .mode("hover")
           .child(
-            v_flex()
-              .w_full()
-              .min_w(0)
-              .flex_none()
-              .gap(5)
-              .child(sectionTitle("Projects", projects.length))
-              .when(projects.length === 0, (el) =>
-                el.child(div().px(2).text_size(11).text_color(t.dim).child("No projects configured"))
-              )
-              .children(
-                projects.map((p) => {
-                  const reposText = (p.repos || []).join(", ");
-                  return v_flex()
-                    .w_full()
-                    .min_w(0)
-                    .gap(3)
-                    .px(8)
-                    .py(6)
-                    .rounded(6)
-                    .bg(t.raised)
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .min_w(0)
-                        .items_center()
-                        .gap(6)
-                        .child(div().size(6).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
-                        .child(
-                          div()
-                            .flex_1()
-                            .min_w(0)
-                            .truncate()
-                            .text_size(12)
-                            .font_medium()
-                            .tooltip(p.id)
-                            .child(p.id)
-                        )
-                        .child(
-                          div()
-                            .flex_none()
-                            .px(5)
-                            .py(1)
-                            .rounded(4)
-                            .bg(t.hover)
-                            .text_size(10)
-                            .text_color(t.dim)
-                            .child(p.tracker_type)
-                        )
-                        .child(
-                          div()
-                            .flex_none()
-                            .text_size(10.5)
-                            .text_color(p.paused ? t.blocked : t.done)
-                            .child(p.paused ? "paused" : "ok")
-                        )
-                    )
-                    .when(Boolean(reposText), (el) =>
-                      el.child(
-                        div()
-                          .w_full()
-                          .min_w(0)
-                          .pl(12)
-                          .whitespace_normal()
-                          .text_size(10.5)
-                          .text_color(t.dim)
-                          .child(reposText)
-                      )
-                    );
-                })
-              )
-          )
-          .child(
-            v_flex()
-              .w_full()
-              .min_w(0)
-              .flex_none()
-              .gap(5)
-              .child(sectionTitle("Recent Runs", this.runs.length))
-              .when(this.runs.length === 0, (el) =>
-                el.child(div().px(2).text_size(11).text_color(t.dim).child("No runs yet"))
-              )
-              .children(
-                this.runs.slice(0, 8).map((r) => {
-                  const runLabel = `${r.project_id}/${r.task_key}`;
-                  const runColor = this.statusColor(t, r.status);
-                  const runCost = `$${Number(r.cost_usd || 0).toFixed(2)}`;
-                  return v_flex()
-                    .w_full()
-                    .min_w(0)
-                    .gap(2)
-                    .px(8)
-                    .py(5)
-                    .rounded(6)
-                    .bg(t.raised)
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .min_w(0)
-                        .items_center()
-                        .gap(6)
-                        .child(div().size(6).rounded_full().flex_none().bg(runColor))
-                        .child(
-                          div()
-                            .flex_1()
-                            .min_w(0)
-                            .truncate()
-                            .text_size(11.5)
-                            .tooltip(runLabel)
-                            .child(runLabel)
-                        )
-                        .child(div().flex_none().text_size(10.5).text_color(runColor).child(r.status || "-"))
-                        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(runCost))
-                    )
-                    .when(Boolean(r.branch), (el) =>
-                      el.child(
-                        div()
-                          .w_full()
-                          .min_w(0)
-                          .pl(12)
-                          .truncate()
-                          .text_size(10)
-                          .text_color(t.dim)
-                          .tooltip(r.branch)
-                          .child(r.branch)
-                      )
-                    )
-                    .when(Boolean(r.human_summary), (el) => {
-                      const hasPrs = Boolean(r.pr_urls && Object.keys(r.pr_urls).length);
-                      const cleanSummary = hasPrs ? this.stripPrBlock(r.human_summary) : r.human_summary;
-                      if (!cleanSummary) return el;
-                      return el.child(
-                        div()
-                          .w_full()
-                          .min_w(0)
-                          .pl(12)
-                          .whitespace_normal()
-                          .text_size(10.5)
-                          .text_color(t.muted)
-                          .child(cleanSummary)
-                      );
-                    })
-                    .when(Boolean(r.pr_urls && Object.keys(r.pr_urls).length), (el) =>
-                      el.children(
-                        Object.entries(r.pr_urls)
-                          .sort()
-                          .map(([alias, rawUrl]) => {
-                            const url = String(rawUrl || "");
-                            const key = `${r.run_id}:${alias}`;
-                            const copied = this._copiedKey === key;
-                            return h_flex()
-                              .w_full()
-                              .min_w(0)
-                              .pl(12)
-                              .items_center()
-                              .gap(6)
-                              .child(
-                                div()
-                                  .id(`af-pr-open-${key}`)
-                                  .flex_1()
-                                  .min_w(0)
-                                  .px(6)
-                                  .py(2)
-                                  .rounded(4)
-                                  .bg(t.background)
-                                  .border_1()
-                                  .border_color(t.border)
-                                  .truncate()
-                                  .text_size(10.5)
-                                  .text_color(t.accent || t.working)
-                                  .hover((s) => s.bg(t.hover).border_color(t.accent || t.working))
-                                  .cursor_pointer()
-                                  .tooltip(`Open: ${url}`)
-                                  .on_click((_ev, clickCx) => {
-                                    if (url.startsWith("https://") || url.startsWith("http://")) {
-                                      clickCx.open_url(url);
-                                    }
-                                  })
-                                  .child(`PR ${alias} ↗`)
-                              )
-                              .child(
-                                div()
-                                  .id(`af-pr-copy-${key}`)
-                                  .flex_none()
-                                  .px(6)
-                                  .py(2)
-                                  .rounded(4)
-                                  .bg(t.background)
-                                  .border_1()
-                                  .border_color(copied ? t.done : t.border)
-                                  .text_size(10)
-                                  .text_color(copied ? t.done : t.muted)
-                                  .hover((s) => s.bg(t.hover))
-                                  .cursor_pointer()
-                                  .tooltip(`Copy: ${url}`)
-                                  .on_click((_ev, clickCx) => {
-                                    clickCx.write_to_clipboard(url);
-                                    this._copiedKey = key;
-                                    clickCx.notify();
-                                  })
-                                  .child(copied ? "Copied" : "Copy")
-                              );
-                          })
-                      )
-                    )
-                    .when(
-                      Boolean(r.status === "published" && r.pr_urls && Object.keys(r.pr_urls).length),
-                      (el) => {
-                        const ms = this._mergeState[r.run_id];
-                        if (!ms) {
-                          return el.child(
-                            h_flex()
-                              .w_full()
-                              .pl(12)
-                              .pt(2)
-                              .gap(6)
-                              .child(
-                                btn(`af-merge-ask-${r.run_id}`, "Merge PRs", (_ev, clickCx) =>
-                                  this.requestMergePreflight(clickCx, r.run_id)
-                                )
-                              )
-                          );
-                        }
-                        const pre = ms.preflight;
-                        const orderTxt = pre && Array.isArray(pre.order) ? pre.order.join(" -> ") : "";
-                        const blockers = pre && Array.isArray(pre.blockers) ? pre.blockers : [];
-                        return el.child(
-                          v_flex()
-                            .w_full()
-                            .min_w(0)
-                            .pl(12)
-                            .pt(3)
-                            .gap(4)
-                            .when(Boolean(ms.loading), (b) =>
-                              b.child(div().text_size(10.5).text_color(t.working).child("Checking conflicts & PR status..."))
-                            )
-                            .when(Boolean(!ms.loading && orderTxt), (b) =>
-                              b.child(
-                                div()
-                                  .whitespace_normal()
-                                  .text_size(10.5)
-                                  .text_color(t.foreground)
-                                  .child(`Merge order: ${orderTxt}`)
-                              )
-                            )
-                            .when(Boolean(!ms.loading && (ms.error || blockers.length)), (b) =>
-                              b.child(
-                                div()
-                                  .whitespace_normal()
-                                  .text_size(10.5)
-                                  .text_color(t.blocked)
-                                  .child(ms.error || blockers.join("; "))
-                              )
-                            )
-                            .when(Boolean(!ms.loading), (b) =>
-                              b.child(
-                                h_flex()
-                                  .gap(6)
-                                  .when(Boolean(pre && pre.ready), (row) =>
-                                    row.child(
-                                      btn(
-                                        `af-merge-confirm-${r.run_id}`,
-                                        "Confirm Merge",
-                                        (_ev, clickCx) => this.confirmMerge(clickCx, r.run_id),
-                                        true
-                                      )
-                                    )
-                                  )
-                                  .child(
-                                    btn(`af-merge-cancel-${r.run_id}`, "Cancel", (_ev, clickCx) => {
-                                      delete this._mergeState[r.run_id];
-                                      clickCx.notify();
-                                    })
-                                  )
-                              )
-                            )
-                        );
-                      }
-                    );
-                })
-              )
-          )
-          .child(
-            v_flex()
-              .w_full()
-              .min_w(0)
-              .flex_none()
-              .gap(5)
-              .child(sectionTitle("Recent Events", this.events.length))
-              .when(this.events.length === 0, (el) =>
-                el.child(div().px(2).text_size(11).text_color(t.dim).child("No events yet"))
-              )
-              .children(
-                this.events.slice(0, 8).map((e) => {
-                  const timeStr = (e.occurred_at || "").slice(11, 19);
-                  const target = e.task_key || e.project_id || "-";
-                  const msg = `[${target}] ${e.stage}:${e.state}`;
-                  const evColor = this.statusColor(t, e.state);
-                  return h_flex()
-                    .w_full()
-                    .min_w(0)
-                    .items_center()
-                    .gap(6)
-                    .px(8)
-                    .py(4)
-                    .rounded(5)
-                    .bg(t.raised)
-                    .child(div().flex_none().text_size(10).text_color(t.dim).child(timeStr))
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w(0)
-                        .truncate()
-                        .text_size(10.5)
-                        .text_color(evColor === t.done ? t.muted : evColor)
-                        .tooltip(`${timeStr} ${msg}`)
-                        .child(msg)
-                    );
-                })
-              )
-          )
-          .child(
-            v_flex()
-              .w_full()
-              .min_w(0)
-              .flex_none()
-              .gap(5)
-              .child(sectionTitle("Pending Approvals", this.approvals.length))
-              .when(this.approvals.length === 0, (el) =>
-                el.child(div().px(2).text_size(11).text_color(t.dim).child("No pending approvals"))
-              )
-              .children(
-                this.approvals.map((ap) =>
-                  v_flex()
-                    .w_full()
-                    .min_w(0)
-                    .gap(6)
-                    .px(8)
-                    .py(6)
-                    .rounded(6)
-                    .bg(t.raised)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(
-                      div()
-                        .w_full()
-                        .min_w(0)
-                        .whitespace_normal()
-                        .text_size(11.5)
-                        .font_medium()
-                        .child(`${ap.project_id}${ap.task_key ? ` · ${ap.task_key}` : ""} (${ap.kind})`)
-                    )
-                    .when(Boolean(ap.human_summary), (el) =>
-                      el.child(
-                        div()
-                          .w_full()
-                          .min_w(0)
-                          .whitespace_normal()
-                          .text_size(10.5)
-                          .text_color(t.muted)
-                          .child(ap.human_summary)
-                      )
-                    )
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .gap(6)
-                        .justify_end()
-                        .child(
-                          btn(`ap-ok-${ap.approval_id}`, "Approve", (_ev, clickCx) =>
-                            this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/approve`)
-                          )
-                        )
-                        .child(
-                          btn(
-                            `ap-no-${ap.approval_id}`,
-                            "Reject",
-                            (_ev, clickCx) => this.triggerAction(clickCx, `/api/v1/approvals/${ap.approval_id}/reject`),
-                            true
-                          )
-                        )
-                    )
-                )
-              )
+            this.intakeOpen
+              ? this.renderIntakeView(t)
+              : this.activeTab === "tasks"
+                ? this.selectedTaskRef
+                  ? this.renderTaskDetail(t)
+                  : this.renderTasksFeed(t)
+                : this.activeTab === "projects"
+                  ? this.selectedProjectId
+                    ? this.renderProjectDetail(t)
+                    : this.renderProjectsList(t)
+                  : this.renderCostsTab(t)
           )
       );
   }

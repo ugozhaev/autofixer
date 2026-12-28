@@ -199,6 +199,7 @@ class ModelRouter:
         schema: dict[str, Any],
         allow_project_paused: bool = False,
         agentic: AgenticContext | None = None,
+        stage: str = "",
     ) -> tuple[ProviderResult, float]:
         if self.budgets is not None:
             self.budgets.check_allowed(
@@ -214,5 +215,16 @@ class ModelRouter:
             result = provider.structured(prompt, schema)
         cost = tier.estimate_cost(result.input_tokens, result.output_tokens)
         if self.budgets is not None:
-            self.budgets.record_usage(project_id, run_id, result.total_tokens, cost)
+            self.budgets.record_usage(
+                project_id,
+                run_id,
+                result.total_tokens,
+                cost,
+                model=tier.model,
+                provider=tier.provider,
+                tier=tier.name,
+                stage=stage,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+            )
         return result, cost

@@ -1,4 +1,5 @@
 """Verification runner protocol and local isolated-directory runner for offline checks."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -31,9 +32,12 @@ def _apply_overlay(dest: Path, files: dict[str, str]) -> None:
 
 
 def _run_shell_cmd(command: str, cwd: Path, timeout_s: int) -> tuple[bool, str]:
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = subprocess.run(
         ["sh", "-c", command],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         timeout=timeout_s,

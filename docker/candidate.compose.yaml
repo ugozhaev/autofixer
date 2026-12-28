@@ -16,5 +16,7 @@ services:
       cpu: 300
       fsize: 16777216
     working_dir: /tmp
+    environment:
+      PYTHONDONTWRITEBYTECODE: '1'
     tmpfs:
       - /tmp:size=128m,noexec,nosuid,nodev,mode=1777

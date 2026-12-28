@@ -260,6 +260,45 @@ class TestTrackersAndPoller(unittest.TestCase):
         moved = vibe.move_to_active_sprint(pending[1], idempotency_key="idem-move-1")
         self.assertEqual(moved.sprint_id, "sp-1")
 
+    def test_vibe_and_inmemory_update_task_description_and_conflict(self):
+        from autofixer.trackers.base import ConflictError
+
+        seen_calls: list[tuple[str, dict]] = []
+
+        def transport(tool, args):
+            seen_calls.append((tool, dict(args)))
+            if tool == "update_task":
+                if args.get("expectedVersion") != 1:
+                    raise ConflictError("stale version")
+                return {
+                    "task": {
+                        "key": args["taskKey"],
+                        "version": 2,
+                        "title": "Demo",
+                        "description": args.get("description", ""),
+                        "columnName": args.get("column", "TO DO"),
+                    }
+                }
+            return {}
+
+        vibe = VibeTracker(TrackerConfig(board_id="v1", type="vibe", project="DEMO"), transport=transport)
+        t = Task(board_id="v1", key="DEMO-7", version=1, title="Demo", description="Old", status="IN PROGRESS")
+        upd = vibe.update_task(t, description="New details", column="TO DO", idempotency_key="upd-1")
+        self.assertEqual(upd.version, 2)
+        self.assertEqual(upd.description, "New details")
+        self.assertEqual(upd.status, "TO DO")
+        self.assertEqual(seen_calls[-1][1]["contentFormat"], "markdown")
+
+        # InMemoryTracker optimistic locking + idempotency
+        mem = InMemoryTracker(TrackerConfig(board_id="m1", type="vibe", project="MEM"), optimistic_locking=True)
+        mem.seed(Task(board_id="m1", key="MEM-1", version=1, title="One", description="Initial", status="IN PROGRESS"))
+        u1 = mem.update_task(mem.get_task("MEM-1"), description="Updated", column="TO DO", idempotency_key="m-upd-1")
+        u2 = mem.update_task(Task(board_id="m1", key="MEM-1", version=1, title="One", description="Initial", status="IN PROGRESS"), description="Updated", column="TO DO", idempotency_key="m-upd-1")
+        self.assertEqual(u1.version, 2)
+        self.assertEqual(u2.version, 2)
+        self.assertEqual(mem.get_task("MEM-1").description, "Updated")
+        with self.assertRaises(ConflictError):
+            mem.update_task(Task(board_id="m1", key="MEM-1", version=1, title="One", description="x", status="TO DO"), description="Stale", idempotency_key="m-upd-2")
 
     def test_vibe_get_tasks_batch_chunks_without_comments_and_no_401_retry(self):
         calls: list[tuple[str, dict]] = []
@@ -404,6 +443,108 @@ class TestTrackersAndPoller(unittest.TestCase):
             self.assertEqual(len(mem.comments_for("DEMO-1")), 1)
             events = store.list_events(project_id="proj-a", limit=10)
             self.assertTrue(any(e["stage"] == "tracker_outbox" and e["state"] == "confirmed" for e in events))
+
+    def test_github_and_forgejo_closed_state_and_done_transitions_and_vibe_list_sprints(self):
+        gh_reqs: list[tuple[str, str, dict | None]] = []
+
+        def gh_http(method, path, body):
+            gh_reqs.append((method, path, body))
+            if method == "GET" and path.endswith("/issues/5"):
+                return {
+                    "number": 5,
+                    "state": "closed",
+                    "title": "Closed issue",
+                    "body": "desc",
+                    "labels": [{"name": "autofix"}, {"name": "needs-rework"}],
+                    "html_url": "https://github.com/o/r/issues/5",
+                }
+            if method == "GET" and "/comments" in path:
+                return []
+            if method == "PATCH":
+                return {
+                    "number": 5,
+                    "state": body.get("state", "open") if body else "open",
+                    "title": "Closed issue",
+                    "body": "desc",
+                    "labels": [{"name": lbl} for lbl in (body.get("labels", []) if body else [])],
+                    "html_url": "https://github.com/o/r/issues/5",
+                }
+            return {}
+
+        gh = GitHubIssuesTracker(
+            TrackerConfig(
+                board_id="gh",
+                type="github",
+                repo="o/r",
+                todo="autofix",
+                progress="in-progress",
+                review="in-review",
+                rework="needs-rework",
+                done="closed",
+            ),
+            http_call=gh_http,
+        )
+        t_closed = gh.get_task("GH-5")
+        self.assertEqual(t_closed.status, "closed")
+
+        open_task = Task(
+            board_id="gh",
+            key="GH-5",
+            version=1,
+            title="Open",
+            description="d",
+            status="in-progress",
+            labels=("autofix", "in-progress", "bug"),
+        )
+        closed_after = gh.transition(open_task, "closed", idempotency_key="gh-close-1")
+        self.assertEqual(closed_after.status, "closed")
+        patch_call = next(b for m, _, b in gh_reqs if m == "PATCH")
+        self.assertEqual(patch_call["state"], "closed")
+        self.assertEqual(patch_call["labels"], ["bug"])
+
+        fj_reqs: list[tuple[str, str, dict | None]] = []
+
+        def fj_http(method, path, body):
+            fj_reqs.append((method, path, body))
+            if method == "GET" and path.endswith("/issues/9"):
+                return {
+                    "number": 9,
+                    "state": "closed",
+                    "title": "FJ closed",
+                    "body": "",
+                    "labels": [{"name": "in-progress"}],
+                    "html_url": "https://git.example/o/r/issues/9",
+                }
+            if method == "GET" and "/comments" in path:
+                return []
+            return {}
+
+        fj = ForgejoIssuesTracker(
+            TrackerConfig(board_id="fj", type="forgejo", endpoint="https://git.example", repo="o/r", done="closed"),
+            http_call=fj_http,
+        )
+        self.assertEqual(fj.get_task("FJ-9").status, "closed")
+        fj_res = fj.transition(
+            Task(board_id="fj", key="FJ-9", version=1, title="t", description="", status="IN PROGRESS"),
+            "DONE",
+            idempotency_key="fj-close-1",
+        )
+        self.assertEqual(fj_res.status, "closed")
+        self.assertTrue(any(m == "PATCH" and b == {"state": "closed"} for m, _, b in fj_reqs))
+
+        def vibe_transport(tool, args):
+            self.assertEqual(tool, "list_sprints")
+            self.assertEqual(args["status"], ["active", "closed"])
+            return {
+                "items": [
+                    {"id": "sp-2", "name": "Sprint 2", "status": "active", "startDay": "2027-01-04", "endDay": "2027-01-10"},
+                    {"id": "sp-1", "name": "Sprint 1", "status": "closed", "startDay": "2026-12-28", "endDay": "2027-01-03"},
+                ]
+            }
+
+        vibe = VibeTracker(TrackerConfig(board_id="v1", type="vibe", project="DEMO"), transport=vibe_transport)
+        sprints = vibe.list_sprints(statuses=("active", "closed"))
+        self.assertEqual([(s.id, s.status) for s in sprints], [("sp-2", "active"), ("sp-1", "closed")])
 
 
 if __name__ == "__main__":

@@ -65,11 +65,34 @@ class InMemoryTracker:
         self._comments: dict[str, list[str]] = {}
         self._seen_idem: set[str] = set()
         self._active_sprint: SprintInfo | None = None
+        self._sprints: dict[str, SprintInfo] = {}
         self._seq = 0
 
     def set_active_sprint(self, sprint: SprintInfo | None) -> None:
         with self._lock:
             self._active_sprint = sprint
+            if sprint is not None and sprint.id:
+                self._sprints[sprint.id] = sprint
+
+    def set_sprints(self, sprints: list[SprintInfo]) -> None:
+        with self._lock:
+            self._sprints = {s.id: s for s in sprints if s.id}
+            active = next((s for s in sprints if s.status.strip().lower() == "active"), None)
+            self._active_sprint = active
+
+    def list_sprints(
+        self,
+        *,
+        statuses: tuple[str, ...] = ("active", "closed"),
+        limit: int = 20,
+    ) -> list[SprintInfo]:
+        wanted = {s.strip().lower() for s in statuses}
+        with self._lock:
+            items = [
+                sp for sp in self._sprints.values()
+                if not wanted or sp.status.strip().lower() in wanted
+            ]
+            return items[:limit]
 
     def get_active_sprint(self) -> SprintInfo | None:
         with self._lock:
@@ -167,6 +190,32 @@ class InMemoryTracker:
             if self.capabilities.optimistic_locking and current.version != task.version:
                 raise ConflictError(f"version mismatch for {task.key}")
             updated = replace(current, status=column, version=current.version + 1)
+            self._tasks[task.key] = updated
+            self._seen_idem.add(idempotency_key)
+            return updated
+
+    def update_task(
+        self,
+        task: Task,
+        *,
+        description: str | None = None,
+        column: str | None = None,
+        idempotency_key: str,
+    ) -> Task:
+        with self._lock:
+            if idempotency_key in self._seen_idem:
+                return self._tasks[task.key]
+            current = self._tasks.get(task.key)
+            if current is None:
+                raise TrackerError(f"task not found: {task.key}")
+            if self.capabilities.optimistic_locking and current.version != task.version:
+                raise ConflictError(f"version mismatch for {task.key}")
+            updated = replace(
+                current,
+                description=description if description is not None else current.description,
+                status=column if column else current.status,
+                version=current.version + 1,
+            )
             self._tasks[task.key] = updated
             self._seen_idem.add(idempotency_key)
             return updated

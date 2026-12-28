@@ -53,14 +53,18 @@ class GitHubIssuesTracker:
 
     def _to_task(self, issue: dict[str, Any]) -> Task:
         labels = tuple(lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (issue.get("labels") or []))
-        status = self.config.todo
-        candidates = (self.config.progress, self.config.review, self.config.rework) + (
-            (self.config.approval,) if self.config.approval else ()
-        )
-        for candidate in candidates:
-            if candidate in labels:
-                status = candidate
-                break
+        raw_state = str(issue.get("state") or "").strip().lower()
+        if raw_state == "closed":
+            status = "closed"
+        else:
+            status = self.config.todo
+            candidates = (self.config.progress, self.config.review, self.config.rework) + (
+                (self.config.approval,) if self.config.approval else ()
+            )
+            for candidate in candidates:
+                if candidate in labels:
+                    status = candidate
+                    break
         num = int(issue["number"])
         return Task(
             board_id=self.config.board_id,
@@ -133,9 +137,21 @@ class GitHubIssuesTracker:
         if self.config.approval:
             state_labels.add(self.config.approval)
         new_labels = [lbl for lbl in task.labels if lbl not in state_labels]
-        if column != self.config.todo:
-            new_labels.append(column)
-        updated = self._request("PATCH", f"/repos/{self.config.repo}/issues/{num}", {"labels": new_labels})
+        done_targets = {"closed", "done", self.config.done.strip().lower()}
+        closing = column.strip().lower() in done_targets
+        patch_body: dict[str, Any]
+        if closing:
+            new_labels = [lbl for lbl in new_labels if lbl != self.config.todo]
+            patch_body = {"state": "closed", "labels": new_labels}
+            effective_status = "closed"
+        else:
+            if column != self.config.todo:
+                new_labels.append(column)
+            patch_body = {"labels": new_labels}
+            if task.status.strip().lower() == "closed":
+                patch_body["state"] = "open"
+            effective_status = column
+        updated = self._request("PATCH", f"/repos/{self.config.repo}/issues/{num}", patch_body)
         t = self._to_task(updated)
         return Task(
             board_id=t.board_id,
@@ -143,7 +159,7 @@ class GitHubIssuesTracker:
             version=task.version + 1,
             title=t.title,
             description=t.description,
-            status=column,
+            status=effective_status,
             labels=tuple(new_labels),
             url=t.url,
             metadata=t.metadata,

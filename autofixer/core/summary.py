@@ -190,6 +190,21 @@ def format_approval_summary(approval: dict[str, Any]) -> str:
         lines.append("Нужно: подтвердить, актуальна ли задача для работы.")
         return "\n".join(lines)
 
+    if kind == "intake_routing":
+        raw_cls = payload.get("classification")
+        cls_map: dict[str, Any] = raw_cls if isinstance(raw_cls, dict) else {}
+        suggested = str(payload.get("suggested_project_id") or "").strip()
+        rationale = _short_sentences(cls_map.get("rationale"), max_sentences=2, max_len=200)
+        snippet = _short_sentences(payload.get("text"), max_sentences=2, max_len=160)
+        if snippet:
+            lines.append(f"Запрос: {snippet}")
+        if suggested:
+            lines.append(f"Предложен проект: {suggested}")
+        if rationale:
+            lines.append(f"Анализ: {rationale}")
+        lines.append("Нужно: выбрать проект для создания тикета или оставить как идею в инбоксе.")
+        return "\n".join(lines)
+
     # Generic fallback (e.g., monitor proposal)
     summary = _short_sentences(payload.get("summary") or payload.get("message") or payload.get("plan"), max_sentences=2, max_len=240)
     if summary:

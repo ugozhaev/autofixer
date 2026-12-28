@@ -1,9 +1,102 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const STORAGE_KEY = "autofixer_bearer_token";
-  const token = () => $("token").value.trim();
+  let sessionToken = "";
+  let tgWebApp = null;
+  const token = () => sessionToken || ($("token") ? $("token").value.trim() : "");
+
+  const STATUS_BUCKETS = [
+    { id: "all", label: "Все", dot: "dot-muted" },
+    { id: "active", label: "В работе", dot: "dot-active" },
+    { id: "queued", label: "Очередь", dot: "dot-queued" },
+    { id: "attention", label: "Действие", dot: "dot-attention" },
+    { id: "problem", label: "Проблемы", dot: "dot-problem" },
+    { id: "done", label: "Готово", dot: "dot-done" },
+  ];
+
+  const SORT_OPTIONS = [
+    { id: "attention", label: "Внимание" },
+    { id: "updated", label: "Свежие" },
+    { id: "cost", label: "Цена" },
+    { id: "attempts", label: "Попытки" },
+  ];
+
+  const COST_PERIODS = [
+    { id: "today", label: "Сегодня" },
+    { id: "7d", label: "7д" },
+    { id: "30d", label: "30д" },
+    { id: "all", label: "Всё" },
+  ];
+
+  const COST_DIMS = [
+    { id: "model", label: "Модели" },
+    { id: "task", label: "Задачи" },
+    { id: "project", label: "Проекты" },
+    { id: "day", label: "Дни" },
+  ];
+
+  const STATUS_LABELS = {
+    running: "в работе",
+    queued: "в очереди",
+    awaiting_approval: "аппрув",
+    published: "PR готов",
+    in_review: "на ревью",
+    approved: "одобрено",
+    merged: "смёржено",
+    already_done: "уже готово",
+    closed_externally: "закрыто",
+    failed: "ошибка",
+    blocked: "ждёт блокер",
+    rejected: "отклонено",
+    needs_info: "нужно инфо",
+    needs_human: "нужен человек",
+    budget_exhausted: "лимит",
+    paused: "пауза",
+    held: "не брать",
+    skipped_type: "пропущено",
+    obsolete: "устарело",
+  };
+
+  const MODE_LABELS = {
+    chat: "AI-чат",
+    note: "инфо",
+    note_and_requeue: "инфо + в работу",
+    intake: "идея",
+  };
+
+  const LIMIT_FIELDS = [
+    { key: "daily_cost_usd", label: "Дневной лимит (USD)", step: "0.5" },
+    { key: "daily_tokens", label: "Дневной лимит токенов", step: "100000" },
+    { key: "max_cost_usd_per_task", label: "Лимит на задачу (USD)", step: "0.5" },
+    { key: "max_tokens_per_task", label: "Токенов на задачу", step: "50000" },
+    { key: "max_concurrency", label: "Макс. параллельных задач", step: "1" },
+  ];
+
+  const state = {
+    activeTab: "tasks", // "tasks" | "projects" | "costs"
+    status: null,
+    projects: [],
+    tasks: [],
+    statusCounts: { all: 0, active: 0, queued: 0, attention: 0, problem: 0, done: 0 },
+    archivedDoneCount: 0,
+    filters: { statusGroup: "all", projectId: "", workType: "", query: "", sort: "attention", includeArchived: false },
+    selectedTask: null,
+    taskDetail: null,
+    selectedAttemptId: "",
+    attemptRunDetail: null,
+    detailSubTab: "overview",
+    diffCache: {},
+    mergeState: {},
+    selectedProjectId: null,
+    projectDetail: null,
+    sprintCache: {},
+    costs: { period: "7d", projectId: "", dim: "model", data: null },
+    modal: null, // { type: "limits"|"task"|"project", projectId, taskKey, title, messages, busy, error, notice, draft, createTicket }
+  };
+
   let sseAbort = null;
   let pollTimer = null;
+  let searchTimer = null;
 
   function loadInitialToken() {
     const hash = window.location.hash || "";
@@ -21,182 +114,1961 @@
     if (saved) $("token").value = saved;
   }
 
+  function showError(msg) {
+    const el = $("errorBanner");
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+    } else {
+      el.classList.remove("hidden");
+      el.textContent = String(msg);
+    }
+  }
+
+  function extractErrorMessage(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "Неизвестная ошибка";
+    try {
+      const obj = JSON.parse(s);
+      if (obj && (obj.detail || obj.error)) return String(obj.detail || obj.error);
+    } catch (_) {}
+    return s;
+  }
+
+  async function copyTextSafe(text) {
+    const str = String(text || "");
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(str);
+        return true;
+      } catch (_) {}
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function syncMobileNav() {
+    const hasDetail =
+      (state.activeTab === "tasks" && Boolean(state.selectedTask)) ||
+      (state.activeTab === "projects" && Boolean(state.selectedProjectId));
+    const drawerOpen = Boolean($("intakeDrawer") && !$("intakeDrawer").classList.contains("hidden"));
+    document.body.classList.toggle("detail-open", hasDetail);
+    const filterHdr = $("tasksFilterHeader");
+    if (filterHdr) {
+      filterHdr.classList.toggle("hidden", state.activeTab !== "tasks" || hasDetail);
+    }
+    if (tgWebApp && tgWebApp.BackButton) {
+      if (state.modal || hasDetail || drawerOpen) tgWebApp.BackButton.show();
+      else tgWebApp.BackButton.hide();
+    }
+  }
+
+  function handleMobileBack() {
+    if (state.modal) {
+      closeModal();
+      return;
+    }
+    if ($("intakeDrawer") && !$("intakeDrawer").classList.contains("hidden")) {
+      $("intakeDrawer").classList.add("hidden");
+      syncMobileNav();
+      return;
+    }
+    if (state.activeTab === "tasks" && state.selectedTask) {
+      state.selectedTask = null;
+      state.taskDetail = null;
+      renderTaskList();
+      renderTaskDetail();
+      syncMobileNav();
+      return;
+    }
+    if (state.activeTab === "projects" && state.selectedProjectId) {
+      state.selectedProjectId = null;
+      state.projectDetail = null;
+      renderProjectList();
+      renderProjectDetail();
+      syncMobileNav();
+    }
+  }
+
   async function api(path, method = "GET", body = null) {
     const t = token();
-    if (!t) throw new Error("Enter Bearer token and click Connect");
+    if (!t) throw new Error("Введите Bearer token и нажмите Connect");
     const headers = { Authorization: "Bearer " + t };
     if (body !== null) headers["Content-Type"] = "application/json";
-    if (method === "POST") headers["Idempotency-Key"] = "web-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+    if (method === "POST") {
+      headers["Idempotency-Key"] = "web-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+    }
     const resp = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
-    if (!resp.ok) throw new Error(await resp.text());
+    if (!resp.ok) throw new Error(extractErrorMessage(await resp.text()));
     return resp.json();
   }
 
-  async function refresh() {
-    const [status, runsData, approvalsData, eventsData] = await Promise.all([
-      api("/api/v1/status"),
-      api("/api/v1/runs?limit=20"),
-      api("/api/v1/approvals?status=pending"),
-      api("/api/v1/events/recent?limit=25"),
-    ]);
-    $("statusBox").textContent = JSON.stringify(status, null, 2);
+  function formatTokens(n) {
+    const val = Number(n || 0);
+    if (val >= 1000000) return `${(val / 1000000).toFixed(1)}M`;
+    if (val >= 1000) return `${(val / 1000).toFixed(1)}k`;
+    return String(val);
+  }
 
-    const runsBox = $("runsBox");
-    runsBox.innerHTML = runsData.runs.length ? "" : "No runs yet";
-    for (const run of runsData.runs) {
-      const div = document.createElement("div");
-      div.className = "item item-col";
-      const header = document.createElement("div");
-      header.className = "item-head";
-      const title = document.createElement("span");
-      const cost = typeof run.cost_usd === "number" ? ` $${run.cost_usd.toFixed(3)}` : "";
-      const strong = document.createElement("strong");
-      strong.textContent = `${run.project_id}/${run.task_key}`;
-      title.append(strong, document.createTextNode(` [${run.status}]${cost}${run.branch ? " · " + run.branch : ""}`));
-      const btn = document.createElement("button");
-      btn.textContent = "Diff";
-      btn.onclick = async () => {
-        const diff = await api(`/api/v1/runs/${encodeURIComponent(run.run_id)}/diff`);
-        $("diffBox").textContent = diff.diff || "(no diff recorded)";
-      };
-      header.append(title, btn);
-      div.appendChild(header);
-      const hasPrs = Boolean(run.pr_urls && Object.keys(run.pr_urls).length);
-      if (run.human_summary) {
-        const cleanSummary = hasPrs
-          ? String(run.human_summary).replace(/\n?PR:\n(?:- [^\n]+\n?)*/g, "").trim()
-          : run.human_summary;
-        if (cleanSummary) {
-          const summary = document.createElement("div");
-          summary.className = "summary";
-          summary.textContent = cleanSummary;
-          div.appendChild(summary);
-        }
+  function formatRelTime(iso) {
+    if (!iso) return "";
+    const ts = Date.parse(iso);
+    if (Number.isNaN(ts)) return String(iso).slice(11, 16);
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return `${diffSec}с назад`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}м назад`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}ч назад`;
+    return `${Math.floor(diffSec / 86400)}д назад`;
+  }
+
+  function stripPrBlock(text) {
+    return String(text || "").replace(/\n?PR:\n(?:- [^\n]+\n?)*/g, "").trim();
+  }
+
+  function statusBadgeText(task) {
+    const eff = task.effective_status || task.status || "";
+    if (eff === "running" && task.current_stage) return `в работе: ${task.current_stage}`;
+    if (eff === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length) {
+      return task.blocked_by[0].badge || `ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`;
+    }
+    if (task.pending_approval) return "аппрув";
+    return STATUS_LABELS[eff] || eff || "-";
+  }
+
+  function groupDotClass(group) {
+    if (group === "active") return "dot-active";
+    if (group === "queued") return "dot-queued";
+    if (group === "attention") return "dot-attention";
+    if (group === "problem") return "dot-problem";
+    if (group === "done") return "dot-done";
+    return "dot-muted";
+  }
+
+  function groupPillClass(group) {
+    if (group === "active") return "pill pill-active";
+    if (group === "queued") return "pill pill-queued";
+    if (group === "attention") return "pill pill-attention";
+    if (group === "problem") return "pill pill-problem";
+    if (group === "done") return "pill pill-done";
+    return "pill";
+  }
+
+  function serviceStatusLabel(status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "ok") return "OK";
+    if (s === "auth_error") return "Auth";
+    if (s === "unreachable") return "Недоступен";
+    if (s === "error") return "Ошибка";
+    return "...";
+  }
+
+  function serviceDotClass(status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "ok") return "dot-done";
+    if (s === "auth_error" || s === "unreachable" || s === "error") return "dot-danger";
+    return "dot-muted";
+  }
+
+  function serviceTooltip(svc, clickable = false) {
+    const parts = [`${svc.name} (${svc.kind}): ${serviceStatusLabel(svc.status)}`];
+    if (svc.detail) parts.push(svc.detail);
+    if (svc.latency_ms) parts.push(`${svc.latency_ms}ms`);
+    if (svc.checked_at) parts.push(formatRelTime(svc.checked_at));
+    if (clickable) parts.push("клик — перепроверить");
+    return parts.join(" · ");
+  }
+
+  async function recheckServices(projectId = "") {
+    try {
+      await api("/api/v1/services/check", "POST", projectId ? { project_id: projectId } : {});
+      await refreshAll();
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  async function setTaskQueue(projectId, taskKey, payload) {
+    try {
+      await api(
+        `/api/v1/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(taskKey)}/queue`,
+        "POST",
+        payload
+      );
+      await refreshAll();
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  function trackerLabel(type) {
+    const t = String(type || "").toLowerCase();
+    if (t === "github") return "GitHub";
+    if (t === "vibe") return "Vibe";
+    if (t === "forgejo") return "Forgejo";
+    if (t === "memory") return "Memory";
+    return type ? String(type) : "";
+  }
+
+  function formatBoardLabel(task) {
+    const tr = trackerLabel(task.tracker_type);
+    const bid = task.board_id || "";
+    if (tr && bid) return `${tr} (${bid})`;
+    return tr || bid || "";
+  }
+
+  function buildTasksQuery() {
+    const p = new URLSearchParams();
+    if (state.filters.projectId) p.set("project_id", state.filters.projectId);
+    if (state.filters.statusGroup && state.filters.statusGroup !== "all") p.set("status_group", state.filters.statusGroup);
+    if (state.filters.workType) p.set("work_type", state.filters.workType);
+    if (state.filters.query) p.set("q", state.filters.query);
+    if (state.filters.includeArchived) p.set("include_archived", "true");
+    p.set("sort", state.filters.sort || "attention");
+    p.set("limit", "100");
+    return `/api/v1/tasks?${p.toString()}`;
+  }
+
+  function buildCostsQuery() {
+    const p = new URLSearchParams();
+    p.set("period", state.costs.period || "7d");
+    if (state.costs.projectId) p.set("project_id", state.costs.projectId);
+    return `/api/v1/costs?${p.toString()}`;
+  }
+
+  function h(tag, attrs = {}, ...children) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "class") el.className = v;
+      else if (k.startsWith("on") && typeof v === "function") el[k] = v;
+      else if (k === "style" && typeof v === "object") Object.assign(el.style, v);
+      else if (k === "value") el.value = String(v);
+      else if (k === "checked") el.checked = Boolean(v);
+      else el.setAttribute(k, v === true ? "" : String(v));
+    }
+    for (const c of children.flat()) {
+      if (c === null || c === undefined || c === false) continue;
+      el.append(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+    return el;
+  }
+
+  // --- Rendering ---
+
+  function renderTopBar() {
+    const budgets = state.status?.budgets || {};
+    const paused = Boolean(budgets.global_paused);
+    const cost = Number(budgets.global_daily_cost_usd ?? 0).toFixed(2);
+    const limCost = Number(budgets.global_limits?.daily_cost_usd ?? 0).toFixed(0);
+    const slots = Number(budgets.active_global ?? 0);
+    const maxSlots = Number(budgets.global_limits?.max_concurrency ?? 0);
+
+    $("globalDot").className = "dot " + (state.status ? (paused ? "dot-danger" : "dot-done") : "dot-muted");
+    const badge = $("globalBadge");
+    badge.className = "pill " + (state.status ? (paused ? "pill-problem" : "pill-done") : "");
+    badge.textContent = state.status ? (paused ? "PAUSED" : "ACTIVE") : "OFFLINE";
+    const costText = Number(limCost) > 0 ? `$${cost}/$${limCost}` : `$${cost}`;
+    const slotsText = maxSlots > 0 ? `${slots}/${maxSlots}` : `${slots}`;
+    $("globalMetrics").textContent = state.status ? `${slotsText} · ${costText}` : "Не подключено";
+
+    const svcWrap = $("serviceBadges");
+    if (svcWrap) {
+      svcWrap.innerHTML = "";
+      for (const svc of state.status?.services || []) {
+        const bad = ["auth_error", "unreachable", "error"].includes(svc.status);
+        svcWrap.append(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "svc-pill" + (bad ? " svc-bad" : ""),
+              title: serviceTooltip(svc, true),
+              onclick: () => recheckServices(),
+            },
+            h("span", { class: "dot " + serviceDotClass(svc.status) }),
+            h("span", {}, svc.name),
+            bad ? h("span", { class: "svc-err-tag" }, serviceStatusLabel(svc.status)) : null
+          )
+        );
       }
-      if (hasPrs) {
-        const prRow = document.createElement("div");
-        prRow.className = "pr-links";
-        for (const [alias, url] of Object.entries(run.pr_urls).sort()) {
-          if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
-            const chip = document.createElement("span");
-            chip.className = "pr-chip";
-            const a = document.createElement("a");
-            a.href = url;
-            a.target = "_blank";
-            a.rel = "noopener noreferrer";
-            a.title = url;
-            a.textContent = `PR: ${alias} ↗`;
-            const cp = document.createElement("button");
-            cp.type = "button";
-            cp.className = "copy-btn";
-            cp.textContent = "Copy";
-            cp.onclick = async () => {
+    }
+
+    const pBtn = $("pauseToggleBtn");
+    pBtn.textContent = paused ? "Resume" : "Pause";
+    pBtn.className = paused ? "btn-sm" : "btn-sm btn-danger";
+
+    $("tabTasksCount").textContent = String(state.statusCounts.all ?? state.tasks.length);
+    $("tabProjectsCount").textContent = String(state.projects.length);
+    $("tabCostsAmount").textContent = `$${cost}`;
+    $("tabTasksDot").classList.toggle("hidden", Number(state.statusCounts.attention ?? 0) === 0);
+    $("tabProjectsDot").classList.toggle("hidden", !state.projects.some((p) => p.paused));
+
+    const sel = $("ideaProject");
+    const curVal = sel.value;
+    sel.innerHTML = "";
+    sel.append(h("option", { value: "" }, "Проект (авто)"));
+    for (const p of state.projects) sel.append(h("option", { value: p.id }, p.id));
+    sel.value = curVal;
+  }
+
+  function renderTabsVisibility() {
+    const tab = state.activeTab;
+    $("tasksTab").classList.toggle("hidden", tab !== "tasks");
+    $("projectsTab").classList.toggle("hidden", tab !== "projects");
+    $("costsTab").classList.toggle("hidden", tab !== "costs");
+    for (const [id, name] of [
+      ["tabTasksBtn", "tasks"],
+      ["tabProjectsBtn", "projects"],
+      ["tabCostsBtn", "costs"],
+    ]) {
+      $(id).classList.toggle("active", tab === name);
+      $(id).setAttribute("aria-selected", String(tab === name));
+    }
+    syncMobileNav();
+  }
+
+  function renderSortChips() {
+    const wrap = $("taskSortChips");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    wrap.append(h("span", { class: "sort-label" }, "Сорт:"));
+    for (const opt of SORT_OPTIONS) {
+      wrap.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "chip" + (state.filters.sort === opt.id ? " active" : ""),
+            onclick: () => {
+              state.filters.sort = opt.id;
+              renderSortChips();
+              loadTasksOnly();
+            },
+          },
+          opt.label
+        )
+      );
+    }
+  }
+
+  function renderStatusSummary() {
+    const bar = $("statusSummaryBar");
+    bar.innerHTML = "";
+    for (const b of STATUS_BUCKETS) {
+      const count = Number(state.statusCounts[b.id] ?? 0);
+      bar.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "stat-chip" + (state.filters.statusGroup === b.id ? " active" : ""),
+            onclick: () => {
+              state.filters.statusGroup = b.id;
+              loadTasksOnly();
+            },
+          },
+          h("span", { class: "dot " + b.dot }),
+          h("span", {}, b.label),
+          h("strong", {}, String(count))
+        )
+      );
+    }
+    if (state.archivedDoneCount > 0 || state.filters.includeArchived) {
+      bar.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "stat-chip" + (state.filters.includeArchived ? " active" : ""),
+            title: "Показать завершённые задачи прошлых спринтов и закрытые на бесспринтовых досках",
+            onclick: () => {
+              state.filters.includeArchived = !state.filters.includeArchived;
+              loadTasksOnly();
+            },
+          },
+          h("span", { class: "dot dot-muted" }),
+          h("span", {}, "Архив"),
+          h("strong", {}, String(state.archivedDoneCount))
+        )
+      );
+    }
+  }
+
+  function renderProjectFilterChips() {
+    const wrap = $("projectFilterChips");
+    wrap.innerHTML = "";
+    wrap.append(
+      h(
+        "button",
+        {
+          type: "button",
+          class: "chip" + (!state.filters.projectId ? " active" : ""),
+          onclick: () => {
+            state.filters.projectId = "";
+            loadTasksOnly();
+          },
+        },
+        "Все проекты"
+      )
+    );
+    for (const p of state.projects) {
+      wrap.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "chip" + (state.filters.projectId === p.id ? " active" : ""),
+            onclick: () => {
+              state.filters.projectId = state.filters.projectId === p.id ? "" : p.id;
+              loadTasksOnly();
+            },
+          },
+          p.id
+        )
+      );
+    }
+  }
+
+  function renderTaskList() {
+    const pane = $("taskListPane");
+    pane.innerHTML = "";
+    if (!state.tasks.length) {
+      pane.append(h("div", { class: "empty-state" }, "Нет задач по выбранным фильтрам"));
+      return;
+    }
+    for (const task of state.tasks) {
+      const isSelected =
+        state.selectedTask &&
+        state.selectedTask.project_id === task.project_id &&
+        state.selectedTask.task_key === task.task_key;
+      const eff = task.effective_status || task.status;
+      const isHeld = Boolean(task.held) || eff === "held";
+      const prCount = task.pr_urls ? Object.keys(task.pr_urls).length : 0;
+      const showCost = Number(task.attempts_count || 0) > 0 || Number(task.total_cost_usd || 0) > 0;
+      const attemptsStr =
+        task.attempts_count > 1
+          ? `v${task.task_version} · ×${task.attempts_count}`
+          : task.attempts_count > 0
+            ? `v${task.task_version}`
+            : "ожидает";
+      const boardSrc = formatBoardLabel(task);
+      const boardNote = task.board_status
+        ? boardSrc
+          ? `${boardSrc}: ${task.board_status}`
+          : `доска: ${task.board_status}`
+        : boardSrc;
+      const lastNote =
+        task.last_run_status && task.last_run_status !== eff
+          ? `посл.: ${STATUS_LABELS[task.last_run_status] || task.last_run_status}`
+          : "";
+      const meta = [task.project_id, task.work_type, attemptsStr, boardNote, lastNote, formatRelTime(task.updated_at)]
+        .filter(Boolean)
+        .join(" · ");
+      const qPos = task.queue_position;
+      const qPrio = Number(task.queue_priority || 0);
+      const prioArrow = qPrio > 0 ? "▲" : qPrio < 0 ? "▼" : "";
+      const qPosLabel = qPos !== null && qPos !== undefined ? `#${qPos}${prioArrow}` : "";
+      const qPosTip =
+        qPos !== null && qPos !== undefined
+          ? `Позиция в очереди: #${qPos}${qPrio ? ` (приоритет ${qPrio > 0 ? "+" : ""}${qPrio})` : ""}`
+          : "";
+      const canQueueCtrl = task.status_group === "queued" || isHeld;
+      const preview = task.pending_approval
+        ? `Аппрув (${task.pending_approval.kind}): ${task.pending_approval.human_summary || ""}`
+        : isHeld && task.hold_reason
+          ? `Не брать: ${task.hold_reason}`
+          : stripPrBlock(task.human_summary || "");
+
+      const queueBtn = (label, tip, payload, extraClass = "btn-secondary") =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: `btn-sm ${extraClass}`.trim(),
+            title: tip,
+            onclick: (ev) => {
+              ev.stopPropagation();
+              setTaskQueue(task.project_id, task.task_key, payload);
+            },
+          },
+          label
+        );
+
+      pane.append(
+        h(
+          "div",
+          {
+            role: "button",
+            tabindex: "0",
+            class:
+              "feed-card" +
+              (isSelected ? " selected" : "") +
+              (task.status_group === "attention" ? " needs-action" : "") +
+              (isHeld ? " held-card" : ""),
+            onclick: () => openTaskDetail(task.project_id, task.task_key),
+          },
+          h(
+            "div",
+            { class: "card-row" },
+            h("span", { class: "dot " + (isHeld ? "dot-muted" : groupDotClass(task.status_group)) }),
+            qPosLabel
+              ? h("span", { class: "pill pill-queue" + (qPrio > 0 ? " pill-attention" : ""), title: qPosTip }, qPosLabel)
+              : null,
+            h("span", { class: "card-key" }, task.task_key),
+            h("span", { class: isHeld ? "pill pill-held" : groupPillClass(task.status_group) }, statusBadgeText(task)),
+            h("span", { class: "card-spacer" }),
+            task.messages_count > 0 ? h("span", { class: "pill" }, `💬 ${task.messages_count}`) : null,
+            prCount > 0 ? h("span", { class: "pill pill-attention" }, `PR:${prCount}`) : null,
+            showCost ? h("span", { class: "card-cost" }, `$${Number(task.total_cost_usd || 0).toFixed(2)}`) : null
+          ),
+          task.task_title ? h("div", { class: "card-title", title: task.task_title }, task.task_title) : null,
+          h("div", { class: "card-meta" }, meta),
+          preview && preview !== "В работе" ? h("div", { class: "card-preview" }, preview) : null,
+          canQueueCtrl
+            ? h(
+                "div",
+                { class: "queue-actions" },
+                ...(isHeld
+                  ? [queueBtn("▶ В очередь", "Снять блокировку и вернуть задачу в очередь исполнения", { action: "unhold" }, "")]
+                  : [
+                      queueBtn("⤒", "Поднять в начало очереди", { action: "top" }),
+                      queueBtn("↑", "Подвинуть на позицию выше в очереди", { action: "up" }),
+                      queueBtn("↓", "Опустить на позицию ниже в очереди", { action: "down" }),
+                      queueBtn("⏸ Не брать", "Исключить задачу из автоматического запуска", { action: "hold" }),
+                    ])
+              )
+            : null
+        )
+      );
+    }
+  }
+
+  function renderTaskDetail() {
+    const pane = $("taskDetailPane");
+    pane.innerHTML = "";
+    if (!state.selectedTask) {
+      pane.append(h("div", { class: "empty-state" }, "Выберите задачу в ленте для просмотра деталей, этапов, диалога и diff"));
+      return;
+    }
+    if (!state.taskDetail) {
+      pane.append(h("div", { class: "empty-state" }, "Загрузка деталей задачи..."));
+      return;
+    }
+
+    const det = state.taskDetail;
+    const task = det.task;
+    const latestRun = det.latest_run;
+    const attempts = det.attempts || [];
+    const activeRun =
+      state.attemptRunDetail && state.attemptRunDetail.run_id === state.selectedAttemptId
+        ? state.attemptRunDetail
+        : latestRun;
+    const activeRunId = activeRun?.run_id || "";
+    const events = activeRun?.events || [];
+    const ap = det.pending_approval;
+    const prEntries = activeRun?.pr_urls ? Object.entries(activeRun.pr_urls).sort() : [];
+    const cleanSummary = activeRun?.human_summary
+      ? prEntries.length
+        ? stripPrBlock(activeRun.human_summary)
+        : activeRun.human_summary
+      : "";
+
+    const trName = trackerLabel(task.tracker_type);
+    const boardBadge = formatBoardLabel(task);
+    const ticketLink = task.ticket_url
+      ? h(
+          "a",
+          { href: task.ticket_url, target: "_blank", rel: "noopener noreferrer", class: "pill pill-attention" },
+          `${trName || "Тикет"} ↗`
+        )
+      : null;
+
+    const isHeld = Boolean(task.held) || (task.effective_status || task.status) === "held";
+    const blockers = Array.isArray(task.blocked_by) ? task.blocked_by : [];
+    const canUnblock =
+      task.status_group === "problem" ||
+      (task.effective_status || task.status) === "blocked" ||
+      Boolean(det.quarantined) ||
+      blockers.length > 0;
+    const qPos = task.queue_position;
+    const qPrio = Number(task.queue_priority || 0);
+
+    pane.append(
+      h(
+        "div",
+        { class: "detail-topbar" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "btn-sm btn-secondary",
+            onclick: handleMobileBack,
+          },
+          "← К задачам"
+        ),
+        h("span", { class: "card-spacer" }),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "btn-sm",
+            onclick: () => openTaskDialog(task.project_id, task.task_key, task.task_title || ""),
+          },
+          task.messages_count > 0 ? `Диалог (${task.messages_count})` : "Диалог"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "btn-sm btn-secondary",
+            onclick: async () => {
+              try {
+                await api(
+                  `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/sync`,
+                  "POST",
+                  {}
+                );
+                await refreshAll();
+              } catch (err) {
+                showError(err);
+              }
+            },
+          },
+          "Синхр."
+        ),
+        ticketLink
+      ),
+      h(
+        "div",
+        { class: "detail-header" },
+        h(
+          "div",
+          { class: "card-row wrap" },
+          h("span", { class: "dot " + (isHeld ? "dot-muted" : groupDotClass(task.status_group)) }),
+          qPos !== null && qPos !== undefined
+            ? h("span", { class: "pill pill-queue" + (qPrio > 0 ? " pill-attention" : "") }, `#${qPos}`)
+            : null,
+          h("strong", {}, task.task_key),
+          h("span", { class: isHeld ? "pill pill-held" : groupPillClass(task.status_group) }, statusBadgeText(task)),
+          h("span", { class: "card-spacer" }),
+          h("span", { class: "card-cost" }, task.project_id)
+        ),
+        task.task_title ? h("div", { class: "detail-title" }, task.task_title) : null,
+        blockers.length
+          ? h(
+              "div",
+              { class: "card-meta" },
+              `Ждёт блокер: ${blockers.map((b) => `${b.label || b.blocker_key}${b.reason ? ` (${b.reason})` : ""}`).join(", ")}`
+            )
+          : null,
+        h(
+          "div",
+          { class: "detail-meta-grid" },
+          h("span", {}, `Доска: ${[boardBadge, task.board_status].filter(Boolean).join(": ") || "-"}`),
+          h("span", {}, `Посл. попытка: ${STATUS_LABELS[task.last_run_status] || task.last_run_status || "-"}`),
+          h("span", {}, `Попыток: ${task.attempts_count}`),
+          h("span", {}, `Всего: $${Number(task.total_cost_usd || 0).toFixed(3)} (${formatTokens(task.total_tokens)} tok)`),
+          activeRun?.branch ? h("span", {}, `Ветка: ${activeRun.branch}`) : null
+        ),
+        canUnblock
+          ? h(
+              "div",
+              { class: "card-row wrap" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "btn-sm",
+                  title: "Снять карантин/блокеры и вернуть задачу в очередь (TO DO)",
+                  onclick: async () => {
+                    try {
+                      await api(
+                        `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/unblock`,
+                        "POST",
+                        {}
+                      );
+                      await refreshAll();
+                    } catch (err) {
+                      showError(err);
+                    }
+                  },
+                },
+                "Разблокировать → TO DO"
+              )
+            )
+          : null
+      )
+    );
+
+    if (task.status_group !== "done") {
+      const qSummary = isHeld
+        ? `Исключена из автозапуска${task.hold_reason ? ` (${task.hold_reason})` : ""}`
+        : qPos !== null && qPos !== undefined
+          ? `Позиция #${qPos}${qPrio ? ` · приоритет ${qPrio > 0 ? "+" : ""}${qPrio}` : ""}`
+          : qPrio
+            ? `Приоритет ${qPrio > 0 ? "+" : ""}${qPrio}`
+            : "Обычный порядок";
+      const detQBtn = (label, tip, payload, extraClass = "btn-secondary") =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: `btn-sm ${extraClass}`.trim(),
+            title: tip,
+            onclick: () => setTaskQueue(task.project_id, task.task_key, payload),
+          },
+          label
+        );
+      pane.append(
+        h(
+          "div",
+          { class: "action-box" + (isHeld ? " danger" : "") },
+          h(
+            "div",
+            { class: "card-row" },
+            h("h3", { style: { margin: 0 } }, "Очередь исполнения"),
+            h("span", { class: "card-meta" }, qSummary)
+          ),
+          h(
+            "div",
+            { class: "queue-actions" },
+            ...(isHeld
+              ? [detQBtn("▶ Вернуть в очередь", "Разрешить Autofixer снова брать эту задачу в работу", { action: "unhold" }, "")]
+              : [
+                  detQBtn("⤒ В начало", "Поставить задачу первой в очереди", { action: "top" }),
+                  detQBtn("↑ Выше", "Подвинуть на одну позицию выше в очереди", { action: "up" }),
+                  detQBtn("↓ Ниже", "Опустить на одну позицию ниже в очереди", { action: "down" }),
+                  detQBtn("⤓ В конец", "Поставить задачу последней в очереди", { action: "bottom" }),
+                  qPrio !== 0 ? detQBtn("Сброс", "Сбросить ручной приоритет к обычному порядку", { action: "reset" }) : null,
+                  detQBtn("⏸ Не брать в работу", "Исключить задачу из автоматического запуска", { action: "hold" }, "btn-danger"),
+                ])
+          )
+        )
+      );
+    }
+
+    if (det.quarantined) {
+      pane.append(
+        h(
+          "div",
+          { class: "action-box danger" },
+          h(
+            "div",
+            { class: "card-row" },
+            h("strong", { style: { color: "#f87171" } }, "Задача находится в карантине"),
+            h("span", { class: "card-spacer" }),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm",
+                onclick: async () => {
+                  try {
+                    await api(
+                      `/api/v1/quarantine/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/release`,
+                      "POST",
+                      {}
+                    );
+                    await refreshAll();
+                  } catch (err) {
+                    showError(err);
+                  }
+                },
+              },
+              "Снять карантин"
+            )
+          )
+        )
+      );
+    }
+
+    if (ap) {
+      pane.append(
+        h(
+          "div",
+          { class: "action-box attention" },
+          h("strong", { style: { color: "#60a5fa" } }, `Требуется одобрение: ${ap.kind}`),
+          ap.human_summary ? h("div", { style: { whiteSpace: "pre-wrap" } }, ap.human_summary) : null,
+          h(
+            "div",
+            { class: "card-row" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm",
+                onclick: async () => {
+                  try {
+                    await api(`/api/v1/approvals/${encodeURIComponent(ap.approval_id)}/approve`, "POST", {});
+                    await refreshAll();
+                  } catch (err) {
+                    showError(err);
+                  }
+                },
+              },
+              "Approve"
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm btn-danger",
+                onclick: async () => {
+                  try {
+                    await api(`/api/v1/approvals/${encodeURIComponent(ap.approval_id)}/reject`, "POST", {});
+                    await refreshAll();
+                  } catch (err) {
+                    showError(err);
+                  }
+                },
+              },
+              "Reject"
+            )
+          )
+        )
+      );
+    }
+
+    if (prEntries.length) {
+      const prRow = h("div", { class: "pr-links" });
+      for (const [alias, rawUrl] of prEntries) {
+        const url = String(rawUrl || "");
+        if (!url.startsWith("https://") && !url.startsWith("http://")) continue;
+        const cpBtn = h(
+          "button",
+          {
+            type: "button",
+            class: "btn-secondary btn-sm",
+            onclick: async () => {
               try {
                 await navigator.clipboard.writeText(url);
-                cp.textContent = "Copied";
-                setTimeout(() => { cp.textContent = "Copy"; }, 1500);
+                cpBtn.textContent = "Copied";
+                setTimeout(() => { cpBtn.textContent = "Copy"; }, 1400);
               } catch (_) {}
-            };
-            chip.append(a, cp);
-            prRow.appendChild(chip);
+            },
+          },
+          "Copy"
+        );
+        prRow.append(
+          h("span", { class: "pr-chip" }, h("a", { href: url, target: "_blank", rel: "noopener noreferrer", title: url }, `PR: ${alias} ↗`), cpBtn)
+        );
+      }
+
+      const prBox = h("div", { class: "action-box" }, h("h3", {}, `Pull Requests (${prEntries.length})`), prRow);
+
+      if (activeRun?.status === "published") {
+        const ms = state.mergeState[activeRunId];
+        const mergeWrap = h("div", { class: "merge-box" });
+        if (!ms) {
+          mergeWrap.append(h("button", { type: "button", class: "btn-sm", onclick: () => runMergePreflight(activeRunId) }, "Merge PRs"));
+        } else if (ms.loading) {
+          mergeWrap.append(h("span", { class: "merge-info" }, "Проверка конфликтов и статуса PR..."));
+        } else {
+          const pre = ms.preflight;
+          const blockers = pre && Array.isArray(pre.blockers) ? pre.blockers : [];
+          if (pre && pre.ready) {
+            mergeWrap.append(
+              h("span", { class: "merge-info" }, `Порядок: ${(pre.order || []).join(" -> ")} (конфликтов нет)`),
+              h("button", { type: "button", class: "btn-sm btn-danger", onclick: () => confirmMerge(activeRunId) }, "Confirm Merge")
+            );
+          } else {
+            mergeWrap.append(h("span", { class: "merge-info blocked" }, `Заблокировано: ${ms.error || blockers.join("; ") || "merge blocked"}`));
           }
+          mergeWrap.append(
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm btn-secondary",
+                onclick: () => {
+                  delete state.mergeState[activeRunId];
+                  renderTaskDetail();
+                },
+              },
+              "Отмена"
+            )
+          );
         }
-        if (prRow.childNodes.length) div.appendChild(prRow);
-        if (run.status === "published") {
-          const mergeBox = document.createElement("div");
-          mergeBox.className = "merge-box";
-          const askBtn = document.createElement("button");
-          askBtn.type = "button";
-          askBtn.textContent = "Merge PRs";
-          askBtn.onclick = async () => {
-            mergeBox.textContent = "Checking conflicts & PR status...";
+        prBox.append(mergeWrap);
+      }
+      pane.append(prBox);
+    }
+
+    pane.append(
+      h(
+        "div",
+        { class: "subtabs" },
+        ...[
+          { id: "overview", label: "Обзор" },
+          { id: "timeline", label: `Таймлайн (${events.length})` },
+          { id: "diff", label: "Diff" },
+        ].map((st) =>
+          h(
+            "button",
+            {
+              type: "button",
+              class: "chip" + (state.detailSubTab === st.id ? " active" : ""),
+              onclick: () => {
+                state.detailSubTab = st.id;
+                if (st.id === "diff" && activeRunId) loadDiff(activeRunId);
+                renderTaskDetail();
+              },
+            },
+            st.label
+          )
+        )
+      )
+    );
+
+    if (state.detailSubTab === "overview") {
+      if (cleanSummary) pane.append(h("h3", {}, "Итог прогона"), h("div", { class: "summary-box" }, cleanSummary));
+      pane.append(h("h3", {}, `История попыток (${attempts.length})`));
+      if (!attempts.length) {
+        pane.append(h("div", { class: "empty-state" }, "Попыток ещё не было — задача ожидает в очереди"));
+      } else {
+        const attWrap = h("div", { class: "attempts-list" });
+        for (const att of attempts) {
+          attWrap.append(
+            h(
+              "div",
+              { class: "attempt-row" + (att.run_id === activeRunId ? " active" : ""), onclick: () => selectAttempt(att.run_id) },
+              h("strong", {}, `v${att.task_version}`),
+              h("span", { class: "pill" }, STATUS_LABELS[att.status] || att.status),
+              att.branch ? h("span", { class: "card-meta" }, att.branch) : null,
+              h("span", { class: "card-spacer" }),
+              h("span", { class: "card-cost" }, `$${Number(att.cost_usd || 0).toFixed(3)}`),
+              h("span", { class: "card-meta" }, formatRelTime(att.updated_at))
+            )
+          );
+        }
+        pane.append(attWrap);
+      }
+    } else if (state.detailSubTab === "timeline") {
+      if (!events.length) {
+        pane.append(h("div", { class: "empty-state" }, "Событий по этому прогону нет"));
+      } else {
+        const tl = h("div", { class: "timeline" });
+        for (const ev of events.slice().reverse()) {
+          const d = ev.details || {};
+          const model = d.model ? ` · ${d.model}` : "";
+          const note = String(d.summary || d.cause || d.reason || d.error || "").trim();
+          tl.append(
+            h(
+              "div",
+              { class: "timeline-item" },
+              h("div", { class: "timeline-head" }, h("span", { class: "timeline-time" }, (ev.occurred_at || "").slice(11, 19)), h("strong", {}, `${ev.stage}:${ev.state}`), model ? h("span", { class: "card-meta" }, model) : null),
+              note ? h("div", { class: "timeline-note" }, note) : null
+            )
+          );
+        }
+        pane.append(tl);
+      }
+    } else if (state.detailSubTab === "diff") {
+      if (!activeRunId) {
+        pane.append(h("div", { class: "empty-state" }, "Diff появится после первого прогона задачи"));
+        return;
+      }
+      const ds = state.diffCache[activeRunId];
+      const copyBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "btn-secondary btn-sm",
+          disabled: !ds || !ds.diff,
+          onclick: async () => {
+            if (!ds?.diff) return;
             try {
-              const pre = await api(`/api/v1/runs/${encodeURIComponent(run.run_id)}/merge`, "POST", { confirm: false });
-              mergeBox.innerHTML = "";
-              const info = document.createElement("span");
-              info.className = "merge-info";
-              if (pre.ready) {
-                info.textContent = `Order: ${(pre.order || []).join(" -> ")} (conflicts clean)`;
-                const confirmBtn = document.createElement("button");
-                confirmBtn.type = "button";
-                confirmBtn.className = "danger";
-                confirmBtn.textContent = "Confirm Merge";
-                confirmBtn.onclick = async () => {
-                  confirmBtn.disabled = true;
-                  confirmBtn.textContent = "Merging...";
-                  const res = await api(`/api/v1/runs/${encodeURIComponent(run.run_id)}/merge`, "POST", { confirm: true });
-                  if (res.merged) {
-                    await refresh();
-                  } else {
-                    info.textContent = `Blocked: ${(res.blockers || ["merge failed"]).join("; ")}`;
-                    confirmBtn.remove();
+              await navigator.clipboard.writeText(ds.diff);
+              copyBtn.textContent = "Copied";
+              setTimeout(() => { copyBtn.textContent = "Copy Diff"; }, 1400);
+            } catch (_) {}
+          },
+        },
+        "Copy Diff"
+      );
+      pane.append(
+        h("div", { class: "card-row", style: { marginBottom: "8px" } }, h("h3", { style: { margin: 0 } }, "Unified Multi-Repo Diff"), h("span", { class: "card-spacer" }), copyBtn),
+        h("pre", { class: "diff-pre" }, !ds || ds.loading ? "Загрузка diff..." : ds.error ? `Ошибка: ${ds.error}` : ds.diff || "(diff отсутствует)")
+      );
+    }
+  }
+
+  function renderProjectList() {
+    const pane = $("projectListPane");
+    pane.innerHTML = "";
+    if (!state.projects.length) {
+      pane.append(h("div", { class: "empty-state" }, "Нет настроенных проектов"));
+      return;
+    }
+    for (const p of state.projects) {
+      const isSelected = state.selectedProjectId === p.id;
+      const usedCost = Number(p.usage?.daily_cost_usd ?? 0);
+      const limCost = Number(p.budgets?.daily_cost_usd ?? 0);
+      const pct = limCost > 0 ? Math.min(100, (usedCost / limCost) * 100) : 0;
+      const reposCount = Object.keys(p.repos || {}).length;
+      const poll = p.last_poll;
+      const pollTxt = poll ? `Опрос: ${formatRelTime(poll.occurred_at)} · очередь: ${poll.pending}` : "Опроса ещё не было";
+
+      pane.append(
+        h(
+          "div",
+          { class: "feed-card" + (isSelected ? " selected" : "") + (p.paused ? " paused-card" : ""), onclick: () => openProjectDetail(p.id) },
+          h(
+            "div",
+            { class: "card-row" },
+            h("span", { class: "dot " + (p.paused ? "dot-danger" : "dot-done") }),
+            h("span", { class: "card-key-trunc", title: p.id }, p.id),
+            p.limits_overridden ? h("span", { class: "pill pill-active" }, "custom") : null,
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm btn-secondary",
+                onclick: (ev) => {
+                  ev.stopPropagation();
+                  openLimitsModal(p.id);
+                },
+              },
+              "Лимиты"
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm " + (p.paused ? "" : "btn-danger"),
+                onclick: async (ev) => {
+                  ev.stopPropagation();
+                  try {
+                    await api(p.paused ? "/api/v1/control/resume" : "/api/v1/control/pause", "POST", { project_id: p.id, reason: "web-ui" });
+                    await refreshAll();
+                  } catch (err) {
+                    showError(err);
                   }
-                };
-                const cancelBtn = document.createElement("button");
-                cancelBtn.type = "button";
-                cancelBtn.textContent = "Cancel";
-                cancelBtn.onclick = () => refresh();
-                mergeBox.append(info, confirmBtn, cancelBtn);
-              } else {
-                info.textContent = `Blocked: ${(pre.blockers || ["not mergeable"]).join("; ")}`;
-                const cancelBtn = document.createElement("button");
-                cancelBtn.type = "button";
-                cancelBtn.textContent = "Close";
-                cancelBtn.onclick = () => refresh();
-                mergeBox.append(info, cancelBtn);
+                },
+              },
+              p.paused ? "Resume" : "Pause"
+            )
+          ),
+          h(
+            "div",
+            { class: "meter-wrap", style: { margin: "4px 0 2px" } },
+            h("div", { class: "meter-label" }, h("span", {}, `Бюджет: $${usedCost.toFixed(2)} / $${limCost.toFixed(0)}`), h("span", {}, `${formatTokens(p.usage?.daily_tokens)} / ${formatTokens(p.budgets?.daily_tokens)} tok`)),
+            h("div", { class: "meter-track" }, h("div", { class: "meter-fill" + (pct >= 90 ? " danger" : pct >= 70 ? " warn" : ""), style: { width: `${pct.toFixed(1)}%` } }))
+          ),
+          h("div", { class: "card-meta" }, `Репо: ${reposCount} · ${pollTxt}${p.usage?.active_runs ? ` · активно: ${p.usage.active_runs}` : ""}${p.sprint_enabled ? " · спринт" : ""}`),
+          Array.isArray(p.services) && p.services.length
+            ? h(
+                "div",
+                { class: "svc-badges" },
+                ...p.services.map((svc) => {
+                  const bad = ["auth_error", "unreachable", "error"].includes(svc.status);
+                  return h(
+                    "span",
+                    { class: "svc-pill" + (bad ? " svc-bad" : ""), title: serviceTooltip(svc) },
+                    h("span", { class: "dot " + serviceDotClass(svc.status) }),
+                    h("span", {}, svc.name),
+                    bad ? h("span", { class: "svc-err-tag" }, serviceStatusLabel(svc.status)) : null
+                  );
+                })
+              )
+            : null
+        )
+      );
+    }
+  }
+
+  function renderProjectDetail() {
+    const pane = $("projectDetailPane");
+    pane.innerHTML = "";
+    if (!state.selectedProjectId) {
+      pane.append(h("div", { class: "empty-state" }, "Выберите проект для управления лимитами, диалога, репозиториев и спринта"));
+      return;
+    }
+    const p = state.projectDetail || state.projects.find((x) => x.id === state.selectedProjectId);
+    if (!p) {
+      pane.append(h("div", { class: "empty-state" }, "Загрузка проекта..."));
+      return;
+    }
+
+    const usedCost = Number(p.usage?.daily_cost_usd ?? 0);
+    const limCost = Number(p.budgets?.daily_cost_usd ?? 0);
+    const costPct = limCost > 0 ? Math.min(100, (usedCost / limCost) * 100) : 0;
+    const usedTok = Number(p.usage?.daily_tokens ?? 0);
+    const limTok = Number(p.budgets?.daily_tokens ?? 0);
+    const tokPct = limTok > 0 ? Math.min(100, (usedTok / limTok) * 100) : 0;
+    const repos = Object.entries(p.repos || {}).sort();
+    const poll = p.last_poll;
+    const sp = state.sprintCache[p.id];
+    const spItem = sp?.data?.items?.[0] || null;
+    const events = p.recent_events || [];
+
+    pane.append(
+      h(
+        "div",
+        { class: "detail-topbar" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "btn-sm btn-secondary",
+            onclick: handleMobileBack,
+          },
+          "← К проектам"
+        ),
+        h("span", { class: "card-spacer" }),
+        h("button", { type: "button", class: "btn-sm btn-secondary", onclick: () => openLimitsModal(p.id) }, "Лимиты"),
+        h(
+          "button",
+          { type: "button", class: "btn-sm", onclick: () => openProjectDialog(p.id) },
+          p.messages_count > 0 ? `Диалог (${p.messages_count})` : "Диалог"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "btn-sm " + (p.paused ? "" : "btn-danger"),
+            onclick: async () => {
+              try {
+                await api(p.paused ? "/api/v1/control/resume" : "/api/v1/control/pause", "POST", { project_id: p.id, reason: "web-ui" });
+                await refreshAll();
+              } catch (err) {
+                showError(err);
               }
-            } catch (err) {
-              mergeBox.textContent = `Merge check failed: ${err}`;
+            },
+          },
+          p.paused ? "Resume" : "Pause"
+        )
+      ),
+      h(
+        "div",
+        { class: "detail-header" },
+        h(
+          "div",
+          { class: "card-row wrap" },
+          h("span", { class: "dot " + (p.paused ? "dot-danger" : "dot-done") }),
+          h("h2", {}, p.id),
+          h("span", { class: "pill " + (p.paused ? "pill-problem" : "pill-done") }, p.paused ? "paused" : "active"),
+          p.limits_overridden ? h("span", { class: "pill pill-active" }, "лимиты изменены") : null
+        ),
+        h(
+          "div",
+          { class: "detail-meta-grid" },
+          h("span", {}, `Режим: ${p.mode}`),
+          h("span", {}, `Трекер: ${p.tracker?.type || "-"} (${p.tracker?.board_id || "-"})`),
+          h("span", {}, `Слоты: ${p.usage?.active_runs ?? 0}/${p.max_concurrency ?? 1}`),
+          h("span", {}, `На задачу: $${Number(p.budgets?.max_cost_usd_per_task ?? 0).toFixed(2)} / ${formatTokens(p.budgets?.max_tokens_per_task)} tok`)
+        )
+      )
+    );
+
+    pane.append(
+      h("h3", {}, "Дневной бюджет"),
+      h(
+        "div",
+        { class: "meter-wrap" },
+        h("div", { class: "meter-label" }, h("span", {}, "Стоимость (USD)"), h("span", {}, `$${usedCost.toFixed(3)} / $${limCost.toFixed(2)}`)),
+        h("div", { class: "meter-track" }, h("div", { class: "meter-fill" + (costPct >= 90 ? " danger" : costPct >= 70 ? " warn" : ""), style: { width: `${costPct.toFixed(1)}%` } }))
+      ),
+      h(
+        "div",
+        { class: "meter-wrap" },
+        h("div", { class: "meter-label" }, h("span", {}, "Токены"), h("span", {}, `${formatTokens(usedTok)} / ${formatTokens(limTok)}`)),
+        h("div", { class: "meter-track" }, h("div", { class: "meter-fill" + (tokPct >= 90 ? " danger" : tokPct >= 70 ? " warn" : ""), style: { width: `${tokPct.toFixed(1)}%` } }))
+      )
+    );
+
+    if (Array.isArray(p.services) && p.services.length) {
+      const anyBad = p.services.some((s) => ["auth_error", "unreachable", "error"].includes(s.status));
+      pane.append(
+        h(
+          "div",
+          { class: "action-box" + (anyBad ? " danger" : "") },
+          h(
+            "div",
+            { class: "card-row" },
+            h("h3", { style: { margin: 0 } }, `Связанные сервисы (${p.services.length})`),
+            h("span", { class: "card-spacer" }),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm btn-secondary",
+                title: "Проверить доступность сервисов этого проекта прямо сейчас",
+                onclick: () => recheckServices(p.id),
+              },
+              "Проверить"
+            )
+          ),
+          h(
+            "div",
+            { class: "svc-list" },
+            ...p.services.map((svc) => {
+              const bad = ["auth_error", "unreachable", "error"].includes(svc.status);
+              const meta = [svc.kind, svc.detail, svc.latency_ms ? `${svc.latency_ms}ms` : ""].filter(Boolean).join(" · ");
+              return h(
+                "div",
+                { class: "svc-row", title: serviceTooltip(svc) },
+                h("span", { class: "dot " + serviceDotClass(svc.status) }),
+                h("strong", {}, svc.name),
+                h("span", { class: "svc-meta" }, meta),
+                h("span", { class: "card-spacer" }),
+                h("span", { class: "pill " + (svc.status === "ok" ? "pill-done" : bad ? "pill-problem" : "") }, serviceStatusLabel(svc.status))
+              );
+            })
+          )
+        )
+      );
+    }
+
+    if (p.sprint_config?.use_active_sprint || p.sprint_enabled) {
+      pane.append(
+        h(
+          "div",
+          { class: "action-box" },
+          h(
+            "div",
+            { class: "card-row" },
+            h("h3", { style: { margin: 0 } }, "Активный спринт"),
+            h("span", { class: "card-spacer" }),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm",
+                onclick: async () => {
+                  try {
+                    await api("/api/v1/sprints/refill", "POST", { project_id: p.id });
+                    await loadSprint(p.id);
+                  } catch (err) {
+                    showError(err);
+                  }
+                },
+              },
+              "Refill Sprint"
+            )
+          ),
+          h(
+            "div",
+            { class: "card-meta" },
+            sp?.loading
+              ? "Загрузка статуса спринта..."
+              : sp?.error
+                ? `Ошибка: ${sp.error}`
+                : spItem
+                  ? `${spItem.sprint_name || "Активный спринт"} · задач: ${spItem.active_count ?? spItem.total ?? "-"} · зависших: ${spItem.stalled_count ?? 0}`
+                  : `Порог автодобора: ${p.sprint_config?.min_active_tasks ?? "-"}–${p.sprint_config?.max_active_tasks ?? "-"}`
+          )
+        )
+      );
+    }
+
+    pane.append(
+      h(
+        "div",
+        { class: "action-box" },
+        h("h3", { style: { margin: 0 } }, "Последний опрос доски"),
+        h("div", {}, poll ? `${(poll.occurred_at || "").slice(11, 19)} (${formatRelTime(poll.occurred_at)}) · в очереди: ${poll.pending}` : "Событий опроса ещё нет"),
+        poll && poll.keys && poll.keys.length ? h("div", { class: "card-meta" }, `Ключи в очереди: ${poll.keys.join(", ")}`) : null
+      )
+    );
+
+    const repoList = h("div", { class: "repo-list" });
+    for (const [alias, r] of repos) {
+      repoList.append(
+        h(
+          "div",
+          { class: "repo-row" },
+          h("span", { class: "repo-alias", title: alias }, alias),
+          h("span", { class: "repo-base" }, r.base || "-"),
+          h("span", { class: "pill" + (r.delivery === "draft_pr" ? " pill-attention" : "") }, r.delivery || "-")
+        )
+      );
+    }
+    pane.append(h("h3", {}, `Репозитории (${repos.length})`), repoList);
+
+    if (events.length) {
+      pane.append(h("h3", {}, `Последние события проекта (${events.length})`));
+      const tl = h("div", { class: "timeline" });
+      for (const e of events.slice(0, 12)) {
+        tl.append(
+          h(
+            "div",
+            { class: "timeline-item" },
+            h("div", { class: "timeline-head" }, h("span", { class: "timeline-time" }, (e.occurred_at || "").slice(11, 19)), h("strong", {}, `${e.stage}:${e.state}`), e.task_key ? h("span", { class: "card-meta" }, `[${e.task_key}]`) : null)
+          )
+        );
+      }
+      pane.append(tl);
+    }
+  }
+
+  function renderCostsTab() {
+    const pChips = $("costPeriodChips");
+    pChips.innerHTML = "";
+    for (const pr of COST_PERIODS) {
+      pChips.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "chip" + (state.costs.period === pr.id ? " active" : ""),
+            onclick: () => {
+              state.costs.period = pr.id;
+              loadCostsOnly();
+            },
+          },
+          pr.label
+        )
+      );
+    }
+
+    const prjChips = $("costProjectChips");
+    prjChips.innerHTML = "";
+    prjChips.append(
+      h(
+        "button",
+        {
+          type: "button",
+          class: "chip" + (!state.costs.projectId ? " active" : ""),
+          onclick: () => {
+            state.costs.projectId = "";
+            loadCostsOnly();
+          },
+        },
+        "Все проекты"
+      )
+    );
+    for (const p of state.projects) {
+      prjChips.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "chip" + (state.costs.projectId === p.id ? " active" : ""),
+            onclick: () => {
+              state.costs.projectId = state.costs.projectId === p.id ? "" : p.id;
+              loadCostsOnly();
+            },
+          },
+          p.id
+        )
+      );
+    }
+
+    const dimWrap = $("costDimChips");
+    if (dimWrap) {
+      dimWrap.innerHTML = "";
+      for (const d of COST_DIMS) {
+        dimWrap.append(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "chip" + (state.costs.dim === d.id ? " active" : ""),
+              onclick: () => {
+                state.costs.dim = d.id;
+                renderCostsTab();
+              },
+            },
+            d.label
+          )
+        );
+      }
+    }
+
+    const kpi = $("costKpiBar");
+    const content = $("costContent");
+    kpi.innerHTML = "";
+    content.innerHTML = "";
+    const data = state.costs.data;
+    if (!data) {
+      content.append(h("div", { class: "empty-state" }, "Загрузка статистики расходов..."));
+      return;
+    }
+
+    const t = data.totals || {};
+    const avgPerTask = t.tasks_count > 0 ? `$${(Number(t.cost_usd || 0) / t.tasks_count).toFixed(2)}` : "—";
+    kpi.append(
+      h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Расход"), h("span", { class: "kpi-value" }, `$${Number(t.cost_usd || 0).toFixed(2)}`), h("span", { class: "kpi-sub" }, `Вызовов: ${t.calls || 0} · Задач: ${t.tasks_count || 0}`)),
+      h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Токены / Средняя"), h("span", { class: "kpi-value" }, `${formatTokens(t.tokens)} · ${avgPerTask}`), h("span", { class: "kpi-sub" }, `in ${formatTokens(t.input_tokens)} / out ${formatTokens(t.output_tokens)}`))
+    );
+
+    const dim = state.costs.dim || "model";
+    let items = [];
+    let fmt = (x) => ({ name: "", sub: "", pct: 0, cost: 0 });
+    if (dim === "model") {
+      items = data.by_model || [];
+      fmt = (m) => ({
+        name: m.legacy ? "(до учёта моделей)" : m.model,
+        sub: [m.provider, m.tier, `${formatTokens(m.tokens)} tok`, `${m.calls} выз.`].filter(Boolean).join(" · "),
+        pct: m.share_pct,
+        cost: m.cost_usd,
+      });
+    } else if (dim === "project") {
+      items = data.by_project || [];
+      fmt = (p) => ({
+        name: p.project_id || "-",
+        sub: [
+          `${formatTokens(p.tokens)} tok`,
+          `${p.calls} выз.`,
+          `${p.tasks_count} зад.`,
+          p.daily_limit_usd ? `лимит/день: $${Number(p.daily_limit_usd).toFixed(0)}` : "",
+        ].filter(Boolean).join(" · "),
+        pct: p.share_pct,
+        cost: p.cost_usd,
+      });
+    } else if (dim === "task") {
+      items = (data.by_task || []).slice(0, 30);
+      fmt = (tk) => ({
+        name: tk.task_title ? `${tk.task_key} — ${tk.task_title}` : `${tk.project_id}/${tk.task_key}`,
+        sub: [tk.project_id, `${formatTokens(tk.tokens)} tok`, `${tk.calls} выз.`].filter(Boolean).join(" · "),
+        pct: tk.share_pct,
+        cost: tk.cost_usd,
+      });
+    } else {
+      items = (data.by_day || []).slice(0, 14);
+      const maxDay = Math.max(0.0001, ...items.map((x) => Number(x.cost_usd || 0)));
+      fmt = (d) => ({
+        name: d.day,
+        sub: `${formatTokens(d.tokens)} tok · ${d.calls} выз.`,
+        pct: Math.round((Number(d.cost_usd || 0) / maxDay) * 100),
+        cost: d.cost_usd,
+      });
+    }
+
+    if (!items.length) {
+      content.append(h("div", { class: "empty-state" }, "Нет расходов за выбранный период"));
+      return;
+    }
+    for (const item of items) {
+      const { name, sub, pct, cost } = fmt(item);
+      content.append(
+        h(
+          "div",
+          { class: "cost-row" },
+          h(
+            "div",
+            { class: "cost-row-head" },
+            h("span", { class: "cost-row-name", title: name }, name),
+            h("span", { class: "card-cost" }, `${pct}%`),
+            h("strong", {}, `$${Number(cost || 0).toFixed(2)}`)
+          ),
+          h("div", { class: "meter-track" }, h("div", { class: "meter-fill", style: { width: `${Math.min(100, Number(pct || 0)).toFixed(1)}%` } })),
+          h("div", { class: "cost-row-sub" }, sub)
+        )
+      );
+    }
+  }
+
+  // --- Modals ---
+
+  function closeModal() {
+    state.modal = null;
+    $("modalBackdrop").classList.add("hidden");
+    $("modalBox").innerHTML = "";
+    syncMobileNav();
+  }
+
+  function renderModal() {
+    const m = state.modal;
+    const backdrop = $("modalBackdrop");
+    const box = $("modalBox");
+    if (!m) {
+      backdrop.classList.add("hidden");
+      box.innerHTML = "";
+      syncMobileNav();
+      return;
+    }
+    backdrop.classList.remove("hidden");
+    box.innerHTML = "";
+    syncMobileNav();
+
+    if (m.type === "limits") {
+      const p = m.project || state.projects.find((x) => x.id === m.projectId);
+      const defs = p?.default_budgets || {};
+      const grid = h("div", { class: "field-grid" });
+      for (const f of LIMIT_FIELDS) {
+        const inp = h("input", {
+          type: "number",
+          step: f.step,
+          value: m.values[f.key] ?? "",
+          oninput: (e) => { m.values[f.key] = e.target.value; },
+        });
+        grid.append(
+          h(
+            "div",
+            { class: "field-group" },
+            h("label", {}, h("span", {}, f.label), defs[f.key] !== undefined ? h("span", { class: "hint" }, `профиль: ${defs[f.key]}`) : null),
+            inp
+          )
+        );
+      }
+      box.append(
+        h("div", { class: "modal-head" }, h("h2", {}, `Лимиты проекта: ${m.projectId}`), h("button", { type: "button", class: "btn-sm btn-secondary", onclick: closeModal }, "✕")),
+        m.error ? h("div", { class: "error-banner", style: { margin: 0 } }, m.error) : null,
+        m.notice ? h("div", { class: "notice-ok" }, m.notice) : null,
+        h("div", { class: "modal-body" }, grid),
+        h(
+          "div",
+          { class: "modal-footer" },
+          h("button", { type: "button", class: "btn-secondary btn-sm", disabled: m.busy, onclick: () => saveLimits(true) }, "Сбросить к профилю"),
+          h("span", { class: "card-spacer" }),
+          h("button", { type: "button", class: "btn-secondary btn-sm", onclick: closeModal }, "Закрыть"),
+          h("button", { type: "button", class: "btn-sm", disabled: m.busy, onclick: () => saveLimits(false) }, m.busy ? "Сохранение..." : "Сохранить")
+        )
+      );
+      return;
+    }
+
+    // Task or Project Dialog Modal
+    const isTask = m.type === "task";
+    const thread = h("div", { class: "dialog-thread" });
+    if (!m.messages.length) {
+      thread.append(
+        h(
+          "div",
+          { class: "empty-state" },
+          isTask
+            ? "Сообщений пока нет. Добавьте уточнение для агента или задайте вопрос AI по этой задаче."
+            : "Сообщений пока нет. Задайте вопрос AI по проекту, оставьте заметку или отправьте идею."
+        )
+      );
+    } else {
+      for (const msg of m.messages) {
+        const isAi = msg.role === "assistant";
+        thread.append(
+          h(
+            "div",
+            { class: "msg-bubble" + (isAi ? " ai" : "") },
+            h(
+              "div",
+              { class: "msg-meta" },
+              h("strong", { style: { color: isAi ? "#60a5fa" : "var(--text)" } }, isAi ? "AI" : "Оператор"),
+              h("span", { class: "pill" }, MODE_LABELS[msg.mode] || msg.mode || "note"),
+              msg.synced_to_tracker ? h("span", { style: { color: "#4ade80" } }, "✓ в трекере") : null,
+              h("span", { class: "card-spacer" }),
+              h("span", {}, (msg.created_at || "").slice(11, 19))
+            ),
+            h("div", { class: "msg-content" }, msg.content || "")
+          )
+        );
+      }
+    }
+
+    const ta = h("textarea", {
+      rows: "3",
+      placeholder: isTask ? "Введите доп. информацию, инструкцию или вопрос по задаче (Ctrl+Enter — спросить AI)..." : "Вопрос по проекту, заметка или новая идея (Ctrl+Enter — спросить AI)...",
+      value: m.draft || "",
+      oninput: (e) => { m.draft = e.target.value; },
+      onkeydown: (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          sendModalMessage("chat");
+        }
+      },
+    });
+
+    const copyAgentPromptBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "btn-secondary btn-sm",
+        onclick: async () => {
+          const lines = [];
+          if (isTask && state.taskDetail?.task) {
+            const t = state.taskDetail.task;
+            lines.push(`Контекст задачи Autofixer: ${t.project_id}/${t.task_key}`);
+            if (t.task_title) lines.push(`Название: ${t.task_title}`);
+            lines.push(`Статус: ${t.effective_status || t.status} | Доска: ${t.board_status || "-"}`);
+            if (t.branch) lines.push(`Ветка: ${t.branch}`);
+            if (t.workspace_root) lines.push(`Рабочий каталог: ${t.workspace_root}`);
+            for (const [alias, r] of Object.entries(t.project_repos || {}).sort()) {
+              lines.push(`- ${alias}: ${r.path || "-"} (base: ${r.base || "-"})`);
             }
-          };
-          mergeBox.appendChild(askBtn);
-          div.appendChild(mergeBox);
+          } else if (state.projectDetail?.id) {
+            const pr = state.projectDetail;
+            lines.push(`Контекст проекта Autofixer: ${pr.id}`);
+            if (pr.workspace_root) lines.push(`Рабочий каталог: ${pr.workspace_root}`);
+            for (const [alias, r] of Object.entries(pr.repos || {}).sort()) {
+              lines.push(`- ${alias}: ${r.path || "-"} (base: ${r.base || "-"})`);
+            }
+          }
+          if (m.draft && m.draft.trim()) lines.push("", "Запрос пользователя:", m.draft.trim());
+          const copied = await copyTextSafe(lines.join("\n"));
+          if (copied) {
+            m.notice = "Контекст для агента скопирован в буфер";
+            m.error = "";
+          } else {
+            m.error = "Не удалось скопировать в буфер обмена";
+          }
+          renderModal();
+        },
+      },
+      "Копировать для агента"
+    );
+
+    const footerBtns = [
+      copyAgentPromptBtn,
+      h("button", { type: "button", class: "btn-secondary btn-sm", disabled: m.busy, onclick: () => sendModalMessage("chat") }, m.busy ? "..." : "Спросить AI"),
+    ];
+    if (isTask) {
+      footerBtns.push(
+        h("button", { type: "button", class: "btn-secondary btn-sm", disabled: m.busy, onclick: () => sendModalMessage("note") }, "Добавить инфо"),
+        h("button", { type: "button", class: "btn-sm", disabled: m.busy, onclick: () => sendModalMessage("note_and_requeue") }, "Инфо + в работу")
+      );
+    } else {
+      footerBtns.push(
+        h(
+          "label",
+          { style: { display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "12px", color: "var(--muted)", marginRight: "auto" } },
+          h("input", { type: "checkbox", checked: Boolean(m.createTicket), onchange: (e) => { m.createTicket = e.target.checked; } }),
+          "Создать тикет"
+        ),
+        h("button", { type: "button", class: "btn-secondary btn-sm", disabled: m.busy, onclick: () => sendModalMessage("note") }, "Заметка"),
+        h("button", { type: "button", class: "btn-sm", disabled: m.busy, onclick: () => sendModalMessage("intake") }, "Создать идею")
+      );
+    }
+
+    box.append(
+      h(
+        "div",
+        { class: "modal-head" },
+        h("div", {}, h("h2", {}, isTask ? `Диалог: ${m.projectId}/${m.taskKey}` : `Диалог проекта: ${m.projectId}`), m.title ? h("div", { class: "card-meta" }, m.title) : null),
+        h("button", { type: "button", class: "btn-sm btn-secondary", onclick: closeModal }, "✕")
+      ),
+      m.error ? h("div", { class: "error-banner", style: { margin: 0 } }, m.error) : null,
+      m.notice ? h("div", { class: "notice-ok" }, m.notice) : null,
+      h("div", { class: "modal-body" }, thread, ta),
+      h("div", { class: "modal-footer" }, ...footerBtns)
+    );
+    thread.scrollTop = thread.scrollHeight;
+  }
+
+  async function openLimitsModal(projectId) {
+    state.modal = { type: "limits", projectId, project: null, values: {}, busy: true, error: "", notice: "" };
+    renderModal();
+    try {
+      const p = await api(`/api/v1/projects/${encodeURIComponent(projectId)}`);
+      state.modal.project = p;
+      state.modal.values = {
+        daily_cost_usd: String(p.budgets?.daily_cost_usd ?? ""),
+        daily_tokens: String(p.budgets?.daily_tokens ?? ""),
+        max_cost_usd_per_task: String(p.budgets?.max_cost_usd_per_task ?? ""),
+        max_tokens_per_task: String(p.budgets?.max_tokens_per_task ?? ""),
+        max_concurrency: String(p.max_concurrency ?? 1),
+      };
+    } catch (err) {
+      state.modal.error = String(err);
+    } finally {
+      state.modal.busy = false;
+      renderModal();
+    }
+  }
+
+  async function saveLimits(reset) {
+    const m = state.modal;
+    if (!m || m.type !== "limits") return;
+    m.busy = true;
+    m.error = "";
+    m.notice = "";
+    renderModal();
+    try {
+      let body;
+      if (reset) {
+        body = { reset: true };
+      } else {
+        body = {};
+        for (const f of LIMIT_FIELDS) {
+          const raw = String(m.values[f.key] ?? "").trim();
+          if (!raw) continue;
+          const num = Number(raw);
+          if (!Number.isFinite(num)) throw new Error(`Некорректное число: ${f.label}`);
+          body[f.key] = num;
         }
       }
-      runsBox.appendChild(div);
+      const res = await api(`/api/v1/projects/${encodeURIComponent(m.projectId)}/limits`, "POST", body);
+      m.project = res.project;
+      m.values = {
+        daily_cost_usd: String(res.project.budgets?.daily_cost_usd ?? ""),
+        daily_tokens: String(res.project.budgets?.daily_tokens ?? ""),
+        max_cost_usd_per_task: String(res.project.budgets?.max_cost_usd_per_task ?? ""),
+        max_tokens_per_task: String(res.project.budgets?.max_tokens_per_task ?? ""),
+        max_concurrency: String(res.project.max_concurrency ?? 1),
+      };
+      m.notice = reset ? "Лимиты сброшены к профилю" : "Лимиты обновлены";
+      await refreshAll();
+    } catch (err) {
+      m.error = String(err);
+    } finally {
+      m.busy = false;
+      renderModal();
     }
+  }
 
-    const apBox = $("approvalsBox");
-    apBox.innerHTML = approvalsData.approvals.length ? "" : "None";
-    for (const ap of approvalsData.approvals) {
-      const div = document.createElement("div");
-      div.className = "item item-col";
-      const header = document.createElement("div");
-      header.className = "item-head";
-      const title = document.createElement("strong");
-      const tk = ap.task_key ? ` · ${ap.task_key}` : "";
-      title.textContent = `${ap.project_id}${tk} (${ap.kind})`;
-      const actions = document.createElement("div");
-      actions.className = "row";
-      const ok = document.createElement("button");
-      ok.textContent = "Approve";
-      ok.onclick = async () => { await api(`/api/v1/approvals/${ap.approval_id}/approve`, "POST", {}); await refresh(); };
-      const no = document.createElement("button");
-      no.className = "danger";
-      no.textContent = "Reject";
-      no.onclick = async () => { await api(`/api/v1/approvals/${ap.approval_id}/reject`, "POST", {}); await refresh(); };
-      actions.append(ok, no);
-      header.append(title, actions);
-      div.appendChild(header);
-      if (ap.human_summary) {
-        const summary = document.createElement("div");
-        summary.className = "summary";
-        summary.textContent = ap.human_summary;
-        div.appendChild(summary);
+  async function openTaskDialog(projectId, taskKey, title) {
+    state.modal = { type: "task", projectId, taskKey, title, messages: [], busy: true, error: "", notice: "", draft: "" };
+    renderModal();
+    try {
+      const res = await api(`/api/v1/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(taskKey)}/messages`);
+      state.modal.messages = res.messages || [];
+    } catch (err) {
+      state.modal.error = String(err);
+    } finally {
+      state.modal.busy = false;
+      renderModal();
+    }
+  }
+
+  async function openProjectDialog(projectId) {
+    state.modal = { type: "project", projectId, taskKey: "", title: "", messages: [], busy: true, error: "", notice: "", draft: "", createTicket: false };
+    renderModal();
+    try {
+      const res = await api(`/api/v1/projects/${encodeURIComponent(projectId)}/messages`);
+      state.modal.messages = res.messages || [];
+    } catch (err) {
+      state.modal.error = String(err);
+    } finally {
+      state.modal.busy = false;
+      renderModal();
+    }
+  }
+
+  async function sendModalMessage(mode) {
+    const m = state.modal;
+    if (!m || m.busy) return;
+    const text = String(m.draft || "").trim();
+    if (!text) {
+      m.error = "Введите текст сообщения";
+      renderModal();
+      return;
+    }
+    m.busy = true;
+    m.error = "";
+    m.notice = mode === "chat" ? "AI готовит ответ..." : "Отправка...";
+    renderModal();
+    try {
+      const path =
+        m.type === "task"
+          ? `/api/v1/tasks/${encodeURIComponent(m.projectId)}/${encodeURIComponent(m.taskKey)}/messages`
+          : `/api/v1/projects/${encodeURIComponent(m.projectId)}/messages`;
+      const payload = m.type === "project" ? { mode, text, create_ticket: Boolean(m.createTicket) } : { mode, text };
+      const res = await api(path, "POST", payload);
+      m.messages = res.messages || m.messages;
+      m.draft = "";
+      m.notice =
+        mode === "note_and_requeue"
+          ? "Информация добавлена, задача возвращена в очередь"
+          : mode === "intake"
+            ? res.intake?.ticket_key
+              ? `Создан тикет ${res.intake.ticket_key}`
+              : "Идея записана"
+            : mode === "note"
+              ? "Сохранено"
+              : "";
+      await refreshAll();
+    } catch (err) {
+      m.error = String(err);
+      m.notice = "";
+    } finally {
+      m.busy = false;
+      renderModal();
+    }
+  }
+
+  function renderAll() {
+    renderTopBar();
+    renderTabsVisibility();
+    renderStatusSummary();
+    renderProjectFilterChips();
+    renderSortChips();
+    renderTaskList();
+    renderTaskDetail();
+    renderProjectList();
+    renderProjectDetail();
+    if (state.activeTab === "costs") renderCostsTab();
+  }
+
+  // --- Data Loading ---
+
+  async function loadTasksOnly() {
+    try {
+      const data = await api(buildTasksQuery());
+      state.tasks = data.tasks || [];
+      state.statusCounts = data.status_counts || state.statusCounts;
+      state.archivedDoneCount = Number(data.archived_done_count ?? 0);
+      showError("");
+      renderTopBar();
+      renderStatusSummary();
+      renderProjectFilterChips();
+      renderTaskList();
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  async function loadCostsOnly() {
+    try {
+      state.costs.data = await api(buildCostsQuery());
+      showError("");
+      renderCostsTab();
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  async function openTaskDetail(projectId, taskKey) {
+    state.selectedTask = { project_id: projectId, task_key: taskKey };
+    state.taskDetail = null;
+    state.selectedAttemptId = "";
+    state.attemptRunDetail = null;
+    state.detailSubTab = "overview";
+    renderTaskList();
+    renderTaskDetail();
+    syncMobileNav();
+    try {
+      state.taskDetail = await api(`/api/v1/tasks/${encodeURIComponent(projectId)}/${encodeURIComponent(taskKey)}`);
+      state.selectedAttemptId = state.taskDetail?.latest_run?.run_id || "";
+      renderTaskDetail();
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  async function selectAttempt(runId) {
+    if (!runId || runId === state.selectedAttemptId) return;
+    state.selectedAttemptId = runId;
+    if (state.taskDetail?.latest_run?.run_id === runId) {
+      state.attemptRunDetail = null;
+      renderTaskDetail();
+      return;
+    }
+    try {
+      state.attemptRunDetail = await api(`/api/v1/runs/${encodeURIComponent(runId)}`);
+      if (state.detailSubTab === "diff") loadDiff(runId);
+      renderTaskDetail();
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  async function loadDiff(runId) {
+    if (!runId) return;
+    state.diffCache[runId] = { loading: true, diff: "", error: null };
+    renderTaskDetail();
+    try {
+      const res = await api(`/api/v1/runs/${encodeURIComponent(runId)}/diff`);
+      state.diffCache[runId] = { loading: false, diff: res.diff || "", error: null };
+    } catch (err) {
+      state.diffCache[runId] = { loading: false, diff: "", error: String(err) };
+    }
+    renderTaskDetail();
+  }
+
+  async function runMergePreflight(runId) {
+    state.mergeState[runId] = { loading: true, preflight: null, error: null };
+    renderTaskDetail();
+    try {
+      const pre = await api(`/api/v1/runs/${encodeURIComponent(runId)}/merge`, "POST", { confirm: false });
+      state.mergeState[runId] = { loading: false, preflight: pre, error: null };
+    } catch (err) {
+      state.mergeState[runId] = { loading: false, preflight: null, error: String(err) };
+    }
+    renderTaskDetail();
+  }
+
+  async function confirmMerge(runId) {
+    const prev = state.mergeState[runId] || {};
+    state.mergeState[runId] = { loading: true, preflight: prev.preflight || null, error: null };
+    renderTaskDetail();
+    try {
+      const res = await api(`/api/v1/runs/${encodeURIComponent(runId)}/merge`, "POST", { confirm: true });
+      if (res.merged) {
+        delete state.mergeState[runId];
+        await refreshAll();
+        return;
       }
-      apBox.appendChild(div);
+      state.mergeState[runId] = { loading: false, preflight: res, error: (res.blockers || ["merge failed"]).join("; ") };
+    } catch (err) {
+      state.mergeState[runId] = { loading: false, preflight: prev.preflight || null, error: String(err) };
     }
+    renderTaskDetail();
+  }
 
-    $("eventsBox").textContent = (eventsData.events || [])
-      .map((e) => `${e.occurred_at} [${e.project_id || "-"}] ${e.task_key || ""} ${e.stage}:${e.state} ${JSON.stringify(e.details)}`)
-      .join("\n");
+  async function loadSprint(projectId) {
+    state.sprintCache[projectId] = { loading: true, data: null, error: null };
+    renderProjectDetail();
+    try {
+      const sp = await api(`/api/v1/sprints?project_id=${encodeURIComponent(projectId)}`);
+      state.sprintCache[projectId] = { loading: false, data: sp, error: null };
+    } catch (err) {
+      state.sprintCache[projectId] = { loading: false, data: null, error: String(err) };
+    }
+    renderProjectDetail();
+  }
+
+  async function openProjectDetail(projectId) {
+    state.selectedProjectId = projectId;
+    state.projectDetail = null;
+    renderProjectList();
+    renderProjectDetail();
+    syncMobileNav();
+    try {
+      state.projectDetail = await api(`/api/v1/projects/${encodeURIComponent(projectId)}`);
+      renderProjectDetail();
+      if (state.projectDetail?.sprint_config?.use_active_sprint) await loadSprint(projectId);
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  async function refreshAll() {
+    try {
+      const reqs = [api("/api/v1/status"), api("/api/v1/projects"), api(buildTasksQuery())];
+      if (state.activeTab === "costs") reqs.push(api(buildCostsQuery()));
+      const [status, projData, tasksData, costsData] = await Promise.all(reqs);
+      state.status = status;
+      state.projects = projData.projects || [];
+      state.tasks = tasksData.tasks || [];
+      state.statusCounts = tasksData.status_counts || state.statusCounts;
+      state.archivedDoneCount = Number(tasksData.archived_done_count ?? 0);
+      if (costsData) state.costs.data = costsData;
+
+      if (state.selectedTask) {
+        try {
+          const { project_id, task_key } = state.selectedTask;
+          state.taskDetail = await api(`/api/v1/tasks/${encodeURIComponent(project_id)}/${encodeURIComponent(task_key)}`);
+          if (!state.selectedAttemptId) state.selectedAttemptId = state.taskDetail?.latest_run?.run_id || "";
+        } catch (_) {}
+      }
+      if (state.selectedProjectId) {
+        try {
+          state.projectDetail = await api(`/api/v1/projects/${encodeURIComponent(state.selectedProjectId)}`);
+        } catch (_) {}
+      }
+      showError("");
+      renderAll();
+    } catch (err) {
+      showError(err);
+    }
   }
 
   function startAutoRefresh() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(() => {
-      if (token()) refresh().catch(() => {});
-    }, 5000);
+      if (token()) refreshAll().catch(() => {});
+    }, 8000);
   }
 
   async function startSse() {
@@ -218,45 +2090,325 @@
         if (buf.includes("\n\n")) {
           const parts = buf.split("\n\n");
           buf = parts.pop() || "";
-          for (const chunk of parts) {
-            const dataLine = chunk.split("\n").find((l) => l.startsWith("data:"));
-            if (dataLine) {
-              const ev = JSON.parse(dataLine.slice(5));
-              const line = `${ev.occurred_at} [${ev.project_id || "-"}] ${ev.task_key || ""} ${ev.stage}:${ev.state} ${JSON.stringify(ev.details)}`;
-              $("eventsBox").textContent = line + "\n" + $("eventsBox").textContent;
-              refresh().catch(() => {});
-            }
-          }
+          if (parts.some((chunk) => chunk.includes("data:"))) refreshAll().catch(() => {});
         }
       }
     } catch (_) {}
   }
 
   function connect() {
-    const t = token();
-    if (t) localStorage.setItem(STORAGE_KEY, t);
-    refresh()
-      .then(() => {
-        startAutoRefresh();
-        startSse();
-      })
-      .catch((e) => ($("statusBox").textContent = String(e)));
+    const manualTok = $("token") ? $("token").value.trim() : "";
+    if (manualTok && !sessionToken) localStorage.setItem(STORAGE_KEY, manualTok);
+    refreshAll().then(() => {
+      applyDeepLink();
+      startAutoRefresh();
+      startSse();
+    });
   }
 
+  let deepLinkApplied = false;
+  function applyDeepLink() {
+    if (deepLinkApplied) return;
+    deepLinkApplied = true;
+    const params = new URLSearchParams(window.location.search || "");
+    const tab = (params.get("tab") || "").trim().toLowerCase();
+    if (["tasks", "projects", "costs"].includes(tab)) {
+      state.activeTab = tab;
+      renderTabsVisibility();
+      if (tab === "costs") loadCostsOnly();
+    }
+    const taskRef = (params.get("task") || "").trim();
+    if (taskRef && taskRef.includes("/")) {
+      const idx = taskRef.indexOf("/");
+      const pid = taskRef.slice(0, idx);
+      const tk = taskRef.slice(idx + 1);
+      if (pid && tk) {
+        state.activeTab = "tasks";
+        renderTabsVisibility();
+        openTaskDetail(pid, tk);
+      }
+    }
+  }
+
+  async function bootApp() {
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg && tg.initData) {
+      tgWebApp = tg;
+      document.body.classList.add("tg-webapp");
+      try {
+        tg.ready();
+        tg.expand();
+        if (tg.BackButton && typeof tg.BackButton.onClick === "function") {
+          tg.BackButton.onClick(handleMobileBack);
+        }
+      } catch (_) {}
+      renderAll();
+      try {
+        const resp = await fetch("/api/v1/auth/telegram", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ init_data: tg.initData }),
+        });
+        if (!resp.ok) throw new Error(extractErrorMessage(await resp.text()));
+        const data = await resp.json();
+        sessionToken = String(data.token || "");
+        if (!sessionToken) throw new Error("Сервер не вернул токен сессии");
+        connect();
+      } catch (err) {
+        showError(`Ошибка входа через Telegram: ${err.message || err}`);
+      }
+      return;
+    }
+    loadInitialToken();
+    renderAll();
+    if (token()) connect();
+  }
+
+  // --- Wire UI Events ---
   $("connectBtn").onclick = connect;
-  $("pollBtn").onclick = () => api("/api/v1/control/poll", "POST", {}).then(refresh).catch((e) => ($("statusBox").textContent = String(e)));
-  $("pauseBtn").onclick = () => api("/api/v1/control/pause", "POST", { reason: "web-ui" }).then(refresh).catch((e) => ($("statusBox").textContent = String(e)));
-  $("resumeBtn").onclick = () => api("/api/v1/control/resume", "POST", {}).then(refresh).catch((e) => ($("statusBox").textContent = String(e)));
-  $("sendIdeaBtn").onclick = () => {
-    const text = $("ideaText").value.trim();
-    const project_id = $("ideaProject").value.trim();
+  if ($("refreshBtn")) $("refreshBtn").onclick = () => refreshAll();
+  $("pollBtn").onclick = () => api("/api/v1/control/poll", "POST", {}).then(refreshAll).catch(showError);
+  $("pauseToggleBtn").onclick = () => {
+    const paused = Boolean(state.status?.budgets?.global_paused);
+    api(paused ? "/api/v1/control/resume" : "/api/v1/control/pause", "POST", { reason: "web-ui" }).then(refreshAll).catch(showError);
+  };
+  let intakeBusy = false;
+  let lastIntakeText = "";
+
+  function setIntakeBusy(busy, label = "") {
+    intakeBusy = busy;
+    const sendBtn = $("sendIdeaBtn");
+    const anaBtn = $("analyzeIntakeBtn");
+    const ideaBtn = $("saveIdeaOnlyBtn");
+    if (sendBtn) {
+      sendBtn.disabled = busy;
+      sendBtn.textContent = busy && label === "send" ? "Анализирую..." : "Отправить (авто)";
+    }
+    if (anaBtn) {
+      anaBtn.disabled = busy;
+      anaBtn.textContent = busy && label === "analyze" ? "Анализирую..." : "Анализ";
+    }
+    if (ideaBtn) ideaBtn.disabled = busy;
+  }
+
+  function renderIntakeResult(res, mode = "submit") {
+    const box = $("intakeResult");
+    if (!box) return;
+    box.innerHTML = "";
+    if (!res) {
+      box.classList.add("hidden");
+      box.className = "intake-result hidden";
+      return;
+    }
+    const cls = res.classification || {};
+    const action = String(res.action || "");
+    const rationale = String(cls.rationale || "").trim();
+    const conf = typeof cls.confidence === "number" && cls.confidence > 0 ? `${Math.round(cls.confidence * 100)}%` : "";
+    const candidates = Array.isArray(res.candidates) ? res.candidates : [];
+
+    let tone = "info";
+    let title = "";
+    const metaLines = [];
+    const actionsRow = h("div", { class: "intake-result-actions" });
+
+    if (mode === "analyze" || res.analyzed) {
+      tone = res.ambiguous ? "warn" : "info";
+      if (action === "ticket_created") {
+        title = `Анализ: тикет → ${res.project_id || "проект"}${conf ? ` (${conf})` : ""}`;
+      } else if (action === "saved_idea") {
+        title = `Анализ: идея в инбокс${res.project_id ? ` (${res.project_id})` : ""}${conf ? ` (${conf})` : ""}`;
+      } else {
+        title = `Анализ: нужно уточнить проект или тип${conf ? ` (${conf})` : ""}`;
+      }
+      if (rationale) metaLines.push(`Обоснование: ${rationale}`);
+      if (res.draft && res.draft.title) metaLines.push(`Черновик: ${res.draft.title}`);
+      actionsRow.appendChild(
+        h("button", { type: "button", class: "btn-sm", onclick: () => runIntakeSubmit({ create_ticket: true, auto_intent: true }) }, "Подтвердить и отправить")
+      );
+      if (res.project_id) {
+        actionsRow.appendChild(
+          h("button", { type: "button", class: "btn-sm btn-secondary", onclick: () => { $("ideaProject").value = res.project_id; runIntakeSubmit({ create_ticket: true, auto_intent: false, overrideProject: res.project_id }); } }, `Создать тикет в ${res.project_id}`)
+        );
+      }
+      actionsRow.appendChild(
+        h("button", { type: "button", class: "btn-sm btn-secondary", onclick: () => runIntakeSubmit({ create_ticket: false, auto_intent: false }) }, "Сохранить как идею")
+      );
+    } else if (action === "ticket_created" || res.ticket_key) {
+      tone = "ok";
+      const tk = res.ticket_key || res.idea?.ticket_key || "";
+      const pid = res.project_id || res.idea?.project_id || "";
+      title = `Создан тикет ${tk}${pid ? ` в проекте ${pid}` : ""}`;
+      if (rationale) metaLines.push(`Анализ: ${rationale}`);
+      if (res.ticket_url && /^https?:\/\//.test(String(res.ticket_url))) {
+        actionsRow.appendChild(
+          h("a", { href: res.ticket_url, target: "_blank", rel: "noopener noreferrer", class: "btn-sm btn-secondary", style: "text-decoration:none" }, `Открыть ${tk} ↗`)
+        );
+      }
+    } else if (action === "needs_clarification") {
+      tone = "warn";
+      const apId = String(res.pending_approval_id || "");
+      title = "Уточни, куда положить запрос";
+      if (res.project_id) metaLines.push(`Предположение: ${res.project_id}${conf ? ` (${conf})` : ""}`);
+      if (rationale) metaLines.push(`Анализ: ${rationale}`);
+      if (apId) {
+        for (const c of candidates) {
+          const cid = String(c.id || "").trim();
+          if (!cid) continue;
+          actionsRow.appendChild(
+            h("button", {
+              type: "button",
+              class: "btn-sm",
+              onclick: () => resolveIntakeApproval(apId, "approve", cid),
+            }, `Тикет: ${cid}`)
+          );
+        }
+        actionsRow.appendChild(
+          h("button", {
+            type: "button",
+            class: "btn-sm btn-secondary",
+            onclick: () => resolveIntakeApproval(apId, "reject", ""),
+          }, "Оставить как идею")
+        );
+      }
+    } else {
+      tone = "info";
+      const ideaId = String(res.idea?.idea_id || res.idea_id || "").slice(0, 8);
+      const pid = res.project_id || res.idea?.project_id || "";
+      title = `Сохранено как идея в инбокс${ideaId ? ` (${ideaId})` : ""}${pid ? ` · ${pid}` : ""}`;
+      if (rationale) metaLines.push(`Анализ: ${rationale}`);
+      if (lastIntakeText && !res.kept_in_inbox) {
+        actionsRow.appendChild(
+          h("button", {
+            type: "button",
+            class: "btn-sm btn-secondary",
+            onclick: () => runIntakeSubmit({ create_ticket: true, auto_intent: false, overrideText: lastIntakeText }),
+          }, "Всё равно создать тикет")
+        );
+      }
+    }
+
+    box.className = `intake-result ${tone}`;
+    box.appendChild(h("div", { class: "intake-result-title" }, title));
+    if (metaLines.length) box.appendChild(h("div", { class: "intake-result-meta" }, metaLines.join("\n")));
+    if (actionsRow.childNodes.length) box.appendChild(actionsRow);
+  }
+
+  async function resolveIntakeApproval(approvalId, decision, projectId) {
+    if (intakeBusy) return;
+    setIntakeBusy(true, "send");
+    try {
+      const path = `/api/v1/approvals/${encodeURIComponent(approvalId)}/${decision}`;
+      const body = decision === "approve" && projectId ? { project_id: projectId } : {};
+      const res = await api(path, "POST", body);
+      renderIntakeResult(res, "submit");
+      await refreshAll();
+    } catch (err) {
+      showError(err);
+    } finally {
+      setIntakeBusy(false);
+    }
+  }
+
+  async function runIntakeSubmit({ create_ticket = true, auto_intent = true, dry_run = false, overrideProject = null, overrideText = null } = {}) {
+    if (intakeBusy) return;
+    const text = (overrideText !== null ? overrideText : $("ideaText").value).trim();
     if (!text) return;
-    api("/api/v1/intake", "POST", { source: "web-ui", text, project_id }).then(() => {
-      $("ideaText").value = "";
-      refresh();
-    }).catch((e) => ($("statusBox").textContent = String(e)));
+    lastIntakeText = text;
+    const project_id = overrideProject !== null ? overrideProject : $("ideaProject").value.trim();
+    const task_type = $("ideaTaskType") ? $("ideaTaskType").value.trim() : "";
+    const source = tgWebApp ? "telegram-mini-app" : "web-ui";
+    setIntakeBusy(true, dry_run ? "analyze" : "send");
+    try {
+      const res = await api("/api/v1/intake", "POST", {
+        source,
+        text,
+        project_id,
+        create_ticket: dry_run ? false : create_ticket,
+        auto_intent: project_id ? false : auto_intent,
+        dry_run,
+        task_type,
+      });
+      renderIntakeResult(res, dry_run ? "analyze" : "submit");
+      if (!dry_run) {
+        $("ideaText").value = "";
+        await refreshAll();
+      }
+    } catch (err) {
+      showError(err);
+    } finally {
+      setIntakeBusy(false);
+    }
+  }
+
+  $("intakeToggleBtn").onclick = () => {
+    $("intakeDrawer").classList.toggle("hidden");
+    syncMobileNav();
+  };
+  $("intakeCloseBtn").onclick = () => {
+    $("intakeDrawer").classList.add("hidden");
+    syncMobileNav();
+  };
+  $("sendIdeaBtn").onclick = () => runIntakeSubmit({ create_ticket: true, auto_intent: true, dry_run: false });
+  if ($("analyzeIntakeBtn")) {
+    $("analyzeIntakeBtn").onclick = () => runIntakeSubmit({ create_ticket: false, auto_intent: true, dry_run: true });
+  }
+  if ($("saveIdeaOnlyBtn")) {
+    $("saveIdeaOnlyBtn").onclick = () => runIntakeSubmit({ create_ticket: false, auto_intent: false, dry_run: false });
+  }
+
+  $("tabTasksBtn").onclick = () => {
+    state.activeTab = "tasks";
+    state.selectedProjectId = null;
+    renderTabsVisibility();
+  };
+  $("tabProjectsBtn").onclick = () => {
+    state.activeTab = "projects";
+    state.selectedTask = null;
+    renderTabsVisibility();
+    renderProjectList();
+    renderProjectDetail();
+  };
+  $("tabCostsBtn").onclick = () => {
+    state.activeTab = "costs";
+    state.selectedTask = null;
+    state.selectedProjectId = null;
+    renderTabsVisibility();
+    loadCostsOnly();
   };
 
-  loadInitialToken();
-  if (token()) connect();
+  if ($("workTypeFilter")) {
+    $("workTypeFilter").onchange = (e) => {
+      state.filters.workType = e.target.value;
+      loadTasksOnly();
+    };
+  }
+  if ($("taskSort")) {
+    $("taskSort").onchange = (e) => {
+      state.filters.sort = e.target.value;
+      loadTasksOnly();
+    };
+  }
+  $("taskSearch").oninput = (e) => {
+    state.filters.query = e.target.value.trim();
+    if ($("taskSearchClear")) $("taskSearchClear").classList.toggle("hidden", !state.filters.query);
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadTasksOnly(), 220);
+  };
+  if ($("taskSearchClear")) {
+    $("taskSearchClear").onclick = () => {
+      $("taskSearch").value = "";
+      state.filters.query = "";
+      $("taskSearchClear").classList.add("hidden");
+      loadTasksOnly();
+    };
+  }
+
+  $("modalBackdrop").onclick = (e) => {
+    if (e.target === $("modalBackdrop")) closeModal();
+  };
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.modal) closeModal();
+  });
+
+  bootApp();
 })();

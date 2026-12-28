@@ -1,10 +1,22 @@
 """Messenger gateway base with strict allowlist auth, channel watch rules, and ControlService dispatch."""
 from dataclasses import dataclass
+import urllib.parse
 
 from ..control.service import AuthContext, ControlService, ForbiddenError, NotFoundError
 from ..core.security import redact_text
 from ..workflows.sprints import format_sprint_summary_text
 from .channels import ChannelMatcher, ChatChannelRule, is_resolution_hint
+
+
+def validate_https_webapp_url(url: str) -> str:
+    """Return a clean https:// URL for Telegram Mini App buttons, or empty string if unsafe/invalid."""
+    raw = str(url or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return ""
+    return raw
 
 
 @dataclass(frozen=True)
@@ -27,6 +39,7 @@ class OutgoingReply:
     text: str
     reply_to_message_id: str = ""
     buttons: tuple[tuple[str, str], ...] = ()
+    webapp_buttons: tuple[tuple[str, str], ...] = ()
 
 
 class MessengerGateway:
@@ -39,11 +52,13 @@ class MessengerGateway:
         allowed_user_ids: set[str],
         allowed_chat_ids: set[str] | None = None,
         channel_matcher: ChannelMatcher | None = None,
+        webapp_url: str = "",
     ):
         self.service = service
         self.allowed_user_ids = {str(u) for u in allowed_user_ids}
         self.allowed_chat_ids = {str(c) for c in allowed_chat_ids} if allowed_chat_ids is not None else None
         self.channel_matcher = channel_matcher
+        self.webapp_url = validate_https_webapp_url(webapp_url)
 
     def is_admin(self, user_id: str) -> bool:
         return str(user_id) in self.allowed_user_ids
@@ -100,14 +115,72 @@ class MessengerGateway:
         auth = AuthContext(actor=f"{msg.platform}:{msg.user_id}", scope="intake")
         idem = f"msg:{msg.platform}:{msg.chat_id}:{msg.message_id}" if msg.message_id else None
         try:
+            if self.service.profiles:
+                res = self.service.submit_intake(
+                    auth,
+                    source=msg.platform,
+                    text=text,
+                    project_id="",
+                    create_ticket=True,
+                    auto_intent=True,
+                    idempotency_key=idem,
+                )
+                return self._format_intake_reply(res)
             res = self.service.submit_intake(
                 auth, source=msg.platform, text=text, create_ticket=False, idempotency_key=idem
             )
             return OutgoingReply(
-                text=f"Saved to inbox ({res['idea']['idea_id'][:8]}). Use /task <project> <desc> to create a ticket."
+                text=f"Сохранено как идея в инбокс ({res['idea']['idea_id'][:8]})."
             )
         except (ForbiddenError, NotFoundError, ValueError) as exc:
-            return OutgoingReply(text=f"Error: {redact_text(str(exc))}")
+            return OutgoingReply(text=f"Ошибка: {redact_text(str(exc))}")
+
+    def _format_intake_reply(self, res: dict, *, reply_to_message_id: str = "") -> OutgoingReply:
+        action = str(res.get("action") or "")
+        cls = res.get("classification") if isinstance(res.get("classification"), dict) else {}
+        rationale = str(cls.get("rationale") or "").strip()
+        project_id = str(res.get("project_id") or (res.get("idea") or {}).get("project_id") or "").strip()
+        ticket_key = str(res.get("ticket_key") or (res.get("idea") or {}).get("ticket_key") or "").strip()
+        ticket_url = str(res.get("ticket_url") or "").strip()
+        idea_id = str((res.get("idea") or {}).get("idea_id") or "")
+
+        if action == "ticket_created" or ticket_key:
+            lines = [f"Создан тикет {ticket_key} в проекте {project_id or 'не указан'}."]
+            if ticket_url:
+                lines.append(f"Ссылка: {ticket_url}")
+            if rationale:
+                lines.append(f"Анализ: {rationale}")
+            return OutgoingReply(text="\n".join(lines), reply_to_message_id=reply_to_message_id)
+
+        if action == "needs_clarification":
+            ap_id = str(res.get("pending_approval_id") or "")
+            candidates = res.get("candidates") if isinstance(res.get("candidates"), list) else []
+            conf = cls.get("confidence")
+            lines = ["Уточни, куда положить запрос:"]
+            if project_id:
+                pct = f" ({int(float(conf) * 100)}%)" if isinstance(conf, (int, float)) and conf > 0 else ""
+                lines.append(f"Предположение: {project_id}{pct}")
+            if rationale:
+                lines.append(f"Анализ: {rationale}")
+            buttons: list[tuple[str, str]] = []
+            if ap_id:
+                for idx, cand in enumerate(candidates[:8]):
+                    cid = str(cand.get("id") or "").strip()
+                    if cid:
+                        buttons.append((f"📌 {cid}", f"rt:{ap_id}:{idx}"))
+                buttons.append(("💡 Оставить как идею", f"reject:{ap_id}"))
+            return OutgoingReply(
+                text="\n".join(lines),
+                reply_to_message_id=reply_to_message_id,
+                buttons=tuple(buttons),
+            )
+
+        lines = [f"Сохранено как идея в инбокс ({idea_id[:8]})."]
+        if project_id:
+            lines[0] = f"Сохранено как идея в инбокс ({idea_id[:8]}, проект: {project_id})."
+        if rationale:
+            lines.append(f"Анализ: {rationale}")
+        return OutgoingReply(text="\n".join(lines), reply_to_message_id=reply_to_message_id)
 
     def _handle_watched_channel(
         self,
@@ -213,18 +286,31 @@ class MessengerGateway:
         cmd = parts[0].split("@", 1)[0].lower()
         try:
             if cmd in ("/start", "/help"):
+                wb = (("🚀 Открыть панель", self.webapp_url),) if self.webapp_url else ()
                 return OutgoingReply(
                     text=(
                         "Autofixer Bot ready.\n"
+                        "/app — открыть панель управления (Mini App)\n"
                         "/status — статус проектов и бюджетов\n"
                         "/sprint [project] — статус активного спринта\n"
                         "/pause [project] | /resume [project] — пауза/запуск\n"
                         "/approve <id> | /reject <id> — подтверждение шага\n"
-                        "/idea <текст> — записать идею в инбокс\n"
-                        "/task <project> <текст> — создать задачу\n"
-                        "/intake [project] — забрать сообщение из реплая в тикет\n"
+                        "/idea <текст> — сохранить идею в инбокс\n"
+                        "/task <текст> — проанализировать и создать тикет\n"
+                        "/intake — забрать сообщение из реплая в тикет (через анализ)\n"
+                        "Либо просто напишите текст в личку — бот определит проект и тип (тикет или идея).\n"
                         "/chatid — показать ID этого чата"
+                    ),
+                    webapp_buttons=wb,
+                )
+            if cmd in ("/app", "/panel"):
+                if not self.webapp_url:
+                    return OutgoingReply(
+                        text="Mini App не настроен: укажите HTTPS-адрес в AUTOFIXER_TELEGRAM_WEBAPP_URL и перезапустите бота."
                     )
+                return OutgoingReply(
+                    text="Откройте панель управления Autofixer:",
+                    webapp_buttons=(("🚀 Открыть панель Autofixer", self.webapp_url),),
                 )
             if cmd == "/chatid":
                 return OutgoingReply(text=f"chat_id: {msg.chat_id} | user_id: {msg.user_id}")
@@ -260,19 +346,27 @@ class MessengerGateway:
                 res = self.service.submit_intake(
                     auth, source=msg.platform, text=body, create_ticket=False, idempotency_key=idem
                 )
-                return OutgoingReply(text=f"Idea saved ({res['idea']['idea_id'][:8]}).")
-            if cmd == "/task" and len(parts) >= 3:
-                project_id, body = parts[1], parts[2]
+                return self._format_intake_reply(res)
+            if cmd == "/task" and len(parts) >= 2:
+                rest_after_cmd = text[len(parts[0]) :].strip()
+                first_tok = parts[1].strip()
+                if len(parts) >= 3 and (
+                    (self.service.profiles and first_tok in self.service.profiles)
+                    or (not self.service.profiles)
+                ):
+                    project_id, body = first_tok, parts[2]
+                else:
+                    project_id, body = "", rest_after_cmd
                 res = self.service.submit_intake(
                     auth,
                     source=msg.platform,
                     text=body,
                     project_id=project_id,
                     create_ticket=True,
+                    auto_intent=False,
                     idempotency_key=idem,
                 )
-                ticket = res["idea"].get("ticket_key") or res["idea"]["idea_id"][:8]
-                return OutgoingReply(text=f"Task submitted for {project_id} ({ticket}).")
+                return self._format_intake_reply(res)
             if cmd == "/intake":
                 return self._handle_intake_command(auth, msg, parts)
             return None
@@ -280,15 +374,22 @@ class MessengerGateway:
             return OutgoingReply(text=f"Error: {redact_text(str(exc))}")
 
     def _handle_intake_command(self, auth: AuthContext, msg: IncomingMessage, parts: list[str]) -> OutgoingReply:
-        explicit_project = parts[1].strip() if len(parts) > 1 else ""
+        first_arg = parts[1].strip() if len(parts) > 1 else ""
+        has_explicit_proj = bool(first_arg) and (
+            (self.service.profiles and first_arg in self.service.profiles)
+            or (not self.service.profiles and bool(msg.reply_to_text.strip() or len(parts) >= 3))
+        )
+        explicit_project = first_arg if has_explicit_proj else ""
         target_text = msg.reply_to_text.strip()
         target_msg_id = msg.reply_to_message_id or msg.message_id
         if not target_text:
-            if len(parts) >= 3:
+            if has_explicit_proj and len(parts) >= 3:
                 target_text = parts[2].strip()
+            elif not has_explicit_proj and len(parts) >= 2:
+                target_text = msg.text.strip()[len(parts[0]) :].strip()
             else:
                 return OutgoingReply(
-                    text="Reply to a message with /intake [project_id], or use /intake <project_id> <text>.",
+                    text="Ответьте на сообщение командой /intake или напишите /intake <текст>.",
                     reply_to_message_id=msg.message_id,
                 )
 
@@ -303,7 +404,8 @@ class MessengerGateway:
         project_id = explicit_project or (rule.project_id if rule is not None else "")
         labels = rule.labels if rule is not None else ()
         task_type = rule.task_type if rule is not None else ""
-        create_ticket = bool(project_id) and (rule.mode == "ticket" if rule is not None else True)
+        use_auto = (not project_id) and bool(self.service.profiles)
+        create_ticket = use_auto or (bool(project_id) and (rule.mode == "ticket" if rule is not None else True))
         idem = f"msg:{msg.platform}:{msg.chat_id}:{target_msg_id}" if target_msg_id else None
 
         res = self.service.submit_intake(
@@ -312,11 +414,13 @@ class MessengerGateway:
             text=target_text,
             project_id=project_id,
             create_ticket=create_ticket,
+            auto_intent=use_auto,
             labels=labels,
             task_type=task_type,
             idempotency_key=idem,
         )
-        ticket_key = str(res["idea"].get("ticket_key") or "").strip()
+        resolved_pid = str(res.get("project_id") or project_id).strip()
+        ticket_key = str(res.get("ticket_key") or res["idea"].get("ticket_key") or "").strip()
         if ticket_key and target_msg_id:
             self.service.store.record_chat_message(
                 platform=msg.platform,
@@ -324,7 +428,7 @@ class MessengerGateway:
                 message_id=target_msg_id,
                 text=target_text,
                 author=msg.sender_name or msg.user_id,
-                project_ids=[project_id] if project_id else (),
+                project_ids=[resolved_pid] if resolved_pid else (),
                 task_key=ticket_key,
                 is_resolution_hint=is_resolution_hint(target_text),
             )
@@ -332,28 +436,47 @@ class MessengerGateway:
                 platform=msg.platform,
                 chat_id=msg.chat_id,
                 message_id=target_msg_id,
-                project_id=project_id,
+                project_id=resolved_pid,
                 task_key=ticket_key,
             )
-        ref = ticket_key or res["idea"]["idea_id"][:8]
-        if rule is not None:
+        if rule is not None and not use_auto:
+            ref = ticket_key or res["idea"]["idea_id"][:8]
             reply_text = rule.reply_template.format(
-                ref=ref, ticket=ref, project=project_id or "inbox", channel=rule.id
+                ref=ref, ticket=ref, project=resolved_pid or "inbox", channel=rule.id
             )
-        else:
-            reply_text = f"Accepted ({ref})."
-        return OutgoingReply(text=reply_text, reply_to_message_id=target_msg_id)
+            return OutgoingReply(text=reply_text, reply_to_message_id=target_msg_id)
+        return self._format_intake_reply(res, reply_to_message_id=target_msg_id)
 
     def _handle_callback(self, auth: AuthContext, data: str, idem: str | None) -> OutgoingReply:
         if ":" not in data:
             return OutgoingReply(text="Invalid action.")
         action, target_id = data.split(":", 1)
         try:
+            if action == "rt":
+                if ":" not in target_id:
+                    return OutgoingReply(text="Invalid routing action.")
+                ap_id, idx_raw = target_id.rsplit(":", 1)
+                ap = self.service.store.get_approval(ap_id)
+                if ap is None:
+                    raise NotFoundError(f"approval not found: {ap_id}")
+                candidates = (ap.get("payload") or {}).get("candidates") or []
+                idx = int(idx_raw)
+                if idx < 0 or idx >= len(candidates):
+                    raise ValueError("invalid project choice")
+                chosen_pid = str(candidates[idx].get("id") or "").strip()
+                res = self.service.decide_approval(
+                    auth, ap_id, decision="approved", project_id=chosen_pid, idempotency_key=idem
+                )
+                return self._format_intake_reply(res)
             if action == "approve":
                 res = self.service.decide_approval(auth, target_id, decision="approved", idempotency_key=idem)
+                if res.get("action") == "ticket_created":
+                    return self._format_intake_reply(res)
                 return OutgoingReply(text=f"Approval {res['approval']['approval_id']} -> approved.")
             if action == "reject":
                 res = self.service.decide_approval(auth, target_id, decision="rejected", idempotency_key=idem)
+                if res.get("kept_in_inbox"):
+                    return OutgoingReply(text="Оставлено как идея в инбоксе (тикет не создавался).")
                 return OutgoingReply(text=f"Approval {res['approval']['approval_id']} -> rejected.")
             if action == "merge_ask":
                 pre = self.service.merge_run_prs(auth, target_id, confirm=False)

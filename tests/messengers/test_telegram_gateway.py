@@ -170,6 +170,166 @@ class TestTelegramGateway(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_telegram_mini_app_launcher_menu_button_and_https_enforcement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                service = ControlService(
+                    store=store,
+                    journal=EventJournal(store, component="messenger"),
+                    budgets=BudgetManager(store),
+                )
+
+                # Non-HTTPS URL is refused
+                bad_gw = MessengerGateway(service, allowed_user_ids={"1001"}, webapp_url="http://127.0.0.1:8420")
+                self.assertEqual(bad_gw.webapp_url, "")
+                calls_bad = []
+                bad_bot = TelegramBotAdapter(bad_gw, http_call=lambda m, p: (calls_bad.append((m, p)) or {"ok": True}))
+                self.assertFalse(bad_bot.configure_menu_button())
+                self.assertEqual(calls_bad, [])
+                app_msg = bad_bot.process_update(
+                    {"message": {"message_id": 1, "from": {"id": 1001}, "chat": {"id": 1001}, "text": "/app"}}
+                )
+                self.assertIn("AUTOFIXER_TELEGRAM_WEBAPP_URL", app_msg)
+                self.assertNotIn("reply_markup", calls_bad[-1][1])
+
+                # Valid HTTPS URL configures chat menu button and attaches web_app inline buttons
+                ok_url = "https://panel.example.test"
+                ok_gw = MessengerGateway(service, allowed_user_ids={"1001"}, webapp_url=ok_url)
+                self.assertEqual(ok_gw.webapp_url, ok_url)
+                calls_ok = []
+                ok_bot = TelegramBotAdapter(ok_gw, http_call=lambda m, p: (calls_ok.append((m, p)) or {"ok": True}))
+                self.assertTrue(ok_bot.configure_menu_button())
+                self.assertEqual(calls_ok[0][0], "setChatMenuButton")
+                self.assertEqual(calls_ok[0][1]["menu_button"]["type"], "web_app")
+                self.assertEqual(calls_ok[0][1]["menu_button"]["web_app"]["url"], ok_url)
+
+                ok_bot.process_update(
+                    {"message": {"message_id": 2, "from": {"id": 1001}, "chat": {"id": 1001}, "text": "/app"}}
+                )
+                send_app = [p for m, p in calls_ok if m == "sendMessage"][-1]
+                self.assertEqual(send_app["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"], ok_url)
+
+                ok_bot.process_update(
+                    {"message": {"message_id": 3, "from": {"id": 1001}, "chat": {"id": 1001}, "text": "/start"}}
+                )
+                send_start = [p for m, p in calls_ok if m == "sendMessage"][-1]
+                self.assertEqual(send_start["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"], ok_url)
+            finally:
+                store.close()
+
+    def test_analyzer_first_private_messages_and_projectless_task_with_inline_disambiguation(self):
+        import json
+        from autofixer.cli import make_intake_handler
+        from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig
+        from autofixer.llm.executor import NetworkConfig
+        from autofixer.llm.providers import FakeProvider
+        from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
+        from autofixer.trackers.base import InMemoryTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r1 = root / "r1"
+            r2 = root / "r2"
+            r1.mkdir()
+            r2.mkdir()
+            store = StateStore(root / "state.db")
+            mp = ModelPolicy(low="fast", medium="fast", high="fast", reviewer="fast", triage="fast")
+            p1 = ProjectProfile(
+                id="billing",
+                tracker=TrackerConfig(board_id="b1", type="memory", todo="TO DO", labels=("bill",)),
+                repos={"app": RepoConfig("app", r1, edit_paths=("**",))},
+                models=mp,
+            )
+            p2 = ProjectProfile(
+                id="auth",
+                tracker=TrackerConfig(board_id="b2", type="memory", todo="TO DO", labels=("auth",)),
+                repos={"app": RepoConfig("app", r2, edit_paths=("**",))},
+                models=mp,
+            )
+            t1 = InMemoryTracker(p1.tracker)
+            t2 = InMemoryTracker(p2.tracker)
+
+            cat = ModelCatalog(network=NetworkConfig(), tiers={"fast": TierSpec("fast", "fake", "m-fast")})
+
+            def factory(_tier):
+                def handle(prompt: str, schema: dict):
+                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                    ctx = data["context"]
+                    if "intent" in schema["properties"]:
+                        txt = data["message"].lower()
+                        if "invoice" in txt:
+                            return {"context": ctx, "intent": "ticket", "project_id": "billing", "work_type": "bug", "complexity": "low", "confidence": 0.92, "rationale": "Биллинг"}
+                        if "идея" in txt:
+                            return {"context": ctx, "intent": "idea", "project_id": "", "work_type": "feature", "complexity": "low", "confidence": 0.90, "rationale": "Сырая идея"}
+                        return {"context": ctx, "intent": "ambiguous", "project_id": "billing", "work_type": "needs_info", "complexity": "medium", "confidence": 0.40, "rationale": "Неясно"}
+                    return {"context": ctx, "title": data["message"][:50], "description": data["message"], "work_type": "bug", "labels": []}
+
+                return FakeProvider(handle)
+
+            router = ModelRouter(cat, factory)
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="messenger"),
+                budgets=BudgetManager(store),
+                profiles=[p1, p2],
+                intake_handler=make_intake_handler([p1, p2], {"b1": t1, "b2": t2}, router=router),
+                router=router,
+            )
+            gw = MessengerGateway(service, allowed_user_ids={"1001"})
+            sent = []
+            bot = TelegramBotAdapter(gw, http_call=lambda m, p: (sent.append((m, p)) or {"ok": True}))
+            try:
+                # 1. Plain private text -> confident ticket created and reported
+                rep1 = bot.process_update(
+                    {"message": {"message_id": 1, "from": {"id": 1001}, "chat": {"id": 1001}, "text": "Invoice PDF crashes on zero tax"}}
+                )
+                self.assertIn("Создан тикет", rep1)
+                self.assertIn("billing", rep1)
+                self.assertEqual(len(t1.list_pending()), 1)
+
+                # 2. Plain private text -> confident idea saved to inbox (no board ticket)
+                rep2 = bot.process_update(
+                    {"message": {"message_id": 2, "from": {"id": 1001}, "chat": {"id": 1001}, "text": "Идея на будущее: добавить тёмную тему"}}
+                )
+                self.assertIn("Сохранено как идея", rep2)
+                self.assertEqual(len(t1.list_pending()), 1)
+                self.assertEqual(len(t2.list_pending()), 0)
+
+                # 3. Project-less /task with ambiguous input -> inline project + idea buttons (<= 64 bytes)
+                rep3 = bot.process_update(
+                    {"message": {"message_id": 3, "from": {"id": 1001}, "chat": {"id": 1001}, "text": "/task Что-то медленно работает"}}
+                )
+                self.assertIn("Уточни", rep3)
+                last_msg = [p for m, p in sent if m == "sendMessage"][-1]
+                all_btns = [b for row in last_msg["reply_markup"]["inline_keyboard"] for b in row]
+                for b in all_btns:
+                    self.assertLessEqual(len(b["callback_data"].encode("utf-8")), 64)
+                auth_cb = [b["callback_data"] for b in all_btns if "auth" in b["text"]][0]
+
+                # 4. Clicking inline project button creates ticket in auth and reports clearly
+                rep4 = bot.process_update(
+                    {"callback_query": {"id": "cb-r1", "from": {"id": 1001}, "message": {"chat": {"id": 1001}, "message_id": 3}, "data": auth_cb}}
+                )
+                self.assertIn("Создан тикет", rep4)
+                self.assertIn("auth", rep4)
+                self.assertEqual(len(t2.list_pending()), 1)
+
+                # 5. Ambiguous private message -> clicking "Оставить как идею" keeps in inbox
+                bot.process_update(
+                    {"message": {"message_id": 4, "from": {"id": 1001}, "chat": {"id": 1001}, "text": "Странный случай без контекста"}}
+                )
+                last_msg2 = [p for m, p in sent if m == "sendMessage"][-1]
+                all_btns2 = [b for row in last_msg2["reply_markup"]["inline_keyboard"] for b in row]
+                idea_cb = [b["callback_data"] for b in all_btns2 if b["callback_data"].startswith("reject:")][0]
+                rep5 = bot.process_update(
+                    {"callback_query": {"id": "cb-r2", "from": {"id": 1001}, "message": {"chat": {"id": 1001}, "message_id": 4}, "data": idea_cb}}
+                )
+                self.assertIn("идея", rep5.lower())
+                self.assertEqual(len(t2.list_pending()), 1)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

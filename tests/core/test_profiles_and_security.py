@@ -212,6 +212,45 @@ edit_paths = ["src/**"]
             with self.assertRaises(ValueError):
                 load_profile(bad_sprint)
 
+    def test_tracker_done_column_defaults_and_conflict_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            prof_dir = Path(tmp) / "profiles"
+            repo_dir.mkdir()
+            prof_dir.mkdir()
+            p_vibe = prof_dir / "vibe.toml"
+            p_vibe.write_text(
+                f'schema_version = 1\n[project]\nid = "pv"\n[tracker]\nboard_id = "bv"\ntype = "vibe"\nproject = "DEMO"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(load_profile(p_vibe).tracker.done, "DONE")
+
+            p_gh = prof_dir / "gh.toml"
+            p_gh.write_text(
+                f'schema_version = 1\n[project]\nid = "pgh"\n[tracker]\nboard_id = "bgh"\ntype = "github"\nrepo = "o/r"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(load_profile(p_gh).tracker.done, "closed")
+
+            p_custom = prof_dir / "custom.toml"
+            p_custom.write_text(
+                f'schema_version = 1\n[project]\nid = "pc"\n[tracker]\nboard_id = "bc"\ntype = "vibe"\nproject = "DEMO"\ndone = "Готово"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(load_profile(p_custom).tracker.done, "Готово")
+
+            p_dup = prof_dir / "dup_done.toml"
+            p_dup.write_text(
+                f'schema_version = 1\n[project]\nid = "pd"\n[tracker]\nboard_id = "bd"\ntype = "memory"\nrework = "REWORK"\ndone = "REWORK"\n'
+                f'[repos.app]\npath = "{repo_dir}"\nedit_paths = ["src/**"]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_profile(p_dup)
+
 
 if __name__ == "__main__":
     unittest.main()

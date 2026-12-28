@@ -7,9 +7,22 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-from .base import IncomingMessage, MessengerGateway
+from .base import IncomingMessage, MessengerGateway, OutgoingReply, validate_https_webapp_url
 
 logger = logging.getLogger("autofixer.messengers.telegram")
+
+
+def _build_reply_markup(out: OutgoingReply) -> dict[str, Any] | None:
+    rows: list[list[dict[str, Any]]] = []
+    if out.buttons:
+        btns = [{"text": label, "callback_data": cdata} for label, cdata in out.buttons]
+        for i in range(0, len(btns), 2):
+            rows.append(btns[i : i + 2])
+    for label, url in out.webapp_buttons:
+        clean_url = validate_https_webapp_url(url)
+        if clean_url:
+            rows.append([{"text": label, "web_app": {"url": clean_url}}])
+    return {"inline_keyboard": rows} if rows else None
 
 
 def _build_opener(proxy_url: str = "") -> urllib.request.OpenerDirector:
@@ -72,6 +85,24 @@ class TelegramBotAdapter:
             raise RuntimeError("Telegram getMe failed")
         return dict(res.get("result") or {})
 
+    def configure_menu_button(self, webapp_url: str = "", *, text: str = "Панель") -> bool:
+        """Configure the persistent Telegram chat menu button opening the Mini App."""
+        url = validate_https_webapp_url(webapp_url or self.gateway.webapp_url)
+        if not url:
+            return False
+        res = self._call_api(
+            "setChatMenuButton",
+            {
+                "menu_button": {
+                    "type": "web_app",
+                    "text": text,
+                    "web_app": {"url": url},
+                }
+            },
+            timeout=15,
+        )
+        return bool(res.get("ok"))
+
     def process_update(self, update: dict[str, Any]) -> str | None:
         if "my_chat_member" in update:
             mc = update["my_chat_member"]
@@ -115,12 +146,7 @@ class TelegramBotAdapter:
                     except Exception:
                         pass
                 if msg.chat_id:
-                    markup = (
-                        {"inline_keyboard": [[{"text": label, "callback_data": cdata} for label, cdata in out.buttons]]}
-                        if out.buttons
-                        else None
-                    )
-                    self.send_message(msg.chat_id, out.text, reply_markup=markup)
+                    self.send_message(msg.chat_id, out.text, reply_markup=_build_reply_markup(out))
                 return out.text
             return None
 
@@ -146,7 +172,12 @@ class TelegramBotAdapter:
         out = self.gateway.handle_reply(msg)
         if out is not None:
             logger.info("Handled message chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
-            self.send_message(msg.chat_id, out.text, reply_to_message_id=out.reply_to_message_id)
+            self.send_message(
+                msg.chat_id,
+                out.text,
+                reply_to_message_id=out.reply_to_message_id,
+                reply_markup=_build_reply_markup(out),
+            )
             return out.text
         if msg.text.strip():
             logger.info("Ignored message chat_id=%s user_id=%s", msg.chat_id, msg.user_id)
@@ -181,6 +212,12 @@ class TelegramBotAdapter:
     def run_polling(self, *, poll_timeout: int = 25) -> None:
         offset = 0
         logger.info("Starting Telegram long-polling loop")
+        if self.gateway.webapp_url:
+            try:
+                if self.configure_menu_button():
+                    logger.info("Configured Telegram Mini App menu button")
+            except Exception as exc:
+                logger.warning("Failed to configure Telegram Mini App menu button (%s)", type(exc).__name__)
         while True:
             try:
                 offset, _ = self.poll_once(offset=offset, poll_timeout=poll_timeout)

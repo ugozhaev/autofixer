@@ -31,11 +31,11 @@ The system SHALL expose a versioned HTTP Control API (`/api/v1/*`) with:
 - **THEN** the API returns the same successful outcome without executing the transition twice
 
 ### Requirement: Built-in Web UI and optional Herdr desktop mod client
-The `autofixer control` server SHALL serve a lightweight built-in Web UI over `/api/v1/*` and SSE showing active/recent runs, per-project status, budgets, quarantined tasks, multi-repo diffs, and approval/pause actions. An optional standalone client mod specification/bundle for `herdr-app` SHALL consume the same HTTP Control API for compact desktop status and quick actions without becoming a required dependency of core.
+The `autofixer control` server SHALL serve a lightweight built-in Web UI over `/api/v1/*` and SSE showing grouped tasks, per-project status, budgets, quarantined tasks, multi-repo diffs, and approval/pause/merge actions. An optional standalone client mod for `herdr-app` SHALL consume the same HTTP Control API for compact desktop management without becoming a required dependency of core.
 
 #### Scenario: Web UI reflects live run state via SSE
-- **WHEN** a run transitions from `verifying` to `awaiting_approval`
-- **THEN** the Control API broadcasts the sanitized event over SSE and the Web UI updates the run status and surfaces the approve/reject controls without manual reload
+- **WHEN** a run transitions from `verifying` to `awaiting_approval` while an operator views the task feed or an open task detail pane
+- **THEN** the Control API broadcasts the sanitized event over SSE and the Web UI updates the status counters, task feed, and open detail view to surface approve/reject controls without manual reload or losing the current selection
 
 ### Requirement: Messenger gateway with whitelist auth and idea formalization
 The system SHALL support pluggable messenger adapters (starting with Telegram) enforcing a strict operator allowlist of user/chat IDs. Authorized operators SHALL be able to query status, pause/resume projects, approve/reject pending plans, record raw ideas into an inbox, and request formalization of a message into a structured board ticket (with optional confirmation before board creation).
@@ -80,3 +80,304 @@ The Web UI, Herdr desktop mod, and Telegram gateway SHALL require explicit two-s
 #### Scenario: Telegram inline two-step merge confirmation
 - **WHEN** an authorized operator clicks `Смерджить PR` on a ready-PR alert in Telegram
 - **THEN** the gateway runs preflight (`confirm = false`) and replies with the merge order, conflict status, and inline `Подтвердить мердж` / `Отмена` buttons, executing `confirm = true` only after the operator clicks `Подтвердить мердж`.
+
+### Requirement: Sanitized task title and ticket URL persistence on runs
+The state store and workflow engine SHALL store redacted `task_title` and validated `http`/`https` `ticket_url` metadata on run records. Secret-containing ticket titles SHALL never be persisted before secret rejection runs, and unsafe URL schemes SHALL be discarded.
+
+#### Scenario: Clean ticket metadata is persisted with PII redaction
+- **WHEN** a workflow executes a ticket with a title containing an email address and an `https://` ticket URL
+- **THEN** the stored run record contains the PII-redacted `task_title` and the `https://` `ticket_url`
+
+#### Scenario: Secret-bearing ticket title is never stored
+- **WHEN** a workflow rejects a ticket whose title contains a raw credential or secret token
+- **THEN** the rejected run record stores an empty `task_title` and emits the sanitized rejection event without leaking the secret
+
+#### Scenario: Unsafe ticket URL scheme is stripped
+- **WHEN** a run upsert receives a `ticket_url` with a non-HTTP scheme such as `javascript:` or `file://`
+- **THEN** the stored `ticket_url` is normalized to an empty string
+
+### Requirement: Aggregated task feed and task detail Control API
+The Service API and HTTP Control API SHALL expose `GET /api/v1/tasks` and `GET /api/v1/tasks/{project_id}/{task_key}` (requiring `read` scope). Tasks SHALL be grouped by `(project_id, task_key)` around their latest run, returning `attempts_count`, cumulative `total_cost_usd` and `total_tokens`, active `current_stage`, attached `pending_approval`, and database-wide `status_counts` grouped into `all`, `active`, `attention`, `problem`, and `done`.
+
+#### Scenario: Multiple retry runs collapse into a single task entry
+- **WHEN** a task has five stored run versions and a client requests `GET /api/v1/tasks`
+- **THEN** the response includes one task entry with `attempts_count: 5`, cumulative cost and tokens across all five runs, the latest run's status and summary, and accurate `status_counts`
+
+#### Scenario: Filtering and sorting task feed by project, status group, and metric
+- **WHEN** a client requests `GET /api/v1/tasks?project_id=proj-a&status_group=attention&sort=cost`
+- **THEN** the API returns only tasks for `proj-a` that have a pending approval or `published` / `awaiting_approval` status, ordered by descending cumulative cost, while `status_counts` reflects the project-scoped totals across all status groups
+
+#### Scenario: Task detail returns attempt history, timeline, and pending approval
+- **WHEN** a client requests `GET /api/v1/tasks/proj-a/TASK-101`
+- **THEN** the response includes the latest run, the full ordered list of past attempt runs, the stage timeline events for the latest run, and any pending approval linked to the task
+
+#### Scenario: Unknown task returns 404
+- **WHEN** a client requests `GET /api/v1/tasks/proj-a/NO-SUCH-TASK`
+- **THEN** the API returns HTTP `404` with error `not_found`
+
+### Requirement: Enriched project inspector and sprint HTTP endpoints
+The Control API SHALL enrich `GET /api/v1/projects` and expose `GET /api/v1/projects/{project_id}` (`read` scope) with per-project daily spend (`daily_cost_usd`, `daily_tokens`), `active_runs`, last `board_poll` timestamp and pending queue count/keys, and repository delivery metadata. The Control API SHALL also expose `GET /api/v1/sprints` (`read` scope) and `POST /api/v1/sprints/refill` (`control` scope, idempotent).
+
+#### Scenario: Project listing reports per-project daily budget usage and last poll
+- **WHEN** a client with `read` scope requests `GET /api/v1/projects` after runs and a board poll have executed for `proj-a`
+- **THEN** the `proj-a` object includes its configured budget limits alongside today's `daily_cost_usd`, `daily_tokens`, `active_runs`, and `last_poll` timestamp and pending count
+
+#### Scenario: Project detail returns 404 for unknown project
+- **WHEN** a client requests `GET /api/v1/projects/unknown-proj`
+- **THEN** the API returns HTTP `404` with error `not_found`
+
+#### Scenario: Sprint refill enforces control scope and idempotency
+- **WHEN** a client with `read` scope sends `POST /api/v1/sprints/refill`
+- **THEN** the API returns HTTP `403`, whereas a `control`-scoped request with an `Idempotency-Key` triggers `refill_sprint` once and returns the cached result on duplicate retries
+
+### Requirement: Two-tab task feed and project-only tab layout
+Both the Web UI and Herdr desktop mod SHALL organize content into two strictly separated tabs: a **Tasks** tab (top clickable status-summary counters, project filter, sorting, grouped task feed cards, and click-through task detail with contextual actions, timeline, attempt history, and diff) and a **Projects** tab (strictly project-scoped cards and click-through project detail with pause/resume, daily budgets, repos, sprint status/refill, and last poll info, with no embedded task list).
+
+#### Scenario: Filtering tasks by project stays inside the Tasks tab
+- **WHEN** an operator selects a project filter in the Tasks tab of the Web UI or Herdr panel
+- **THEN** only tasks belonging to that project are displayed in the feed and the top status counters update for that project, while the Projects tab remains exclusively a project management and inspection view
+
+#### Scenario: Clicking a task or project opens its dedicated detail view
+- **WHEN** an operator clicks a task card in the Tasks tab or a project card in the Projects tab
+- **THEN** the Herdr panel transitions to an inline detail screen with a back button and full metadata/actions, and the Web UI displays the full detail view in its companion detail pane
+
+### Requirement: Runtime per-project budget and concurrency limit overrides
+The Control API and budget manager SHALL allow `control`-scoped operators to override numeric project limits (`daily_cost_usd`, `daily_tokens`, `max_cost_usd_per_task`, `max_tokens_per_task`, `max_concurrency`) via `POST /api/v1/projects/{project_id}/limits` with `Idempotency-Key`, or reset them to profile defaults (`{"reset": true}`). Overrides SHALL be persisted in SQLite without mutating external profile files and SHALL never weaken non-numeric profile rules or global hard ceilings.
+
+#### Scenario: Operator updates and resets project limits at runtime
+- **WHEN** a `control`-scoped client sends `POST /api/v1/projects/proj-a/limits` with `{"daily_cost_usd": 35.0, "max_concurrency": 2}`
+- **THEN** `BudgetManager` immediately enforces the updated limits across control and worker checks, `GET /api/v1/projects/proj-a` reports the effective `budgets`, baseline `default_budgets`, and `limits_overridden: true`, and a subsequent `{"reset": true}` restores the profile defaults
+
+#### Scenario: Invalid or unauthorized limit changes are rejected
+- **WHEN** a `read`-scoped client calls `POST /api/v1/projects/proj-a/limits` or a `control`-scoped client sends negative/zero/non-numeric limits or unknown profile fields such as `edit_paths`
+- **THEN** the API returns HTTP `403` for insufficient scope or HTTP `400` for invalid/disallowed fields without altering active limits
+
+### Requirement: Per-task dialog for additional information, requeue, and read-only AI Q&A
+The Control API SHALL expose `GET /api/v1/tasks/{project_id}/{task_key}/messages` (`read` scope) and `POST /api/v1/tasks/{project_id}/{task_key}/messages` (`control` scope, `Idempotency-Key`) supporting modes `chat`, `note`, and `note_and_requeue` for both run-backed tasks and unrun queued board tasks (`board_queue_items`). All stored messages SHALL reject raw secrets and redact PII; persisted operator notes SHALL be injected into subsequent workflow executions for that task.
+
+#### Scenario: Operator opens dialog and asks AI about an unrun queued task
+- **WHEN** an operator opens `GET /api/v1/tasks/proj-a/TASK-99/messages` and posts `{"mode": "chat", "text": "What is this task about?"}` for a pending task present in `board_queue_items` with zero runs
+- **THEN** both requests succeed with HTTP `200`, the AI prompt safely handles the absent `latest_run`, and messages are stored and returned without `404` or `500` errors
+
+#### Scenario: Operator adds info and requeues a task
+- **WHEN** a `control`-scoped operator posts `{"mode": "note_and_requeue", "text": "Repro steps with user@example.com"}` to `/api/v1/tasks/proj-a/TASK-1/messages`
+- **THEN** the PII-redacted note is stored in the task dialog thread, posted as a comment to the tracker ticket, quarantine (if any) is released, the ticket is transitioned to `todo`, and the next workflow run receives the note in its task context
+
+#### Scenario: Operator asks read-only AI about a specific task
+- **WHEN** a `control`-scoped operator posts `{"mode": "chat", "text": "Why did the last attempt fail?"}` to `/api/v1/tasks/proj-a/TASK-1/messages` with a configured LLM router
+- **THEN** the service queries the read-only LLM router grounded only in sanitized task metadata, stage events, diff excerpt, and thread history, records usage against the project budget, stores both messages, and returns the AI reply
+
+#### Scenario: Secret-bearing dialog message is rejected
+- **WHEN** a client submits a message containing a raw credential or API token to `/api/v1/tasks/proj-a/TASK-1/messages`
+- **THEN** the API returns HTTP `400` and persists nothing to SQLite or the external tracker
+
+### Requirement: Per-project dialog for AI Q&A, project notes, and scoped intake
+The Control API SHALL expose `GET /api/v1/projects/{project_id}/messages` (`read` scope) and `POST /api/v1/projects/{project_id}/messages` (`control` scope, `Idempotency-Key`) supporting modes `chat`, `note`, and `intake`. Messages SHALL be sanitized at ingress and persisted per project without mixing into task threads.
+
+#### Scenario: Operator discusses project health or submits scoped intake via project dialog
+- **WHEN** a `control`-scoped operator posts `{"mode": "note", "text": "Freeze risky refactors this week"}` or `{"mode": "intake", "text": "Add healthcheck metric"}` to `/api/v1/projects/proj-a/messages`
+- **THEN** the sanitized message is persisted in `proj-a`'s project dialog thread, `intake` mode creates an intake entry scoped to `proj-a`, and `GET /api/v1/projects/proj-a/messages` returns the ordered project thread without task messages
+
+### Requirement: External tracker board-status sync and effective task completion state
+The Control API and poller SHALL synchronize live tracker `board_status` and `sprint_id` and compute `effective_status` and `status_group` (`active`, `queued`, `attention`, `problem`, `done`) separately from `last_run_status`, treating `merged`, `already_done`, `obsolete`, `approved`, `skipped_type`, and the project's configured `done` column as terminal `done` states.
+
+#### Scenario: Externally closed task leaves the problem bucket automatically
+- **WHEN** a task's last local run status is `failed` and an external agent or developer moves the ticket on the tracker to `DONE`, `closed`, or the project's configured `tracker.done`
+- **THEN** the next poll cycle or `POST /api/v1/tasks/proj-a/TASK-1/sync` records the live `board_status`, sets `effective_status` to `closed_externally` and `status_group` to `done`, while preserving `last_run_status: "failed"` for auditability
+
+#### Scenario: Budget-exhausted task moves to queued as soon as limits are raised
+- **WHEN** a task's last local run status is `budget_exhausted`, its live `board_status` is the project's `todo` column, and an operator raises the project's daily budget limit above current daily spend
+- **THEN** `GET /api/v1/tasks` immediately reports `effective_status: "queued"` and `status_group: "queued"` (moving it out of `problem`) while keeping `last_run_status: "budget_exhausted"` in task details
+
+#### Scenario: Requeued task in todo column reflects queued state instead of stale failure
+- **WHEN** a previously `failed` or `needs_info` task is moved back to the tracker's `todo` column externally or via `note_and_requeue`
+- **THEN** after sync `GET /api/v1/tasks` reports `effective_status: "queued"` and `status_group: "queued"` until a worker claims and starts a new run
+
+#### Scenario: Obsolete audit task is grouped under done rather than problem
+- **WHEN** a task's latest run status is `obsolete`
+- **THEN** `GET /api/v1/tasks` reports `effective_status: "obsolete"` and `status_group: "done"`
+
+### Requirement: Multi-dimensional cost analytics by model, task, project, and day
+The budget ledger and Control API SHALL record `model`, `provider`, `tier`, `stage`, `input_tokens`, and `output_tokens` on each LLM usage entry and expose `GET /api/v1/costs` (`read` scope, supporting `period=today|7d|30d|all` and optional `project_id`). The endpoint SHALL return aggregate totals and cost/token/call breakdowns by model, by task, by project, and by day, labeling historical rows without model attribution honestly as legacy.
+
+#### Scenario: Cost analytics breaks down spend by model, task, and project
+- **WHEN** multiple LLM invocations occur across two models, two tasks, and two projects and a `read`-scoped client requests `GET /api/v1/costs?period=7d`
+- **THEN** the response returns exact totals alongside `by_model`, `by_task`, `by_project`, and `by_day` lists sorted by descending cost, and filtering with `project_id=proj-a` scopes totals and all breakdowns strictly to `proj-a`
+
+#### Scenario: Legacy usage rows without model tags are preserved transparently
+- **WHEN** `budget_usage` contains historical rows with an empty `model` column
+- **THEN** `GET /api/v1/costs` includes their cost and tokens in totals and project/task/day breakdowns and groups them under an explicit legacy bucket in `by_model`
+
+### Requirement: Limit editor, task/project dialogs, and cost analytics tab in Web UI and Herdr mod
+Both the built-in Web UI and the Herdr desktop mod SHALL expose three separated tabs (**Tasks**, **Projects**, **Costs**), providing a per-project limit editor and project dialog in **Projects**, a task dialog and live `board_status` with manual sync in **Tasks**, and period/project-filtered spending breakdowns by model, task, and project in **Costs**.
+
+#### Scenario: Operator navigates dialogs and cost breakdowns in Herdr and Web UI
+- **WHEN** an operator opens the Limits or Dialog modal on a project, opens the Dialog modal on a task, or switches to the Costs tab and selects the Models/Tasks/Projects breakdown
+- **THEN** the Herdr mod renders focused modal overlays with native inputs and a compact Costs breakdown tab, and the Web UI renders modal dialogs and multi-dimensional cost tables with share bars without losing tab or selection state
+
+### Requirement: Interactive dialog session registry and incremental usage metering
+The Control API and state store SHALL manage interactive dialog sessions (`/api/v1/dialog-sessions` and per-session `sync`/`close` endpoints with `control` scope for mutations and `read` scope for listing). The system SHALL incrementally ingest token and model deltas from supported local CLI logs into `budget_usage` (`stage = "interactive_dialog"`, `tier = "interactive"`) without double-counting, resolving USD cost via `ModelCatalog` when omitted.
+
+#### Scenario: Interactive dialog spend is metered idempotently into budgets and task totals
+- **WHEN** an interactive dialog session is registered for `(proj-a, TASK-1)` and its local agent log records two assistant turns with input/output tokens and model names
+- **THEN** syncing the session computes delta tokens and USD cost, records them once into `budget_usage` under `proj-a`, updates `GET /api/v1/costs` (`by_model`, `by_task`, `by_project`, `by_day`) and `GET /api/v1/tasks/proj-a/TASK-1` totals, and a repeated sync with no new turns records zero additional spend
+
+#### Scenario: Project-scoped interactive dialog attributes spend to the project without fabricating a task
+- **WHEN** an interactive dialog session is registered for `proj-a` with an empty `task_key` and records usage
+- **THEN** `GET /api/v1/costs` includes the spend in `proj-a` totals, `by_model`, and `by_day`, and groups it under an explicit project-dialog bucket in `by_task`
+
+#### Scenario: Read-only token cannot register or sync dialog sessions
+- **WHEN** a client authenticated with a `read`-scoped token sends `POST /api/v1/dialog-sessions` or `POST /api/v1/dialog-sessions/dlg-1/sync`
+- **THEN** the API returns HTTP `403` and creates or modifies no session or budget records
+
+### Requirement: Tracker-agnostic dialog bridge endpoints, MCP tools, and CLI helper
+The Control API, MCP server, and `autofixer dialog-tracker` CLI SHALL expose tracker read/write operations (list/get tasks, post comment, update description/column/requeue, create task) backed by each project's configured tracker adapter. Mutations SHALL require `control` scope with `Idempotency-Key`, reject raw secrets, redact PII, preserve optimistic locking, and immediately synchronize `board_status` and `dialog_messages`.
+
+#### Scenario: Interactive agent posts findings and requeues a ticket through the tracker bridge
+- **WHEN** an authorized interactive agent invokes `POST /api/v1/tasks/proj-a/TASK-1/tracker/update` (or the equivalent MCP tool / `autofixer dialog-tracker` command) to append findings to the description and move the ticket to `todo` with `requeue: true`
+- **THEN** the service sanitizes the text, updates the remote tracker ticket via the project's adapter, releases quarantine if present, updates `board_status` in SQLite immediately, and records the sanitized entry in `dialog_messages`
+
+#### Scenario: Interactive agent reads full ticket details and posts a comment
+- **WHEN** an authorized client requests `GET /api/v1/tasks/proj-a/TASK-1/tracker` and then posts a comment via `POST /api/v1/tasks/proj-a/TASK-1/tracker/comment`
+- **THEN** the read returns the live ticket title, description, status, labels, version, and comments, and the comment write posts to the tracker and appends a synced entry to the task's dialog thread
+
+#### Scenario: Secret-bearing tracker write is rejected before calling external tracker
+- **WHEN** a client submits a comment, description update, or new ticket containing a raw credential or API token to any tracker bridge endpoint or MCP tool
+- **THEN** the API returns HTTP `400` (or MCP error) and performs zero external tracker calls or database writes
+
+#### Scenario: Read-only token cannot mutate tracker state
+- **WHEN** a client authenticated with a `read`-scoped token sends `POST /api/v1/tasks/proj-a/TASK-1/tracker/comment` or `POST /api/v1/projects/proj-a/tracker/tasks`
+- **THEN** the API returns HTTP `403` and performs zero tracker mutations
+
+### Requirement: Cached external service availability monitoring and Control API exposure
+The Control API SHALL expose `GET /api/v1/services` (`read` scope) and `POST /api/v1/services/check` (`control` scope, optional `project_id`), and enrich `GET /api/v1/status`, `GET /api/v1/projects`, and `GET /api/v1/projects/{project_id}` with cached read-only service health summaries (`ok`, `auth_error`, `unreachable`, `error`, `unknown`). Probes SHALL be derived dynamically from loaded profiles and runtime config without leaking tokens or blocking status reads.
+
+#### Scenario: Auth failure on a tracker surfaces immediately as auth_error without leaking secrets
+- **WHEN** a configured tracker endpoint responds with HTTP `401` (or lacks credentials) during a service check
+- **THEN** `GET /api/v1/services` and `GET /api/v1/status` report that tracker with `status: "auth_error"` and a sanitized detail (such as `HTTP 401`), every project linked to that tracker includes the same `auth_error` entry in its `services` list, and no authorization token appears in the response
+
+#### Scenario: Per-project linked services isolate project-specific dependencies
+- **WHEN** `proj-a` configures a Vibe tracker, Bitbucket and Forgejo hosting, and an MCP server while `proj-b` configures only a GitHub tracker and Docker runner
+- **THEN** `GET /api/v1/projects/proj-a` returns health entries for its Vibe tracker, Bitbucket, Forgejo, MCP server, and Docker runner, whereas `GET /api/v1/projects/proj-b` returns only its GitHub tracker and Docker runner
+
+#### Scenario: Read-only token cannot trigger active service re-probe
+- **WHEN** a client authenticated with a `read`-scoped token sends `POST /api/v1/services/check`
+- **THEN** the API returns HTTP `403`, whereas a `control`-scoped client triggers a live re-check and receives the refreshed snapshot
+
+### Requirement: Service status indicators in Herdr panel and Web UI
+Both the Herdr desktop mod and the built-in Web UI SHALL display shared service availability indicators (including configured trackers and any degraded service) in the top panel header, compact linked-service status indicators on project cards, and a detailed linked-services section with a manual re-check button inside the project detail view.
+
+#### Scenario: Operator inspects top-bar tracker availability and project linked services
+- **WHEN** a tracker returns `auth_error` and a hosting provider returns `ok`
+- **THEN** the Herdr panel and Web UI display the degraded tracker badge prominently in the top bar with explanatory tooltip and click-to-recheck, show per-project service dots on project cards, and list each linked service's status, detail, and latency in the project detail view
+
+### Requirement: Automatic removal of completed tasks from default feed upon sprint closure
+For sprint-enabled boards, default `GET /api/v1/tasks` SHALL hide `done` tasks completed in a closed sprint while keeping all non-`done` tasks visible. The endpoint SHALL return `archived_done_count` and include archived `done` tasks when `include_archived=true` is requested.
+
+#### Scenario: Completed task stays visible during its active sprint and disappears once the sprint closes
+- **WHEN** a task finishes in `status_group: "done"` while assigned to sprint `S1` (`status: "active"`)
+- **THEN** `GET /api/v1/tasks` includes the task during sprint `S1`; once sprint `S1` transitions to `status: "closed"`, default `GET /api/v1/tasks` excludes it and increments `archived_done_count`, while `GET /api/v1/tasks?include_archived=true` still returns it
+
+#### Scenario: Legacy done task without sprint_id rolls off once a newer sprint starts
+- **WHEN** a `done` task on a sprint-enabled board has an empty `sprint_id` and its last update predates the active sprint's `start_day` (or falls on or before a closed sprint's `end_day`)
+- **THEN** default `GET /api/v1/tasks` treats it as archived and excludes it while returning it under `include_archived=true`
+
+#### Scenario: Open or problematic task from a closed sprint remains visible
+- **WHEN** a task in sprint `S1` has `status_group: "problem"` or `"attention"` and sprint `S1` closes
+- **THEN** default `GET /api/v1/tasks` continues to display the task so unfinished work is never silently dropped
+
+#### Scenario: Sprint-less issue tracker hides done tasks immediately with archive access
+- **WHEN** a project uses a sprint-less issue tracker (such as GitHub Issues or Forgejo Issues) and a task reaches `status_group: "done"`
+- **THEN** default `GET /api/v1/tasks` archives the task (incrementing `archived_done_count`) while `GET /api/v1/tasks?include_archived=true` still returns it with its `tracker_type` and `board_id`
+
+### Requirement: Per-task queue priority ordering and execution hold
+The state store, worker poll loop, and Control API SHALL support per-task queue priority (`-1000..1000`) and execution hold (`held`) keyed by `(board_id, task_key)` via `POST /api/v1/tasks/{project_id}/{task_key}/queue` (`control` scope, `Idempotency-Key`) and MCP tool `autofixer_set_task_queue`. The worker SHALL skip held tasks before classification or claiming with zero LLM tokens and SHALL order eligible pending tasks by descending priority ahead of fresh-first board order.
+
+#### Scenario: Boosted task is claimed ahead of earlier pending tasks
+- **WHEN** a board has pending tasks `TASK-1`, `TASK-2`, and `TASK-3` and an operator sends `POST /api/v1/tasks/proj-a/TASK-3/queue` with `{"action": "top"}`
+- **THEN** `TASK-3` receives a higher priority than `TASK-1` and `TASK-2`, appears at `queue_position: 1` in `GET /api/v1/tasks`, and is ordered first by the worker on the next poll cycle
+
+#### Scenario: Held task is excluded from autonomous execution without spending tokens
+- **WHEN** an operator sends `POST /api/v1/tasks/proj-a/TASK-1/queue` with `{"action": "hold", "reason": "Waiting on design"}`
+- **THEN** the worker skips `TASK-1` before triage classification or claiming, `GET /api/v1/tasks` reports `held: true`, `effective_status: "held"`, and `queue_position: null`, and a subsequent `{"action": "unhold"}` restores it to runnable queued order
+
+#### Scenario: Unauthorized or secret-bearing queue update is rejected
+- **WHEN** a `read`-scoped client calls `POST /api/v1/tasks/proj-a/TASK-1/queue` or a `control`-scoped client passes an out-of-range priority or secret-bearing reason
+- **THEN** the API returns HTTP `403` for insufficient scope or HTTP `400` for invalid input without modifying queue state
+
+### Requirement: Pending board queue visibility and UI queue controls
+The poller SHALL snapshot pending board tasks into SQLite so tasks with zero prior runs appear in `GET /api/v1/tasks` and `GET /api/v1/tasks/{project_id}/{task_key}` alongside their live `queue_position`, `queue_priority`, and `held` state. Both the Herdr desktop mod and Web UI SHALL display queue position and hold badges and provide controls to move a task up, down, to top, to bottom, or toggle execution hold.
+
+#### Scenario: Unrun pending board task is visible and controllable from the task feed
+- **WHEN** a board poll discovers a new `TO DO` ticket `TASK-99` with zero prior runs
+- **THEN** `GET /api/v1/tasks?status_group=queued` includes `TASK-99` with `attempts_count: 0`, `effective_status: "queued"`, and its computed `queue_position`, and `GET /api/v1/tasks/proj-a/TASK-99` returns its detail view so an operator can reorder or hold it before any attempt runs
+
+### Requirement: Telegram Mini App initData authentication and short-lived session exchange
+The Control HTTP API SHALL expose `POST /api/v1/auth/telegram` accepting Telegram Mini App `initData`. When Telegram Mini App auth is configured with a bot token and operator allowlist, the server SHALL verify the `HMAC-SHA256` signature using `HMAC_SHA256("WebAppData", bot_token)`, enforce `auth_date` freshness, verify that `user.id` belongs to the allowlist, and return a short-lived in-memory `control`-scoped Bearer session token (`actor = "tgapp:<user_id>"`).
+
+#### Scenario: Authorized Telegram user exchanges valid initData for session token
+- **WHEN** an allowlisted Telegram user opens the Mini App and sends valid, non-expired `initData` to `POST /api/v1/auth/telegram`
+- **THEN** the server returns HTTP `200` with a short-lived Bearer token, expiry timestamp, and user summary, and subsequent `/api/v1/*` and `/api/v1/events` requests using that Bearer token succeed with `control` scope
+
+#### Scenario: Invalid signature, expired auth_date, or non-allowlisted user is rejected
+- **WHEN** a client sends tampered `initData`, an `auth_date` older than the freshness window, or valid `initData` from a user ID outside `AUTOFIXER_TELEGRAM_ALLOWED_USERS`
+- **THEN** the server returns HTTP `401` (bad/expired signature) or HTTP `403` (unauthorized user) and issues no session token
+
+#### Scenario: Endpoint fails closed when Telegram Mini App auth is not configured
+- **WHEN** `POST /api/v1/auth/telegram` is called while no bot token or empty allowlist is configured on `autofixer-control`
+- **THEN** the server returns HTTP `403` or `503` and issues no session token
+
+### Requirement: Telegram bot Mini App launcher and persistent menu button
+When `AUTOFIXER_TELEGRAM_WEBAPP_URL` is configured with an `https://` URL, the Telegram bot adapter SHALL configure a persistent `web_app` chat menu button (`Панель`) on startup and expose `/app` (alias `/panel`) and `/start` replies containing an inline `web_app` button opening the Mini App for authorized operators. Non-HTTPS URLs SHALL be rejected or ignored.
+
+#### Scenario: Authorized operator invokes /app or opens menu button
+- **WHEN** an allowlisted operator sends `/app` or `/start` in a private chat while `AUTOFIXER_TELEGRAM_WEBAPP_URL` is set to an `https://` URL
+- **THEN** the bot replies with an inline `web_app` button pointing to the configured URL, and startup registers the chat menu button via `setChatMenuButton`
+
+#### Scenario: Non-HTTPS webapp URL is refused
+- **WHEN** `AUTOFIXER_TELEGRAM_WEBAPP_URL` is configured with a non-HTTPS scheme such as `http://` or `javascript:`
+- **THEN** the bot does not attach `web_app` buttons or register a menu button
+
+### Requirement: Mobile-responsive Web UI and Telegram Mini App parity
+The embedded Web UI (`/`, `/app.js`, `/style.css`) SHALL detect Telegram Mini App context (`window.Telegram.WebApp`), automatically authenticate via `POST /api/v1/auth/telegram` without showing manual token inputs, support `?task=<project_id>/<task_key>` and `?tab=` deep-links, wire Telegram `BackButton` for detail/modal views, and adapt into a single-column mobile layout exposing all Herdr-panel tabs (Tasks with queue controls, Projects with limits/services/sprints, Costs, and dialogs).
+
+#### Scenario: Mini App auto-authenticates and adapts to mobile viewport
+- **WHEN** an operator opens the embedded Web UI inside Telegram Mini App on a narrow screen
+- **THEN** the client calls `WebApp.ready()` and `WebApp.expand()`, exchanges `initData` for a session token, hides the manual Bearer token bar, renders single-column list-to-detail navigation with a back button, and remains fully usable in a regular desktop browser with manual Bearer token login
+
+### Requirement: Intake Analysis Preview and Routing Approval Override HTTP Contract
+The HTTP Control API SHALL extend `POST /api/v1/intake` (`intake` scope, `Idempotency-Key`) to accept `create_ticket`, `auto_intent`, `dry_run`, `task_type`, and `labels`, and SHALL extend `POST /api/v1/approvals/{approval_id}/approve` (`control` scope) to accept an optional `project_id` override when finalizing an `intake_routing` approval.
+
+#### Scenario: HTTP intake supports dry-run analysis, idea classification, and auto-routed ticket creation
+- **WHEN** an `intake`-scoped client sends `POST /api/v1/intake` with `{"source": "web-ui", "text": "...", "project_id": "", "dry_run": true}` followed by `create_ticket: true, auto_intent: true`
+- **THEN** the first call returns HTTP `200` with intent/routing analysis and draft preview without side effects, and the second call returns HTTP `200` with `action` (`ticket_created`, `saved_idea`, or `needs_clarification`) and routing metadata
+
+#### Scenario: Read-only token cannot invoke intake or routing approval
+- **WHEN** a `read`-scoped client sends `POST /api/v1/intake` or `POST /api/v1/approvals/{id}/approve`
+- **THEN** the API SHALL return HTTP `403` without invoking classification or board writes
+
+#### Scenario: Approving intake_routing via HTTP with explicit project override
+- **WHEN** a `control`-scoped client sends `POST /api/v1/approvals/{id}/approve` with `{"project_id": "proj-b"}`
+- **THEN** the API SHALL create the ticket on `proj-b`'s board and return the created `ticket_key` and `project_id`
+
+### Requirement: Analyzer-First Ticket and Idea Creation in Web UI, Telegram Mini App, and Herdr Mod
+The Web UI (also serving the Telegram Mini App) and Herdr desktop mod SHALL provide a top-level `+ Тикет` flow where operators submit free-form text without needing to know project IDs, run analyzer intent and project routing by default (supporting ticket creation, idea saving, dry-run preview, and optional manual override), resolve ambiguous routing inline (project ticket vs keep as idea), and always display a clear report of the action taken.
+
+#### Scenario: Operator submits text from Web UI, Telegram Mini App, or Herdr and sees action report
+- **WHEN** an operator opens `+ Тикет`, enters free-form text without choosing a project, and submits
+- **THEN** the panel SHALL report whether a ticket was created (with target project, rationale, and clickable link), an idea was saved to inbox (with rationale and optional promote-to-ticket action), or clarification is needed, refresh the task feed on ticket creation, and support Telegram Mini App back navigation
+
+#### Scenario: Operator resolves ambiguous routing inline in the panel
+- **WHEN** submitting text returns `needs_clarification` with a pending `intake_routing` approval
+- **THEN** the panel SHALL display the analyzer's suggestion, rationale, one-click project choices, and a «Сохранить как идею» option, and SHALL report the final action once the operator chooses
+
+### Requirement: Analyzer-First Messenger Intake and Action Reporting
+The messenger gateway SHALL route authorized operator plain-text messages in private chats, `/task <text>`, and project-less `/intake` requests through automatic intent and project analysis without requiring `project_id`, ask via inline buttons (candidate projects + keep as idea) when unclear, and always reply with a clear summary of the action taken.
+
+#### Scenario: Private message or /task auto-routes to ticket or idea and reports outcome
+- **WHEN** an authorized operator sends a plain-text message in a private chat or `/task <text>` and the analyzer confidently classifies it as a ticket or an idea
+- **THEN** the gateway SHALL execute the corresponding action via `submit_intake` and reply with a clear Russian report stating where it was placed (project, ticket key and link, or ideas inbox) and the routing rationale
+
+#### Scenario: Ambiguous messenger intake offers inline project and idea buttons
+- **WHEN** analyzer-first messenger intake returns `needs_clarification` with a pending `intake_routing` approval
+- **THEN** the gateway SHALL reply with the analyzer's rationale and inline buttons to create a ticket in a chosen project or keep the item as an idea in inbox, and SHALL send a confirmation report after the operator clicks a button

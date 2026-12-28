@@ -248,6 +248,72 @@ class TestTriageExplorerAndWorkflows(unittest.TestCase):
         self.assertTrue(borderline.matched)
         self.assertEqual(called, ["fast", "mid"])
 
+    def test_classify_intake_distinguishes_ticket_idea_ambiguous_and_rejects_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root / "billing-repo", {"README.md": "# Billing Service\nHandles invoices and VAT."})
+            _init_repo(root / "auth-repo", {"README.md": "# Auth Service\nOAuth login and sessions."})
+            p_bill = ProjectProfile(
+                id="billing",
+                tracker=TrackerConfig(board_id="b-bill", type="memory", labels=("billing",)),
+                repos={"api": RepoConfig("api", root / "billing-repo", edit_paths=("src/**",))},
+                models=ModelPolicy(low="fast", medium="mid", high="strong", reviewer="rev", triage="fast"),
+            )
+            p_auth = ProjectProfile(
+                id="auth",
+                tracker=TrackerConfig(board_id="b-auth", type="memory", labels=("auth",)),
+                repos={"api": RepoConfig("api", root / "auth-repo", edit_paths=("src/**",))},
+                models=ModelPolicy(low="fast", medium="mid", high="strong", reviewer="rev", triage="fast"),
+            )
+            seen_payloads: list[dict] = []
+
+            def make_router(intent: str, proj: str, conf: float, wtype: str = "bug"):
+                def factory(tier):
+                    def handle(prompt, schema):
+                        data = json.loads(prompt.split("\nDATA\n", 1)[1])
+                        seen_payloads.append(data)
+                        return {
+                            "context": data["context"],
+                            "intent": intent,
+                            "project_id": proj,
+                            "work_type": wtype,
+                            "complexity": "low",
+                            "confidence": conf,
+                            "rationale": "matched readme",
+                        }
+                    return FakeProvider(handle)
+                return ModelRouter(self._catalog(), factory)
+
+            # 1. Confident ticket routes to billing and passes sanitized README snippet
+            dec_ticket = TaskClassifier(make_router("ticket", "billing", 0.91)).classify_intake(
+                "VAT rounding bug in invoice PDF", [p_bill, p_auth], run_id="r-t1"
+            )
+            self.assertFalse(dec_ticket.ambiguous)
+            self.assertEqual(dec_ticket.intent, "ticket")
+            self.assertEqual(dec_ticket.project_id, "billing")
+            self.assertIn("Handles invoices and VAT", seen_payloads[0]["projects"][0]["repo_details"][0]["summary"])
+
+            # 2. Confident idea stays non-ambiguous with intent='idea'
+            dec_idea = TaskClassifier(make_router("idea", "", 0.88, "feature")).classify_intake(
+                "Maybe someday add dark theme toggle", [p_bill, p_auth], run_id="r-t2", auto_intent=True
+            )
+            self.assertFalse(dec_idea.ambiguous)
+            self.assertEqual(dec_idea.intent, "idea")
+
+            # 3. Low confidence marks ambiguous
+            dec_amb = TaskClassifier(make_router("ticket", "auth", 0.42)).classify_intake(
+                "Something feels slow", [p_bill, p_auth], run_id="r-t3"
+            )
+            self.assertTrue(dec_amb.ambiguous)
+
+            # 4. Raw secret is rejected before any model call
+            seen_before = len(seen_payloads)
+            with self.assertRaises(ValueError):
+                TaskClassifier(make_router("ticket", "auth", 0.99)).classify_intake(
+                    "Authorization: Bearer sk-1234567890abcdef12345", [p_bill, p_auth], run_id="r-t4"
+                )
+            self.assertEqual(len(seen_payloads), seen_before)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -103,6 +103,7 @@ class WorkflowEngine:
             work_type=work_type,
             complexity=complexity,
             status="running",
+            sprint_id=task.sprint_id,
             is_backlog=is_backlog,
         )
 
@@ -119,11 +120,34 @@ class WorkflowEngine:
             )
             return WorkflowOutcome(run_id=run_id, status="rejected", summary="Task contains raw secrets or credentials")
 
+        operator_notes = [
+            f"[Operator note]: {m['content']}"
+            for m in self.store.list_dialog_messages(profile.id, task.key, limit=20)
+            if m.get("role") == "operator" and m.get("mode") in ("note", "note_and_requeue") and m.get("content")
+        ]
+        existing_comments = tuple(redact_text(c) for c in task.comments)
+        merged_comments = existing_comments + tuple(
+            note for note in operator_notes[-10:] if note not in existing_comments
+        )
         task = replace(
             task,
             title=redact_text(task.title),
             description=redact_text(task.description),
-            comments=tuple(redact_text(c) for c in task.comments),
+            comments=merged_comments,
+        )
+        self.store.upsert_run(
+            run_id=run_id,
+            project_id=profile.id,
+            board_id=task.board_id,
+            task_key=task.key,
+            task_version=task.version,
+            work_type=work_type,
+            complexity=complexity,
+            status="running",
+            task_title=task.title,
+            ticket_url=task.url,
+            sprint_id=task.sprint_id,
+            is_backlog=is_backlog,
         )
 
         if profile.mode == "self_repair" and self.self_repair_guard is not None:

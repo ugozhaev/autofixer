@@ -1,58 +1,139 @@
 <!doctype html>
-<html lang="en">
+<html lang="ru">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <title>Autofixer Control Panel</title>
   <link rel="stylesheet" href="/style.css" />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
-  <header>
-    <h1>Autofixer Control Panel</h1>
-    <div class="auth-bar">
-      <input id="token" type="password" placeholder="Bearer token" />
-      <button id="connectBtn">Connect</button>
-      <button id="pollBtn">Poll Now</button>
-      <button id="pauseBtn" class="danger">Pause All</button>
-      <button id="resumeBtn">Resume All</button>
-    </div>
-  </header>
-  <main>
-    <section class="grid">
-      <article class="card">
-        <h2>Status &amp; Budgets</h2>
-        <pre id="statusBox">Not connected</pre>
-      </article>
-      <article class="card">
-        <h2>Pending Approvals</h2>
-        <div id="approvalsBox">None</div>
-      </article>
-    </section>
-    <section class="grid">
-      <article class="card">
-        <h2>Recent Runs</h2>
-        <div id="runsBox">No runs yet</div>
-      </article>
-      <article class="card">
-        <h2>Unified Multi-Repo Diff</h2>
-        <pre id="diffBox">Select a run to inspect diff</pre>
-      </article>
-    </section>
-    <section class="grid">
-      <article class="card">
-        <h2>Quick Intake / Idea</h2>
-        <textarea id="ideaText" rows="3" placeholder="Describe a bug, feature, or idea..."></textarea>
-        <div class="row">
-          <input id="ideaProject" placeholder="Project ID (optional)" />
-          <button id="sendIdeaBtn">Submit Idea</button>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand">
+          <span id="globalDot" class="dot dot-muted"></span>
+          <h1>Autofixer</h1>
+          <span id="globalBadge" class="pill">—</span>
         </div>
-      </article>
-      <article class="card">
-        <h2>Live Events (SSE)</h2>
-        <pre id="eventsBox"></pre>
-      </article>
+        <div id="globalMetrics" class="metrics">Не подключено</div>
+      </div>
+
+      <div id="serviceBadges" class="svc-badges"></div>
+
+      <div class="topbar-row topbar-actions">
+        <div class="actions">
+          <button id="refreshBtn" type="button" class="btn-sm btn-secondary" title="Обновить данные панели">Refresh</button>
+          <button id="pollBtn" type="button" class="btn-sm btn-secondary" title="Немедленно опросить трекеры всех проектов и обновить статусы задач">Poll</button>
+          <button id="intakeToggleBtn" type="button" class="btn-sm btn-primary-outline" title="Создать тикет или идею — анализатор сам определит проект и тип">+ Тикет</button>
+        </div>
+        <button id="pauseToggleBtn" type="button" class="btn-sm btn-danger" title="Поставить весь Autofixer на паузу или возобновить работу">Pause</button>
+      </div>
+
+      <div id="authBar" class="auth-bar">
+        <input id="token" type="password" placeholder="Bearer token" title="Токен доступа Control API" />
+        <button id="connectBtn" type="button" class="btn-sm" title="Подключиться к Control API с указанным токеном">Connect</button>
+      </div>
+
+      <nav class="main-tabs" role="tablist">
+        <button id="tabTasksBtn" type="button" class="tab-btn active" role="tab" aria-selected="true">
+          <span id="tabTasksDot" class="dot dot-accent hidden"></span>
+          <span>Задачи</span>
+          <span id="tabTasksCount" class="count-pill">0</span>
+        </button>
+        <button id="tabProjectsBtn" type="button" class="tab-btn" role="tab" aria-selected="false">
+          <span id="tabProjectsDot" class="dot dot-danger hidden"></span>
+          <span>Проекты</span>
+          <span id="tabProjectsCount" class="count-pill">0</span>
+        </button>
+        <button id="tabCostsBtn" type="button" class="tab-btn" role="tab" aria-selected="false">
+          <span>Расходы</span>
+          <span id="tabCostsAmount" class="count-pill">$0.00</span>
+        </button>
+      </nav>
+    </header>
+
+    <section id="intakeDrawer" class="intake-drawer hidden">
+      <div class="intake-inner">
+        <textarea id="ideaText" rows="3" placeholder="Опишите баг, задачу или идею — анализатор сам определит проект и решит, тикет это или идея..."></textarea>
+        <div class="intake-controls">
+          <button id="sendIdeaBtn" type="button" class="btn-sm">Отправить (авто)</button>
+          <button id="analyzeIntakeBtn" type="button" class="btn-sm btn-secondary">Анализ</button>
+          <button id="saveIdeaOnlyBtn" type="button" class="btn-sm btn-secondary">Только идея</button>
+          <button id="intakeCloseBtn" type="button" class="btn-sm btn-secondary">Скрыть</button>
+        </div>
+        <div class="intake-controls intake-options">
+          <select id="ideaProject" title="Проект (по умолчанию определяется анализатором)">
+            <option value="">Проект: Авто (анализ)</option>
+          </select>
+          <select id="ideaTaskType" title="Тип тикета (по умолчанию определяется анализатором)">
+            <option value="">Тип: Авто</option>
+            <option value="Bug">Bug</option>
+            <option value="Task">Task</option>
+          </select>
+        </div>
+        <div id="intakeResult" class="intake-result hidden"></div>
+      </div>
     </section>
-  </main>
+
+    <div id="errorBanner" class="error-banner hidden"></div>
+
+    <!-- Pinned Herdr-style tasks filter header (statuses -> projects -> search -> sort) -->
+    <div id="tasksFilterHeader" class="tasks-filter-header">
+      <div id="statusSummaryBar" class="chip-group"></div>
+      <div id="projectFilterChips" class="chip-group"></div>
+      <div class="search-row">
+        <input id="taskSearch" type="search" placeholder="Поиск по ключу, названию, итогу..." />
+        <button id="taskSearchClear" type="button" class="btn-sm btn-secondary hidden" title="Очистить поиск">✕</button>
+      </div>
+      <div id="taskSortChips" class="chip-group sort-row"></div>
+    </div>
+
+    <main class="scroll-pane">
+      <!-- Tab 1: Tasks Feed / Task Detail (single-column Herdr navigation) -->
+      <section id="tasksTab" class="tab-panel">
+        <div class="split-view">
+          <div id="taskListPane" class="list-pane">
+            <div class="empty-state">Подключитесь для загрузки ленты задач</div>
+          </div>
+          <aside id="taskDetailPane" class="detail-pane">
+            <div class="empty-state">Выберите задачу в ленте</div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Tab 2: Projects List / Project Detail (strictly project-only) -->
+      <section id="projectsTab" class="tab-panel hidden">
+        <div class="split-view">
+          <div id="projectListPane" class="list-pane">
+            <div class="empty-state">Нет настроенных проектов</div>
+          </div>
+          <aside id="projectDetailPane" class="detail-pane">
+            <div class="empty-state">Выберите проект</div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Tab 3: Cost Analytics (Herdr-style single column) -->
+      <section id="costsTab" class="tab-panel hidden">
+        <div class="costs-filters">
+          <div id="costPeriodChips" class="chip-group"></div>
+          <div id="costProjectChips" class="chip-group"></div>
+        </div>
+        <div id="costKpiBar" class="kpi-grid"></div>
+        <div id="costDimChips" class="chip-group"></div>
+        <div id="costContent" class="costs-grid">
+          <div class="empty-state">Загрузка статистики расходов...</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Reusable Modal for Project Limits, Task Dialog, and Project Dialog -->
+  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modalBox" class="modal-box"></div>
+  </div>
+
   <script src="/app.js"></script>
 </body>
 </html>

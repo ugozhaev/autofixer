@@ -54,14 +54,18 @@ class ForgejoIssuesTracker:
 
     def _to_task(self, issue: dict[str, Any]) -> Task:
         labels = tuple(lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in (issue.get("labels") or []))
-        status = self.config.todo
-        candidates = (self.config.progress, self.config.review, self.config.rework) + (
-            (self.config.approval,) if self.config.approval else ()
-        )
-        for candidate in candidates:
-            if candidate in labels:
-                status = candidate
-                break
+        raw_state = str(issue.get("state") or "").strip().lower()
+        if raw_state == "closed":
+            status = "closed"
+        else:
+            status = self.config.todo
+            candidates = (self.config.progress, self.config.review, self.config.rework) + (
+                (self.config.approval,) if self.config.approval else ()
+            )
+            for candidate in candidates:
+                if candidate in labels:
+                    status = candidate
+                    break
         num = int(issue["number"])
         return Task(
             board_id=self.config.board_id,
@@ -128,14 +132,22 @@ class ForgejoIssuesTracker:
 
     def transition(self, task: Task, column: str, *, idempotency_key: str) -> Task:
         num = int(task.key.removeprefix("FJ-"))
-        self._request("POST", f"/repos/{self.config.repo}/issues/{num}/comments", {"body": f"Status -> {column}"})
+        done_targets = {"closed", "done", self.config.done.strip().lower()}
+        if column.strip().lower() in done_targets:
+            self._request("PATCH", f"/repos/{self.config.repo}/issues/{num}", {"state": "closed"})
+            effective_status = "closed"
+        else:
+            if task.status.strip().lower() == "closed":
+                self._request("PATCH", f"/repos/{self.config.repo}/issues/{num}", {"state": "open"})
+            self._request("POST", f"/repos/{self.config.repo}/issues/{num}/comments", {"body": f"Status -> {column}"})
+            effective_status = column
         return Task(
             board_id=task.board_id,
             key=task.key,
             version=task.version + 1,
             title=task.title,
             description=task.description,
-            status=column,
+            status=effective_status,
             labels=task.labels,
             url=task.url,
             metadata=task.metadata,
