@@ -943,6 +943,66 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_supervisor_auto_revives_failed_blocker_releases_rejected_blocker_and_tracks_poll_flags(self):
+        from autofixer.control.service import canonical_task_status
+        from autofixer.messengers.channels import ChannelMatcher, ChatChannelRule
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tr_cfg = TrackerConfig(board_id="b-app", type="memory", todo="TO DO", rework="REWORK")
+                tracker = InMemoryTracker(tr_cfg)
+                tracker.seed(Task(board_id="b-app", key="APP-804", version=1, title="MCP gap", description="D", status="REWORK"))
+                tracker.seed(Task(board_id="b-app", key="APP-765", version=1, title="Waiting", description="D", status="APPROVAL"))
+                tracker.seed(Task(board_id="b-app", key="APP-802", version=1, title="Rejected blocker", description="D", status="REWORK"))
+                tracker.seed(Task(board_id="b-app", key="APP-781", version=1, title="Blocked by rejected", description="D", status="APPROVAL"))
+                prof = ProjectProfile(
+                    id="app",
+                    repos={"svc": RepoConfig(alias="svc", path=root, edit_paths=("src/**",))},
+                    tracker=tr_cfg,
+                )
+                store.upsert_run(run_id="r-804", project_id="app", board_id="b-app", task_key="APP-804", task_version=1, status="failed")
+                store.upsert_run(run_id="r-802", project_id="app", board_id="b-app", task_key="APP-802", task_version=1, status="rejected")
+                store.add_dependency(project_id="app", board_id="b-app", blocked_key="APP-765", blocker_key="APP-804", reason="mcp_capability_needed")
+                store.add_dependency(project_id="app", board_id="b-app", blocked_key="APP-781", blocker_key="APP-802", reason="mcp_capability_needed")
+
+                sup = SupervisorEngine(
+                    profiles=[prof],
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    trackers_by_board={"b-app": tracker},
+                )
+                sup.sweep(apply=True)
+                # Failed blocker APP-804 is revived back to TO DO
+                self.assertEqual(tracker.get_task("APP-804").status, "TO DO")
+                # Blocked task APP-781 behind rejected blocker APP-802 is released to TO DO
+                self.assertEqual(tracker.get_task("APP-781").status, "TO DO")
+                self.assertFalse(any(d["blocked_key"] == "APP-781" for d in store.list_dependencies(status="waiting")))
+
+                # record_board_poll uses runtime_flags without writing to events table
+                before_ev = len(store.list_events(limit=50))
+                store.record_board_poll("app", board_id="b-app", pending=2, keys=["APP-804", "APP-781"])
+                self.assertEqual(len(store.list_events(limit=50)), before_ev)
+                self.assertEqual(store.get_latest_board_polls()["app"]["pending"], 2)
+
+                # 5 canonical task statuses
+                self.assertEqual(canonical_task_status("queued"), "queued")
+                self.assertEqual(canonical_task_status("pr_conflict"), "running")
+                self.assertEqual(canonical_task_status("published"), "review")
+                self.assertEqual(canonical_task_status("merged"), "done")
+                self.assertEqual(canonical_task_status("budget_exhausted"), "failed")
+
+                # Short conversational noise filter drops acknowledgments & brief replies
+                matcher = ChannelMatcher([ChatChannelRule(id="c1", chat_id="-1001", project_id="app", filter_mode="keywords", include_patterns=(".*",), min_length=2)])
+                self.assertFalse(matcher.match_chat("-1001", "проверьте").matched)
+                self.assertFalse(matcher.match_chat("-1001", "да, там так и было", context={"reply_to_text": "parent"}).matched)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

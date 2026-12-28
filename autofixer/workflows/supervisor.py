@@ -942,7 +942,61 @@ class SupervisorEngine:
                 report["errors"].append(f"dep_check:{blocker_raw}: {redact_text(str(exc))}")
                 continue
             blocker_merged = (pid, blocker_raw) in merged_task_keys
-            if blocker.status.strip().lower() not in DONE_STATUSES and not blocker_merged:
+            blocker_runs = [r for r in self.store.list_runs(project_id=pid, limit=100) if str(r.get("task_key")) == blocker_raw]
+            blocker_latest_status = str(blocker_runs[0].get("status") or "").lower() if blocker_runs else ""
+            dep_created = _parse_iso(str(dep.get("created_at") or ""))
+            dep_age_hours = ((now - dep_created).total_seconds() / 3600.0) if dep_created is not None else 0.0
+            revive_key = f"auto_revive:{pid}:{blocker_raw}"
+            revive_count = int(self.store.get_flag(revive_key) or "0")
+
+            # Auto-revive a failed blocker once/twice so dependent tasks don't freeze indefinitely.
+            if (
+                reason == "mcp_capability_needed"
+                and not blocker_merged
+                and blocker.status.strip().lower() not in DONE_STATUSES
+                and blocker_latest_status in ("failed", "budget_exhausted")
+                and blocker.status.strip().lower() not in {prof.tracker.todo.lower(), prof.tracker.progress.lower()}
+                and revive_count < 2
+                and not self.budgets.is_paused(pid)
+            ):
+                if apply:
+                    moved_rev = safe_transition(
+                        self.store,
+                        tracker,
+                        project_id=pid,
+                        board_id=prof.tracker.board_id,
+                        task=blocker,
+                        task_key=blocker_raw,
+                        target_column=prof.tracker.todo,
+                        idempotency_key=f"supervisor-revive-{pid}-{blocker_raw}-{revive_count + 1}",
+                    )
+                    if moved_rev:
+                        self.store.set_flag(revive_key, str(revive_count + 1))
+                        if hasattr(self.store, "sync_task_board_state"):
+                            self.store.sync_task_board_state(pid, blocker_raw, board_status=prof.tracker.todo)
+                        self.journal.emit(
+                            str(uuid4()),
+                            "supervisor_revive",
+                            "confirmed",
+                            {"project_id": pid, "task_key": blocker_raw, "attempt": revive_count + 1, "moved_to": prof.tracker.todo},
+                            project_id=pid,
+                            task_key=blocker_raw,
+                        )
+                        report["unblocked_tasks"].append(
+                            {"project_id": pid, "task_key": blocker_raw, "action": "auto_revive_blocker", "moved_to": prof.tracker.todo}
+                        )
+                continue
+
+            # Release blocked tasks if blocker was rejected/obsolete or exceeded 48h TTL after exhausting retries.
+            blocker_abandoned = (
+                reason == "mcp_capability_needed"
+                and not blocker_merged
+                and (
+                    blocker_latest_status in ("rejected", "obsolete", "needs_info")
+                    or (dep_age_hours >= 48.0 and revive_count >= 2 and blocker_latest_status in ("failed", "budget_exhausted"))
+                )
+            )
+            if blocker.status.strip().lower() not in DONE_STATUSES and not blocker_merged and not blocker_abandoned:
                 continue
             is_dup = reason == "duplicate_of"
             target_col = prof.tracker.review if is_dup else prof.tracker.todo
@@ -952,17 +1006,21 @@ class SupervisorEngine:
                 if pr_map
                 else ""
             )
-            comment_txt = (
-                f"Общее исправление по связанной задаче {blocker.key} смерджено{pr_suffix}\nПеревожу {dep['blocked_key']} в «{target_col}» для проверки."
-                if is_dup
-                else f"Blocker {blocker.key} is now {blocker.status}; returning {dep['blocked_key']} to {target_col} for retry."
-            )
+            if blocker_abandoned:
+                comment_txt = (
+                    f"Блокер {blocker.key} завершён без исправления ({blocker_latest_status}); "
+                    f"снимаю блокировку и возвращаю {dep['blocked_key']} в «{target_col}»."
+                )
+            elif is_dup:
+                comment_txt = f"Общее исправление по связанной задаче {blocker.key} смерджено{pr_suffix}\nПеревожу {dep['blocked_key']} в «{target_col}» для проверки."
+            else:
+                comment_txt = f"Blocker {blocker.key} is now {blocker.status}; returning {dep['blocked_key']} to {target_col} for retry."
             entry = {
                 "dep_id": dep["dep_id"],
                 "project_id": pid,
                 "blocked_key": dep["blocked_key"],
                 "blocker_key": blocker_raw,
-                "blocker_status": "merged" if blocker_merged else blocker.status,
+                "blocker_status": "abandoned" if blocker_abandoned else ("merged" if blocker_merged else blocker.status),
                 "moved_to": target_col,
             }
             if apply:

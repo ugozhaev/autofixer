@@ -427,13 +427,13 @@ def _run_poll_cycle(
             "pending": len(tasks),
             "keys": [t.key for t in tasks],
         }
-        journal.emit(
-            str(uuid4()),
-            "board_poll",
-            "confirmed",
-            {"board_id": bid, "pending": len(tasks), "keys": [t.key for t in tasks[:20]]},
-            project_id=board_profiles[0].id,
-        )
+        for bp in board_profiles:
+            store.record_board_poll(
+                bp.id,
+                board_id=bid,
+                pending=len(tasks),
+                keys=[t.key for t in tasks[:20]],
+            )
 
     # Sync live tracker board_status + titles for non-running tracked tasks (batched & 5-min throttled across processes)
     now_ts = time.time()

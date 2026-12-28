@@ -944,14 +944,47 @@ class StateStore:
                 }
         return latest
 
+    def record_board_poll(self, project_id: str, *, board_id: str, pending: int, keys: list[str], state: str = "confirmed") -> None:
+        """Persist latest board poll snapshot in runtime_flags (avoiding append-only events table bloat)."""
+        payload = {
+            "occurred_at": _now_iso(),
+            "state": state,
+            "board_id": board_id,
+            "pending": int(pending),
+            "keys": [str(k) for k in keys[:20]],
+        }
+        self.set_flag(f"last_poll:{project_id}", json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
     def get_latest_board_polls(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            flag_rows = self._conn.execute(
+                "SELECT flag_key, flag_value FROM runtime_flags WHERE flag_key LIKE 'last_poll:%'"
+            ).fetchall()
+        for r in flag_rows:
+            pid = str(r["flag_key"])[len("last_poll:"):]
+            if not pid:
+                continue
+            try:
+                data = json.loads(str(r["flag_value"]))
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                raw_keys = data.get("keys")
+                keys = [str(k) for k in raw_keys] if isinstance(raw_keys, list) else []
+                out[pid] = {
+                    "occurred_at": str(data.get("occurred_at") or ""),
+                    "state": str(data.get("state") or "confirmed"),
+                    "pending": int(data.get("pending", len(keys))),
+                    "keys": keys[:20],
+                }
+        # Fallback for historical events recorded before runtime_flags storage
         with self._lock:
             rows = self._conn.execute(
                 "SELECT project_id, occurred_at, state, details_json FROM events "
                 "WHERE stage = 'board_poll' AND project_id != '' "
                 "ORDER BY occurred_at DESC LIMIT 200"
             ).fetchall()
-        out: dict[str, dict[str, Any]] = {}
         for r in rows:
             pid = str(r["project_id"])
             if pid in out:

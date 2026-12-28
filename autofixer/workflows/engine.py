@@ -355,6 +355,73 @@ class WorkflowEngine:
             cost_usd=total_cost,
         )
 
+    def _pause_mcp_gap(
+        self,
+        *,
+        profile: ProjectProfile,
+        task: Task,
+        run_id: str,
+        work_type: WorkType,
+        complexity: ComplexityTier,
+        exc: MissingMcpCapabilitiesError,
+        attempt: int,
+        total_tokens: int,
+        total_cost: float,
+        is_backlog: bool,
+    ) -> WorkflowOutcome:
+        approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/mcp_capability_needed"))
+        caps = ", ".join(exc.capabilities)
+        summary = f"Missing read-only MCP capabilities: {caps}"
+        if exc.summary:
+            summary = f"{summary}. {exc.summary}"
+        self.store.create_approval(
+            approval_id,
+            run_id,
+            profile.id,
+            "mcp_capability_needed",
+            {
+                "task_key": task.key,
+                "task_title": redact_text(task.title) if profile.autonomy.sanitize_tickets else task.title,
+                "missing_mcp_capabilities": list(exc.capabilities),
+                "summary": exc.summary,
+                "model": exc.model,
+            },
+        )
+        self.journal.emit(
+            run_id,
+            "mcp_gap",
+            "paused",
+            {"approval_id": approval_id, "missing_mcp_capabilities": list(exc.capabilities), "model": exc.model},
+            project_id=profile.id,
+            run_id=run_id,
+            task_key=task.key,
+            task_version=task.version,
+            attempt=attempt,
+        )
+        self.store.upsert_run(
+            run_id=run_id,
+            project_id=profile.id,
+            board_id=task.board_id,
+            task_key=task.key,
+            task_version=task.version,
+            work_type=work_type,
+            complexity=complexity,
+            status="awaiting_approval",
+            summary=summary,
+            tokens_used=total_tokens,
+            cost_usd=total_cost,
+            is_backlog=is_backlog,
+        )
+        return WorkflowOutcome(
+            run_id=run_id,
+            status="awaiting_approval",
+            summary=summary,
+            attempts=attempt,
+            approval_id=approval_id,
+            tokens_used=total_tokens,
+            cost_usd=total_cost,
+        )
+
     def _clear_checkpoint(self, profile: ProjectProfile, task_key: str) -> None:
         if hasattr(self.store, "clear_patch_checkpoint"):
             self.store.clear_patch_checkpoint(profile.id, task_key)
@@ -1480,57 +1547,17 @@ class WorkflowEngine:
                         except MissingMcpCapabilitiesError as exc:
                             total_tokens += exc.tokens
                             total_cost += exc.cost_usd
-                            approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/mcp_capability_needed"))
-                            caps = ", ".join(exc.capabilities)
-                            summary = f"Missing read-only MCP capabilities: {caps}"
-                            if exc.summary:
-                                summary = f"{summary}. {exc.summary}"
-                            self.store.create_approval(
-                                approval_id,
-                                run_id,
-                                profile.id,
-                                "mcp_capability_needed",
-                                {
-                                    "task_key": task.key,
-                                    "task_title": redact_text(task.title),
-                                    "missing_mcp_capabilities": list(exc.capabilities),
-                                    "summary": exc.summary,
-                                    "model": exc.model,
-                                },
-                            )
-                            self.journal.emit(
-                                run_id,
-                                "mcp_gap",
-                                "paused",
-                                {"approval_id": approval_id, "missing_mcp_capabilities": list(exc.capabilities), "model": exc.model},
-                                project_id=profile.id,
+                            return self._pause_mcp_gap(
+                                profile=profile,
+                                task=task,
                                 run_id=run_id,
-                                task_key=task.key,
-                                task_version=task.version,
-                                attempt=0,
-                            )
-                            self.store.upsert_run(
-                                run_id=run_id,
-                                project_id=profile.id,
-                                board_id=task.board_id,
-                                task_key=task.key,
-                                task_version=task.version,
                                 work_type=work_type,
                                 complexity=complexity,
-                                status="awaiting_approval",
-                                summary=summary,
-                                tokens_used=total_tokens,
-                                cost_usd=total_cost,
+                                exc=exc,
+                                attempt=0,
+                                total_tokens=total_tokens,
+                                total_cost=total_cost,
                                 is_backlog=is_backlog,
-                            )
-                            return WorkflowOutcome(
-                                run_id=run_id,
-                                status="awaiting_approval",
-                                summary=summary,
-                                attempts=0,
-                                approval_id=approval_id,
-                                tokens_used=total_tokens,
-                                cost_usd=total_cost,
                             )
                         except NeedsInfoInvestigationError as exc:
                             total_tokens += exc.tokens
@@ -1692,57 +1719,17 @@ class WorkflowEngine:
                             except MissingMcpCapabilitiesError as exc:
                                 total_tokens += exc.tokens
                                 total_cost += exc.cost_usd
-                                approval_id = str(uuid5(NAMESPACE_URL, f"approval/{run_id}/mcp_capability_needed"))
-                                caps = ", ".join(exc.capabilities)
-                                summary = f"Missing read-only MCP capabilities: {caps}"
-                                if exc.summary:
-                                    summary = f"{summary}. {exc.summary}"
-                                self.store.create_approval(
-                                    approval_id,
-                                    run_id,
-                                    profile.id,
-                                    "mcp_capability_needed",
-                                    {
-                                        "task_key": task.key,
-                                        "task_title": redact_text(task.title),
-                                        "missing_mcp_capabilities": list(exc.capabilities),
-                                        "summary": exc.summary,
-                                        "model": exc.model,
-                                    },
-                                )
-                                self.journal.emit(
-                                    run_id,
-                                    "mcp_gap",
-                                    "paused",
-                                    {"approval_id": approval_id, "missing_mcp_capabilities": list(exc.capabilities), "model": exc.model},
-                                    project_id=profile.id,
+                                return self._pause_mcp_gap(
+                                    profile=profile,
+                                    task=task,
                                     run_id=run_id,
-                                    task_key=task.key,
-                                    task_version=task.version,
-                                    attempt=attempt,
-                                )
-                                self.store.upsert_run(
-                                    run_id=run_id,
-                                    project_id=profile.id,
-                                    board_id=task.board_id,
-                                    task_key=task.key,
-                                    task_version=task.version,
                                     work_type=work_type,
                                     complexity=complexity,
-                                    status="awaiting_approval",
-                                    summary=summary,
-                                    tokens_used=total_tokens,
-                                    cost_usd=total_cost,
+                                    exc=exc,
+                                    attempt=attempt,
+                                    total_tokens=total_tokens,
+                                    total_cost=total_cost,
                                     is_backlog=is_backlog,
-                                )
-                                return WorkflowOutcome(
-                                    run_id=run_id,
-                                    status="awaiting_approval",
-                                    summary=summary,
-                                    attempts=attempt,
-                                    approval_id=approval_id,
-                                    tokens_used=total_tokens,
-                                    cost_usd=total_cost,
                                 )
                             except (ValueError, OSError) as exc:
                                 err_s = redact_text(str(exc))

@@ -66,6 +66,22 @@ def _format_blocker_label(blocker_key: str) -> str:
     return raw
 
 
+def canonical_task_status(status: str, *, has_pending_approval: bool = False) -> str:
+    """Collapse internal run/board statuses into 5 canonical states: queued, running, review, done, failed."""
+    if has_pending_approval:
+        return "review"
+    s = str(status or "").strip().lower()
+    if s in ("running", "pr_conflict"):
+        return "running"
+    if s in ("queued", "approved", "held", "paused"):
+        return "queued"
+    if s in ("published", "awaiting_approval", "in_review"):
+        return "review"
+    if s in ("merged", "already_done", "obsolete", "skipped_type", "closed_externally", "completed", "report_ready"):
+        return "done"
+    return "failed"
+
+
 def classify_status_group(status: str, *, has_pending_approval: bool = False) -> str:
     if has_pending_approval:
         return "attention"
@@ -743,6 +759,7 @@ class ControlService:
                     "status": st,
                     "last_run_status": st,
                     "effective_status": eff_status,
+                    "simple_status": canonical_task_status(eff_status, has_pending_approval=matched_ap is not None),
                     "board_status": board_status,
                     "board_synced_at": str(latest.get("board_synced_at") or ""),
                     "sprint_id": entry["sprint_id"],
@@ -802,6 +819,7 @@ class ControlService:
                     "status": "queued",
                     "last_run_status": "",
                     "effective_status": eff_status,
+                    "simple_status": "queued",
                     "board_status": board_status,
                     "board_synced_at": str(bq.get("synced_at") or ""),
                     "sprint_id": str(bq.get("sprint_id") or ""),
@@ -1139,6 +1157,7 @@ class ControlService:
                 "status": str(latest.get("status") or ""),
                 "last_run_status": str(latest.get("status") or ""),
                 "effective_status": eff_status,
+                "simple_status": canonical_task_status(eff_status, has_pending_approval=bool(pending_ap)),
                 "board_status": board_status,
                 "board_synced_at": str(latest.get("board_synced_at") or ""),
                 "status_group": status_group,
