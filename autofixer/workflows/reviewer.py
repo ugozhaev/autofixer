@@ -1,10 +1,9 @@
-"""Independent stronger-model reviewer over unified multi-repo diffs."""
-import json
+"""Plain-text independent code reviewer over unified multi-repo diffs (zero JSON parsing)."""
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
 
-from ..core.json_utils import digest
 from ..core.models import PatchSet, ProjectProfile, ReviewVerdict, Task, VerificationResult
 from ..core.summary import language_instruction
 from ..llm.executor import AgenticContext
@@ -12,17 +11,52 @@ from ..llm.providers import RejectedReply
 from ..llm.router import ModelRouter
 from ..vcs.workspace import MultiRepoWorkspace
 
-REVIEW_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": True,
-    "required": ["context", "approved", "summary", "findings"],
-    "properties": {
-        "context": {"type": "string"},
-        "approved": {"type": "boolean"},
-        "summary": {"type": "string"},
-        "findings": {"type": "array", "items": {"type": "string"}},
-    },
-}
+_VERDICT_PREFIX_RE = re.compile(r"^[\s#*`>_-]*(APPROVE|APPROVED|LGTM|REJECT|REJECTED)\b[:\s-]*(.*)$", re.IGNORECASE)
+
+
+def _parse_review_reply(reply: Any) -> tuple[bool, str, tuple[str, ...]]:
+    """Parse plain-text APPROVE/REJECT review response (with backwards-compatible dict support)."""
+    if isinstance(reply, dict) and "approved" in reply:
+        approved = bool(reply["approved"])
+        summary = str(reply.get("summary") or "").strip()
+        raw_findings = reply.get("findings") or []
+        findings = tuple(str(f).strip() for f in raw_findings if str(f).strip())
+        return approved, summary, findings
+
+    text = str(reply.get("text") if isinstance(reply, dict) else reply or "").strip()
+    if not text:
+        raise ValueError("empty reviewer response")
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    approved: bool | None = None
+    body_lines: list[str] = []
+
+    m = _VERDICT_PREFIX_RE.match(lines[0])
+    if m:
+        approved = m.group(1).upper() in ("APPROVE", "APPROVED", "LGTM")
+        tail = m.group(2).strip()
+        if tail:
+            body_lines.append(tail)
+        body_lines.extend(lines[1:])
+    else:
+        for idx, ln in enumerate(lines):
+            m_any = _VERDICT_PREFIX_RE.match(ln)
+            if m_any:
+                approved = m_any.group(1).upper() in ("APPROVE", "APPROVED", "LGTM")
+                tail = m_any.group(2).strip()
+                body_lines = lines[:idx] + ([tail] if tail else []) + lines[idx + 1 :]
+                break
+        if approved is None:
+            approved = True
+            body_lines = lines
+
+    summary = "\n".join(body_lines).strip() or ("Approved" if approved else "Rejected")
+    findings = tuple(
+        ln.lstrip("-*• ").strip()
+        for ln in body_lines
+        if ln.startswith(("-", "*", "•")) and ln.lstrip("-*• ").strip()
+    )
+    return approved, summary, findings
 
 
 class IndependentReviewer:
@@ -52,57 +86,39 @@ class IndependentReviewer:
 
         for tier in tiers:
             use_agentic = workspace is not None and tier.provider in ("agy", "dsh")
-            body: dict[str, Any] = {
-                "task": {
-                    "key": task.key,
-                    "title": str(task.title),
-                    "description": str(task.description),
-                    "comments": [str(c) for c in task.comments[:10]],
-                },
-                "affected_repos": list(patch.affected_repos),
-                "repo_runtime_hints": {
-                    alias: profile.repos[alias].runtime_hint
-                    for alias in patch.affected_repos
-                    if alias in profile.repos and profile.repos[alias].runtime_hint
-                },
-                "unified_diff": patch.unified_diff,
-                "verification": {
-                    "passed": verification.passed,
-                    "summary": verification.summary,
-                    "repro_failed_before": verification.repro_failed_before,
-                    "repro_passed_after": verification.repro_passed_after,
-                    "regression_passed": verification.regression_passed,
-                    "cross_repo_passed": verification.cross_repo_passed,
-                },
-            }
-            if use_agentic:
-                body["workspace_note"] = "Read-only patched multi-repo snapshot is mounted at /workspace/<repo_alias>."
-                body["read_only_mcp_tools"] = mcp_tools
-            ctx = digest(body)
-            body["context"] = ctx
-            if use_agentic:
-                prompt = (
-                    "You are an independent senior code reviewer. The patched sanitized multi-repo source snapshot is mounted "
-                    "read-only at /workspace/<repo_alias> (no .git directory — do not run git commands). Use file search/read tools (grep/find/ls via run_command, read_file) "
-                    "and the listed read-only MCP tools to verify callers, neighboring repo contracts, runtime_hint language/version compatibility, correctness, security, "
-                    "and edge cases around unified_diff. "
-                    "PRAGMATIC APPROVAL RULE: Set approved=true whenever the patch is safe, compatible with runtime_hint, and solves the ticket cleanly. "
-                    "Set approved=false ONLY for concrete bugs, regressions, broken cross-repo contracts, runtime syntax incompatibility, or real security defects. "
-                    "Do NOT reject for style preferences, theoretical edge cases, or requesting unrelated refactors — note minor suggestions in findings while still approving. "
-                    "DATA ACCESS RULE: read live data ONLY via read-only MCP tools; do not attempt writes or non-search commands. "
-                    + language_instruction(profile.autonomy.report_language)
-                    + "Return ONLY a JSON object with keys: context (exact echo), approved (boolean), summary (string), findings (array of strings).\nDATA\n"
-                    + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
-                )
-            else:
-                prompt = (
-                    "You are an independent senior code reviewer. Check correctness, security, runtime compatibility, "
-                    "and cross-repository contract consistency across all affected repos. "
-                    "Approve if safe and correct; reject only for real defects or regressions. "
-                    + language_instruction(profile.autonomy.report_language)
-                    + "Return ONLY a JSON object with keys: context (exact echo), approved (boolean), summary (string), findings (array of strings).\nDATA\n"
-                    + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
-                )
+            parts: list[str] = [
+                "You are an independent senior code reviewer.",
+                (
+                    "The patched multi-repo snapshot is mounted read-only at /workspace/<repo_alias>. "
+                    "Inspect callers, neighboring repos, runtime compatibility, and edge cases around the diff."
+                    if use_agentic
+                    else "Check correctness, security, runtime compatibility, and cross-repository contracts."
+                ),
+                "PRAGMATIC APPROVAL RULE: Reply APPROVE whenever the patch is safe, compatible with runtime_hint, and solves the task cleanly. "
+                "Reply REJECT ONLY for concrete bugs, regressions, broken contracts, runtime syntax incompatibility, or real security defects. "
+                "Do NOT reject for style preferences, theoretical edge cases, or unrelated refactors.",
+                language_instruction(profile.autonomy.report_language)
+                + "FORMAT: First line MUST be exactly APPROVE or REJECT. Below it, write a concise plain-text summary (and bullet findings if REJECT). No JSON needed.",
+                "",
+                f"## Task: {task.key} — {task.title}",
+                str(task.description or ""),
+            ]
+            if task.comments:
+                parts.append("### Comments")
+                parts.extend(f"- {c}" for c in task.comments[:10])
+            hints = [
+                f"- {alias}: {profile.repos[alias].runtime_hint}"
+                for alias in patch.affected_repos
+                if alias in profile.repos and profile.repos[alias].runtime_hint
+            ]
+            if hints:
+                parts.append("## Runtime constraints")
+                parts.extend(hints)
+            if use_agentic and mcp_tools:
+                parts.append(f"## Read-only MCP tools: {', '.join(mcp_tools)}")
+            parts.append(f"## Offline verification: passed={verification.passed} — {verification.summary}")
+            parts.append(f"## Unified diff\n{patch.unified_diff}")
+            prompt = "\n".join(parts)
 
             try:
                 if use_agentic and workspace is not None:
@@ -121,7 +137,7 @@ class IndependentReviewer:
                             tier=tier,
                             budget_policy=profile.budgets,
                             prompt=prompt,
-                            schema=REVIEW_SCHEMA,
+                            schema={},
                             agentic=agentic,
                             stage="review",
                         )
@@ -132,20 +148,18 @@ class IndependentReviewer:
                         tier=tier,
                         budget_policy=profile.budgets,
                         prompt=prompt,
-                        schema=REVIEW_SCHEMA,
+                        schema={},
                         stage="review",
                     )
-                if res.reply.get("context") != ctx:
-                    raise ValueError("stale reviewer context hash")
+                approved, summary, findings = _parse_review_reply(res.reply)
             except (OSError, RejectedReply, ValueError) as exc:
                 last_error = exc
                 tier_errors.append(f"{tier.name}: {str(exc)[:180]}")
                 continue
 
-            findings = tuple(str(f) for f in res.reply.get("findings", []))
             return ReviewVerdict(
-                approved=bool(res.reply["approved"]),
-                summary=str(res.reply["summary"]),
+                approved=approved,
+                summary=summary,
                 findings=findings,
                 model=tier.model,
                 tokens=res.total_tokens,

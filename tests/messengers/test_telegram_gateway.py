@@ -254,16 +254,15 @@ class TestTelegramGateway(unittest.TestCase):
 
             def factory(_tier):
                 def handle(prompt: str, schema: dict):
-                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
-                    ctx = data["context"]
-                    if "intent" in schema["properties"]:
-                        txt = data["message"].lower()
+                    msg = prompt.split("Message:\n", 1)[-1].strip()
+                    if "intent: ticket|idea|ambiguous" in prompt:
+                        txt = msg.lower()
                         if "invoice" in txt:
-                            return {"context": ctx, "intent": "ticket", "project_id": "billing", "work_type": "bug", "complexity": "low", "confidence": 0.92, "rationale": "Биллинг"}
+                            return {"text": "intent: ticket\nproject: billing\ntype: bug\nconfidence: 0.92\nreason: Биллинг"}
                         if "идея" in txt:
-                            return {"context": ctx, "intent": "idea", "project_id": "", "work_type": "feature", "complexity": "low", "confidence": 0.90, "rationale": "Сырая идея"}
-                        return {"context": ctx, "intent": "ambiguous", "project_id": "billing", "work_type": "needs_info", "complexity": "medium", "confidence": 0.40, "rationale": "Неясно"}
-                    return {"context": ctx, "title": data["message"][:50], "description": data["message"], "work_type": "bug", "labels": []}
+                            return {"text": "intent: idea\nproject: none\ntype: feature\nconfidence: 0.90\nreason: Сырая идея"}
+                        return {"text": "intent: ambiguous\nproject: billing\ntype: bug\nconfidence: 0.40\nreason: Неясно"}
+                    return {"text": f"TITLE: {msg[:50]}\nTYPE: bug\n---\n{msg}"}
 
                 return FakeProvider(handle)
 

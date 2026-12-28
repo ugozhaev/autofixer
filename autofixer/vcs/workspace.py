@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import Iterator
 
 from ..core.models import ProjectProfile, RepoConfig
-from ..core.security import is_forbidden_path, is_safe_relative_path, validate_source_text
+from ..core.security import is_forbidden_path, is_safe_relative_path
 
 logger = logging.getLogger("autofixer.vcs.workspace")
 
@@ -250,27 +250,15 @@ def read_approved_repo_snapshot(repo: RepoConfig, base_sha: str, *, include_test
 
     raw_blobs = _batch_read_blobs(root, candidates)
     result: dict[str, bytes] = {}
-    excluded_sensitive = 0
     for rel, _ in candidates:
         data = raw_blobs.get(rel)
-        if data is None or len(data) > repo.max_file_bytes:
+        if data is None or b"\x00" in data:
             continue
         try:
-            text = data.decode("utf-8")
+            data.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        try:
-            validate_source_text(text)
-        except ValueError:
-            excluded_sensitive += 1
-            continue
         result[rel] = data
-    if excluded_sensitive:
-        logger.warning(
-            "Excluded %d file(s) from repo=%s snapshot due to detected credentials or binary content",
-            excluded_sensitive,
-            repo.alias,
-        )
     return result
 
 

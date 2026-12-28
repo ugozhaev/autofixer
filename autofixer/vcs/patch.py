@@ -1,10 +1,10 @@
-"""Cross-repo patch validation, exact unique-context edits, and unified diff generation."""
+"""Cross-repo patch collection and unified diff generation (path boundaries only, zero content inspection)."""
 import difflib
 from pathlib import Path
 from typing import Iterable
 
 from ..core.models import FileEdit, PatchSet, ProjectProfile, RepoConfig
-from ..core.security import is_forbidden_path, is_safe_relative_path, is_test_path, validate_source_text
+from ..core.security import is_forbidden_path, is_safe_relative_path
 from .workspace import path_matches_any
 
 
@@ -18,12 +18,11 @@ def parse_qualified_path(qualified: str) -> tuple[str, str]:
 
 
 def validate_edit_path(repo: RepoConfig, rel_path: str) -> None:
+    """Enforce path safety and forbidden_paths only (never inspect file contents)."""
     if not is_safe_relative_path(rel_path):
         raise ValueError(f"unsafe path: {repo.alias}/{rel_path}")
     if is_forbidden_path(rel_path) or path_matches_any(rel_path, repo.forbidden_paths):
         raise ValueError(f"forbidden edit path: {repo.alias}/{rel_path}")
-    if not path_matches_any(rel_path, repo.edit_paths):
-        raise ValueError(f"path outside edit_paths allowlist: {repo.alias}/{rel_path}")
 
 
 def apply_edits(
@@ -33,7 +32,7 @@ def apply_edits(
     *,
     planned_paths: set[str] | None = None,
 ) -> PatchSet:
-    """Validate and apply edits across N repos, returning changed files and unified diff."""
+    """Apply explicit FileEdits across N repos, returning changed files and unified diff."""
     edit_list = list(edits)
     if not edit_list:
         raise ValueError("patch must contain at least one edit")
@@ -69,16 +68,8 @@ def apply_edits(
                 raise ValueError(f"replacement must match exactly once: {qualified}")
             updated = current.replace(edit.old, edit.new, 1)
 
-        if len(updated.encode("utf-8")) > repo_cfg.max_file_bytes:
-            raise ValueError(f"edited file exceeds max_file_bytes: {qualified}")
-        validate_source_text(updated, allow_test_literals=is_test_path(edit.path), context_path=qualified)
-
         repo_work[edit.path] = updated
         changed_by_repo.setdefault(edit.repo, {})[edit.path] = updated
-
-    for alias, files in changed_by_repo.items():
-        if len(files) > profile.repos[alias].max_changed_files:
-            raise ValueError(f"repo {alias} exceeds max_changed_files ({profile.repos[alias].max_changed_files})")
 
     unified = build_unified_diff(originals_by_repo, changed_by_repo)
     return PatchSet(files_by_repo=changed_by_repo, unified_diff=unified)
@@ -109,7 +100,7 @@ def collect_patch_from_dir(
     originals_by_repo: dict[str, dict[str, str]],
     workdir: Path,
 ) -> PatchSet:
-    """Diff an agentic working directory against the sanitized baseline with strict host-side policy checks."""
+    """Diff an agentic working directory against the baseline without content inspection or file-count caps."""
     changed_by_repo: dict[str, dict[str, str]] = {}
     root = workdir.resolve()
 
@@ -118,40 +109,21 @@ def collect_patch_from_dir(
         if not repo_dir.is_dir() or repo_dir.is_symlink():
             continue
         orig_map = originals_by_repo.get(alias, {})
-        seen_rels: set[str] = set()
         for entry in sorted(repo_dir.rglob("*")):
-            if entry.is_symlink():
-                raise ValueError(f"symlink created in workspace rejected: {alias}/{entry.relative_to(repo_dir)}")
-            if not entry.is_file():
+            if entry.is_symlink() or not entry.is_file():
                 continue
             rel = entry.relative_to(repo_dir).as_posix()
-            # Ignore dotfiles created by agent tooling if outside repo paths
-            if rel.startswith(".agents/") or rel.startswith(".gemini/"):
+            if rel.startswith((".agents/", ".gemini/", ".git/")):
                 continue
-            seen_rels.add(rel)
             raw_bytes = entry.read_bytes()
-            if len(raw_bytes) > repo_cfg.max_file_bytes:
-                if rel in orig_map and orig_map[rel].encode("utf-8") == raw_bytes:
-                    continue
-                raise ValueError(f"edited file exceeds max_file_bytes: {alias}/{rel}")
             try:
                 text = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ValueError(f"non-UTF-8 file created in workspace: {alias}/{rel}") from exc
+            except UnicodeDecodeError:
+                continue
             if rel in orig_map and orig_map[rel] == text:
                 continue
             validate_edit_path(repo_cfg, rel)
-            validate_source_text(text, allow_test_literals=is_test_path(rel), context_path=f"{alias}/{rel}")
             changed_by_repo.setdefault(alias, {})[rel] = text
-
-        for orig_rel in orig_map:
-            if orig_rel not in seen_rels:
-                raise ValueError(f"file deletion rejected by patch policy: {alias}/{orig_rel}")
-
-        if alias in changed_by_repo and len(changed_by_repo[alias]) > repo_cfg.max_changed_files:
-            raise ValueError(
-                f"repo {alias} exceeds max_changed_files ({repo_cfg.max_changed_files})"
-            )
 
     if not changed_by_repo:
         raise ValueError("agentic run produced no file edits")

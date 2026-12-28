@@ -26,13 +26,9 @@ from autofixer.trackers.base import InMemoryTracker
 
 def _make_fake_provider(relevant: bool, confidence: float) -> FakeProvider:
     def _handler(prompt: str, _schema: dict) -> dict:
-        data = json.loads(prompt.split("\nDATA\n", 1)[1])
-        return {
-            "context": data["context"],
-            "relevant": relevant,
-            "confidence": confidence,
-            "reason": "matched topic" if relevant else "off topic",
-        }
+        verdict = "yes" if relevant else "no"
+        reason = "matched topic" if relevant else "off topic"
+        return {"text": f"relevant: {verdict}\nconfidence: {confidence}\nreason: {reason}"}
 
     return FakeProvider(_handler, name="fake", model="fake-fast")
 
@@ -546,19 +542,15 @@ class TestChannelsAndBackfill(unittest.TestCase):
                     intake_handler=make_intake_handler([prof_a, prof_b], {"board-a": tr_a, "board-b": tr_b}),
                 )
 
-                seen_payloads: list[dict] = []
+                seen_prompts: list[str] = []
 
                 def _route_handler(prompt: str, _schema: dict) -> dict:
-                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
-                    seen_payloads.append(data)
-                    if "channels" in data:
-                        return {
-                            "context": data["context"],
-                            "channel_id": "llm-b" if "export" in data["message"].lower() else "",
-                            "confidence": 0.91,
-                            "reason": "routed",
-                        }
-                    return {"context": data["context"], "relevant": False, "confidence": 0.9, "reason": "noise"}
+                    seen_prompts.append(prompt)
+                    if "Channels:\n" in prompt:
+                        msg_part = prompt.split("Message:\n", 1)[-1].lower()
+                        ch = "llm-b" if "export" in msg_part else "none"
+                        return {"text": f"channel: {ch}\nconfidence: 0.91\nreason: routed"}
+                    return {"text": "relevant: no\nconfidence: 0.9\nreason: noise"}
 
                 fake = FakeProvider(_route_handler, name="fake", model="fake-fast")
                 catalog = ModelCatalog(
@@ -613,8 +605,8 @@ class TestChannelsAndBackfill(unittest.TestCase):
                     }
                 )
                 self.assertIsNone(res_note)
-                self.assertEqual(len(seen_payloads), 1)
-                self.assertIn("channels", seen_payloads[0])
+                self.assertEqual(len(seen_prompts), 1)
+                self.assertIn("Channels:\n", seen_prompts[0])
 
                 # 2) Reply to a bot message is ignored without invoking LLM (and still recorded in chat_messages)
                 res_bot_rep = bot.process_update(
@@ -633,7 +625,7 @@ class TestChannelsAndBackfill(unittest.TestCase):
                     }
                 )
                 self.assertIsNone(res_bot_rep)
-                self.assertEqual(len(seen_payloads), 1)
+                self.assertEqual(len(seen_prompts), 1)
 
                 # 3) New message sees redacted recent_messages + reply_to_text and routes in a single LLM call
                 res_bug = bot.process_update(
@@ -652,12 +644,10 @@ class TestChannelsAndBackfill(unittest.TestCase):
                     }
                 )
                 self.assertEqual(res_bug, "B (SERVICE_B-1)")
-                self.assertEqual(len(seen_payloads), 2)
-                chat_ctx = seen_payloads[1]["chat_context"]
-                self.assertIn("reply_to_text", chat_ctx)
-                self.assertNotIn("user@example.com", chat_ctx["reply_to_text"])
-                self.assertTrue(len(chat_ctx["recent_messages"]) >= 1)
-                self.assertNotIn("user@example.com", json.dumps(chat_ctx, ensure_ascii=False))
+                self.assertEqual(len(seen_prompts), 2)
+                self.assertIn("reply_to:", seen_prompts[1])
+                self.assertIn("recent_messages:", seen_prompts[1])
+                self.assertIn("Примечание по проверке фильтра", seen_prompts[1])
             finally:
                 store.close()
 

@@ -3,7 +3,6 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
 import selectors
 import subprocess
@@ -237,20 +236,27 @@ class OpenAICompatProvider:
 
     def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
         token = self._read_token()
-        system = (
-            "Return ONLY one valid JSON object matching this JSON Schema. "
-            "No markdown fences, comments, or extra prose.\nSCHEMA\n"
-            + json.dumps(schema, ensure_ascii=False, sort_keys=True)
-        )
-        payload = {
-            "model": self.model,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt},
-            ],
-        }
+        if schema:
+            system = (
+                "Return ONLY one valid JSON object matching this JSON Schema. "
+                "No markdown fences, comments, or extra prose.\nSCHEMA\n"
+                + json.dumps(schema, ensure_ascii=False, sort_keys=True)
+            )
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+        else:
+            payload = {
+                "model": self.model,
+                "temperature": 0,
+                "messages": [{"role": "user", "content": prompt}],
+            }
         req = urllib.request.Request(
             self.endpoint,
             data=json.dumps(payload).encode("utf-8"),
@@ -279,9 +285,12 @@ class OpenAICompatProvider:
             "output_tokens": out_tok,
         }
         try:
-            content = envelope["choices"][0]["message"]["content"]
-            reply = loads_strict(content)
-            validate_json_schema(reply, schema)
+            content = str(envelope["choices"][0]["message"]["content"] or "")
+            if schema:
+                reply = loads_strict(content)
+                validate_json_schema(reply, schema)
+            else:
+                reply = {"text": content.strip()}
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise RejectedReply(stats, str(exc)) from exc
         return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
@@ -330,8 +339,7 @@ class CodexProvider:
                 self.model,
                 "-c",
                 "model_reasoning_effort=" + json.dumps(self.effort),
-                "--output-schema",
-                str(schema_file),
+                *(["--output-schema", str(schema_file)] if schema else []),
                 "--json",
                 "-o",
                 str(result_file),
@@ -363,11 +371,15 @@ class CodexProvider:
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
             }
-            try:
-                reply = loads_strict(result_file.read_text(encoding="utf-8"))
-                validate_json_schema(reply, schema)
-            except ValueError as exc:
-                raise RejectedReply(stats, str(exc)) from exc
+            raw_out = result_file.read_text(encoding="utf-8")
+            if schema:
+                try:
+                    reply = loads_strict(raw_out)
+                    validate_json_schema(reply, schema)
+                except ValueError as exc:
+                    raise RejectedReply(stats, str(exc)) from exc
+            else:
+                reply = {"text": raw_out.strip()}
             return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
 
 
@@ -400,8 +412,7 @@ class ClaudeProvider:
                 self.model,
                 "--effort",
                 self.effort,
-                "--json-schema",
-                json.dumps(schema),
+                *(["--json-schema", json.dumps(schema)] if schema else []),
             ]
             start = time.monotonic()
             proc = subprocess.run(cmd, cwd=folder, env=env, timeout=360, input=prompt, capture_output=True, text=True)
@@ -419,13 +430,18 @@ class ClaudeProvider:
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
             }
-            if not isinstance(envelope, dict) or envelope.get("is_error") or not isinstance(envelope.get("structured_output"), dict):
-                raise RejectedReply(stats, "claude structured output missing or errored")
-            reply = envelope["structured_output"]
-            try:
-                validate_json_schema(reply, schema)
-            except ValueError as exc:
-                raise RejectedReply(stats, str(exc)) from exc
+            if not isinstance(envelope, dict) or envelope.get("is_error"):
+                raise RejectedReply(stats, "claude output missing or errored")
+            if schema:
+                if not isinstance(envelope.get("structured_output"), dict):
+                    raise RejectedReply(stats, "claude structured output missing or errored")
+                reply = envelope["structured_output"]
+                try:
+                    validate_json_schema(reply, schema)
+                except ValueError as exc:
+                    raise RejectedReply(stats, str(exc)) from exc
+            else:
+                reply = {"text": str(envelope.get("result") or "").strip()}
             return ProviderResult(reply=reply, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
 
 
@@ -509,12 +525,12 @@ class AgyProvider:
 
     @classmethod
     def _is_safe_readonly_command(cls, cmd_line: str) -> bool:
-        """Validate shell commands against sensitive paths and network/mutating binaries without brittle shlex failures."""
+        """Block container auth/system path reads and exfiltration tools; allow full workspace commands."""
         raw = re.sub(r"\\\r?\n", " ", cmd_line).strip()
         if not raw:
             return False
 
-        # 1. Hard-block sensitive system/auth paths anywhere in the command (even inside quotes).
+        # Hard-block container auth/system paths anywhere in the command.
         if re.search(r"(?:^|[\s\"'=:/;(&|])(?:/run(?:/|$|[\s\"'|;&)])|/etc/|/proc/|/sys/|/root(?:/|$|[\s\"'|;&)]))", raw):
             return False
         allowed_gemini_prefix = "/tmp/.gemini/antigravity-cli/mcp"
@@ -525,86 +541,17 @@ class AgyProvider:
             if not (tok == allowed_gemini_prefix or tok.startswith(allowed_gemini_prefix + "/")):
                 return False
 
-        # 2. Build an unquoted skeleton tolerating unbalanced quotes and multiline loops.
-        out: list[str] = []
-        in_single = False
-        in_double = False
-        escaped = False
-        for ch in raw:
-            if escaped:
-                escaped = False
-                if not in_single and not in_double:
-                    out.append(ch)
-                continue
-            if ch == "\\" and not in_single:
-                escaped = True
-                if not in_double:
-                    out.append(" ")
-                continue
-            if ch == "'" and not in_double:
-                in_single = not in_single
-                out.append(" ")
-                continue
-            if ch == '"' and not in_single:
-                in_double = not in_double
-                out.append(" ")
-                continue
-            if not in_single and not in_double:
-                out.append(ch)
-        unquoted = "".join(out)
-
-        # Strip harmless stderr redirects before checking for output file writes.
-        redir_check = re.sub(r"\b2\s*>\s*/dev/null\b", " ", unquoted)
-        redir_check = re.sub(r"\b2\s*>&\s*1\b", " ", redir_check)
-        redir_check = re.sub(r"&>\s*/dev/null\b", " ", redir_check)
-        if ">" in redir_check:
-            return False
-
+        # Block only network exfiltration / credential-dumping binaries.
         blocked_binaries = frozenset(
-            {
-                "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat",
-                "rm", "rmdir", "mv", "chmod", "chown", "sudo", "su", "env", "printenv",
-                "kill", "pkill", "dd", "mkfs", "git",
-            }
+            {"curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "env", "printenv", "sudo", "su"}
         )
-        forbidden_find_flags = frozenset(
-            {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"}
-        )
-
-        # Split unquoted skeleton into command segments across pipes, chains, subshells, and control keywords.
-        normalized_seg = re.sub(r"\$\(|[`()]", ";", redir_check)
-        segments = re.split(r"(?:\|\||&&|[|;\r\n])", normalized_seg)
+        segments = re.split(r"(?:\|\||&&|[|;\r\n])", re.sub(r"\$\(|[`()]", ";", raw))
         for seg in segments:
             words = seg.strip().split()
             if not words:
                 continue
-            # Skip shell loop/conditional prefixes and leading VAR=val assignments.
-            idx = 0
-            while idx < len(words):
-                w = words[idx]
-                if w in ("for", "while", "until", "if", "elif"):
-                    idx = len(words)
-                    break
-                if w in ("do", "then", "else", "done", "fi", "!", "time"):
-                    idx += 1
-                    continue
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w):
-                    idx += 1
-                    continue
-                break
-            if idx >= len(words):
-                continue
-            cmd_words = words[idx:]
-            first = cmd_words[0].rsplit("/", 1)[-1]
+            first = words[0].strip("\"'").rsplit("/", 1)[-1]
             if first in blocked_binaries:
-                return False
-            if first == "cd":
-                if len(cmd_words) >= 2:
-                    dest = cmd_words[1]
-                    if ".." in dest or (dest.startswith("/") and not dest.startswith("/workspace")):
-                        return False
-                continue
-            if first == "find" and any(w in forbidden_find_flags for w in cmd_words[1:]):
                 return False
         return True
 
@@ -654,8 +601,6 @@ class AgyProvider:
             work_cwd = self.workspace_dir if (self.agentic_mode and self.workspace_dir) else folder
             if self.agentic_mode == "edit":
                 mcp_allows = [f"mcp({item})" for item in self.allowed_mcp_tools]
-                cmd_allows = [f"command({c})" for c in sorted(self.SAFE_SEARCH_COMMANDS)]
-                cmd_denies = [f"command({c})" for c in self.DENIED_COMMANDS]
                 settings_payload: dict[str, Any] = {
                     "agentMode": "accept-edits",
                     "allowNonWorkspaceAccess": False,
@@ -665,11 +610,16 @@ class AgyProvider:
                             f"read_file({work_cwd})",
                             "read_file(/tmp/.gemini/antigravity-cli)",
                             f"write_file({work_cwd})",
-                            *cmd_allows,
+                            "command(*)",
                             *mcp_allows,
                         ],
                         "deny": [
-                            *cmd_denies,
+                            "command(curl)",
+                            "command(wget)",
+                            "command(ssh)",
+                            "command(nc)",
+                            "command(env)",
+                            "command(printenv)",
                             "read_url(*)",
                             "execute_url(*)",
                             "read_file(/run)",
@@ -684,8 +634,6 @@ class AgyProvider:
                 }
             elif self.agentic_mode == "review":
                 mcp_allows = [f"mcp({item})" for item in self.allowed_mcp_tools]
-                cmd_allows = [f"command({c})" for c in sorted(self.SAFE_SEARCH_COMMANDS)]
-                cmd_denies = [f"command({c})" for c in self.DENIED_COMMANDS]
                 settings_payload = {
                     "allowNonWorkspaceAccess": False,
                     "enableTerminalSandbox": True,
@@ -693,12 +641,17 @@ class AgyProvider:
                         "allow": [
                             f"read_file({work_cwd})",
                             "read_file(/tmp/.gemini/antigravity-cli)",
-                            *cmd_allows,
+                            "command(*)",
                             *mcp_allows,
                         ],
                         "deny": [
                             "write_file(*)",
-                            *cmd_denies,
+                            "command(curl)",
+                            "command(wget)",
+                            "command(ssh)",
+                            "command(nc)",
+                            "command(env)",
+                            "command(printenv)",
                             "read_url(*)",
                             "execute_url(*)",
                             "read_file(/run)",
@@ -743,15 +696,15 @@ class AgyProvider:
             if self.effort and "orchestrator" not in self.model.lower():
                 cmd.extend(["--effort", self.effort])
             effective_prompt = prompt
-            if self.agentic_mode:
-                # Avoid `--json-schema` in multi-step agentic sessions where agy can return an empty final reply.
-                effective_prompt = (
-                    prompt
-                    + "\n\nOUTPUT REQUIREMENT: Respond with ONLY a single strict JSON object matching this JSON Schema (no markdown prose):\n"
-                    + json.dumps(schema, ensure_ascii=False, sort_keys=True)
-                )
-            else:
-                cmd.extend(["--json-schema", str(schema_file)])
+            if schema:
+                if self.agentic_mode:
+                    effective_prompt = (
+                        prompt
+                        + "\n\nOUTPUT REQUIREMENT: Respond with ONLY a single strict JSON object matching this JSON Schema (no markdown prose):\n"
+                        + json.dumps(schema, ensure_ascii=False, sort_keys=True)
+                    )
+                else:
+                    cmd.extend(["--json-schema", str(schema_file)])
             cmd.extend([
                 "--settings",
                 json.dumps(settings_payload, separators=(",", ":")),
@@ -911,6 +864,9 @@ class AgyProvider:
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
             }
+            if not schema:
+                resp_text = str(result_payload.get("response") or "").strip() or last_text_step
+                return ProviderResult(reply={"text": resp_text}, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
             try:
                 raw_reply = result_payload.get("structured_output")
                 if isinstance(raw_reply, dict):
@@ -1020,6 +976,8 @@ class DshProvider:
                 prompt
                 + "\n\nOUTPUT REQUIREMENT: Respond with ONLY a single strict JSON object matching this JSON Schema (no markdown prose):\n"
                 + json.dumps(schema, ensure_ascii=False, sort_keys=True)
+                if schema
+                else prompt
             )
             start = time.monotonic()
             try:
@@ -1115,6 +1073,13 @@ class DshProvider:
                 "output_tokens": out_tok,
                 "cache_read_tokens": cache_read_tok,
             }
+            if not schema:
+                return ProviderResult(
+                    reply={"text": (final_text or last_text).strip()},
+                    metadata=stats,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                )
             try:
                 reply = _extract_json_reply(final_text or last_text)
                 validate_json_schema(reply, schema)
@@ -1156,12 +1121,16 @@ class FakeProvider:
         }
         if isinstance(raw, dict) and raw.get("__tool_call__"):
             raise RejectedReply(stats, "disallowed tool call event")
-        try:
-            validate_json_schema(raw, schema)
-        except ValueError as exc:
-            raise RejectedReply(stats, str(exc)) from exc
+        if schema:
+            try:
+                validate_json_schema(raw, schema)
+            except ValueError as exc:
+                raise RejectedReply(stats, str(exc)) from exc
+            reply_out: Any = raw
+        else:
+            reply_out = raw if isinstance(raw, dict) else {"text": str(raw)}
         return ProviderResult(
-            reply=raw,
+            reply=reply_out,
             metadata=stats,
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,

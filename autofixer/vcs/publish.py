@@ -13,7 +13,6 @@ from typing import Any, Callable
 
 from ..core.models import PatchSet, ProjectProfile, RepoConfig
 from ..core.receipts import ReceiptStore
-from ..core.security import is_test_path, validate_source_text
 from .patch import validate_edit_path
 from .workspace import check_repo_clean, git_run, resolve_base_ref
 
@@ -281,20 +280,17 @@ def build_conflict_resolution_seed(
 
     diff_raw = git_run(root, "diff", "--no-renames", "--name-only", "-z", eff_target_sha, tree_oid)
     changed_paths = sorted({p for p in diff_raw.decode("utf-8").split("\0") if p} | set(conflicting))
-    if not changed_paths or len(changed_paths) > repo.max_changed_files:
-        raise ValueError(f"repo {repo.alias}: merged change set size out of bounds ({len(changed_paths)})")
+    if not changed_paths:
+        raise ValueError(f"repo {repo.alias}: empty merged change set")
 
     merged_files: dict[str, str] = {}
     for rel in changed_paths:
         validate_edit_path(repo, rel)
         raw_blob = git_run(root, "show", f"{tree_oid}:{rel}")
-        if len(raw_blob) > repo.max_file_bytes:
-            raise ValueError(f"merged file exceeds max_file_bytes: {repo.alias}/{rel}")
         try:
             text = raw_blob.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError(f"non-UTF-8 merged file: {repo.alias}/{rel}") from exc
-        validate_source_text(text, allow_test_literals=is_test_path(rel), context_path=f"{repo.alias}/{rel}")
         merged_files[rel] = text
 
     merge_base = ""
@@ -355,8 +351,8 @@ def publish_merge_resolution(
             raise ValueError(f"repo {alias}: missing prior branch commit for merge resolution")
         check_repo_clean(repo_cfg, expected_base=target_sha)
         files = patch.files_by_repo[alias]
-        if not files or len(files) > repo_cfg.max_changed_files:
-            raise ValueError(f"invalid change set size for repo {alias}")
+        if not files:
+            raise ValueError(f"empty change set for repo {alias}")
 
         hashes: dict[str, str] = {}
         encoded_files: dict[str, bytes] = {}
@@ -364,10 +360,7 @@ def publish_merge_resolution(
             validate_edit_path(repo_cfg, rel)
             if has_conflict_markers(text):
                 raise ValueError(f"unresolved conflict markers remain in {alias}/{rel}")
-            validate_source_text(text, allow_test_literals=is_test_path(rel), context_path=f"{alias}/{rel}")
             body = text.encode("utf-8")
-            if not 0 < len(body) <= repo_cfg.max_file_bytes:
-                raise ValueError(f"invalid file byte length for {alias}/{rel}")
             dest = root / rel
             if dest.exists() and dest.is_symlink():
                 raise ValueError(f"symlink destination rejected: {alias}/{rel}")
@@ -459,16 +452,14 @@ def _prepare_repo_commit(
     root = repo.path.resolve()
     if not skip_base_check:
         check_repo_clean(repo, expected_base=base_sha)
-    if not files or len(files) > repo.max_changed_files:
-        raise ValueError(f"invalid change set size for repo {repo.alias}")
+    if not files:
+        raise ValueError(f"empty change set for repo {repo.alias}")
 
     hashes: dict[str, str] = {}
     encoded_files: dict[str, bytes] = {}
     for rel, text in files.items():
         validate_edit_path(repo, rel)
         body = text.encode("utf-8")
-        if not 0 < len(body) <= repo.max_file_bytes:
-            raise ValueError(f"invalid file byte length for {repo.alias}/{rel}")
         dest = root / rel
         if dest.exists() and dest.is_symlink():
             raise ValueError(f"symlink destination rejected: {repo.alias}/{rel}")

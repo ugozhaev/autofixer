@@ -1779,46 +1779,16 @@ class TestControlApi(unittest.TestCase):
 
             def factory(_tier):
                 def handle(prompt: str, schema: dict):
-                    data = json.loads(prompt.split("\nDATA\n", 1)[1])
-                    ctx = data["context"]
-                    if "intent" in schema["properties"]:
-                        msg = data["message"].lower()
+                    low = prompt.lower()
+                    if "intent: ticket|idea|ambiguous" in low:
+                        msg = prompt.split("Message:\n", 1)[-1].lower()
                         if "invoice" in msg:
-                            return {
-                                "context": ctx,
-                                "intent": "ticket",
-                                "project_id": "proj-a",
-                                "work_type": "bug",
-                                "complexity": "low",
-                                "confidence": 0.93,
-                                "rationale": "Относится к биллингу",
-                            }
+                            return {"text": "intent: ticket\nproject: proj-a\ntype: bug\nconfidence: 0.93\nreason: Относится к биллингу"}
                         if "someday" in msg:
-                            return {
-                                "context": ctx,
-                                "intent": "idea",
-                                "project_id": "proj-a",
-                                "work_type": "feature",
-                                "complexity": "medium",
-                                "confidence": 0.89,
-                                "rationale": "Сырая идея на будущее",
-                            }
-                        return {
-                            "context": ctx,
-                            "intent": "ambiguous",
-                            "project_id": "proj-a",
-                            "work_type": "needs_info",
-                            "complexity": "medium",
-                            "confidence": 0.41,
-                            "rationale": "Непонятно, к какому проекту относится",
-                        }
-                    return {
-                        "context": ctx,
-                        "title": data["message"][:60],
-                        "description": data["message"],
-                        "work_type": "bug",
-                        "labels": ["autofix"],
-                    }
+                            return {"text": "intent: idea\nproject: proj-a\ntype: feature\nconfidence: 0.89\nreason: Сырая идея на будущее"}
+                        return {"text": "intent: ambiguous\nproject: proj-a\ntype: bug\nconfidence: 0.41\nreason: Непонятно, к какому проекту относится"}
+                    msg_raw = prompt.split("Message:\n", 1)[-1].strip()
+                    return {"text": f"TITLE: {msg_raw[:60]}\nTYPE: bug\n---\n{msg_raw}"}
 
                 return FakeProvider(handle)
 

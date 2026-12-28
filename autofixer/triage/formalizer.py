@@ -1,25 +1,9 @@
-"""Formalizes raw messenger messages into structured board tickets."""
+"""Plain-text ticket formalizer: converts raw messages into title + description (zero JSON)."""
 from dataclasses import dataclass
-import json
 from typing import Any
 
-from ..core.json_utils import digest
 from ..core.models import BudgetPolicy, ModelPolicy, ProjectProfile
-from ..core.security import redact_text
 from ..llm.router import ModelRouter
-
-FORMALIZE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": True,
-    "required": ["context", "title", "description", "work_type", "labels"],
-    "properties": {
-        "context": {"type": "string"},
-        "title": {"type": "string"},
-        "description": {"type": "string"},
-        "work_type": {"type": "string", "enum": ["bug", "feature", "chore", "research"]},
-        "labels": {"type": "array", "items": {"type": "string"}},
-    },
-}
 
 
 @dataclass(frozen=True)
@@ -44,7 +28,7 @@ class TicketFormalizer:
         model_policy: ModelPolicy | None = None,
         budget_policy: BudgetPolicy | None = None,
     ) -> DraftTicket:
-        clean = redact_text(raw_text.strip())
+        clean = raw_text.strip()
         if not clean:
             raise ValueError("cannot formalize empty message")
         if self.router is None:
@@ -57,28 +41,56 @@ class TicketFormalizer:
                 project_id=profile.id,
             )
 
-        body = {"project_id": profile.id, "repos": sorted(profile.repos), "message": clean}
-        ctx = digest(body)
-        body["context"] = ctx
         prompt = (
-            "Convert this operator message into a clear, structured issue ticket (title, description, "
-            "work_type, labels). Never invent credentials or secrets. Echo context.\nDATA\n"
-            + json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            f"Convert this message for project {profile.id} (repos: {', '.join(sorted(profile.repos))}) into a clear issue ticket.\n"
+            "Reply in plain text:\n"
+            "TITLE: <short ticket title>\n"
+            "TYPE: bug|feature|chore\n"
+            "---\n"
+            "<clear description>\n\n"
+            f"Message:\n{clean}\n"
         )
 
         def parse(res: Any, _cost: float) -> tuple[bool, DraftTicket]:
             reply = res.reply
-            if reply.get("context") != ctx:
-                raise ValueError("stale formalizer context hash")
-            title = redact_text(str(reply["title"])).strip()[:160]
-            description = redact_text(str(reply["description"])).strip()
-            if not title or not description:
-                raise ValueError("formalizer returned empty title or description")
+            if isinstance(reply, dict) and "title" in reply and "description" in reply:
+                title = str(reply["title"]).strip()[:160]
+                desc = str(reply["description"]).strip()
+                wt = str(reply.get("work_type") or "bug").strip().lower()
+                labels = tuple(str(x) for x in reply.get("labels", [])) or profile.tracker.labels
+                return True, DraftTicket(title=title, description=desc, work_type=wt, labels=labels, project_id=profile.id)
+
+            text = str(reply.get("text") if isinstance(reply, dict) else reply or "").strip()
+            if not text:
+                raise ValueError("formalizer returned empty response")
+            title = ""
+            work_type = "bug"
+            desc_lines: list[str] = []
+            in_desc = False
+            for ln in text.splitlines():
+                stripped = ln.strip()
+                if not in_desc:
+                    if stripped == "---":
+                        in_desc = True
+                        continue
+                    low = stripped.lower()
+                    if low.startswith("title:"):
+                        title = stripped.split(":", 1)[1].strip()[:160]
+                        continue
+                    if low.startswith("type:"):
+                        cand = stripped.split(":", 1)[1].strip().lower()
+                        if cand in ("bug", "feature", "chore"):
+                            work_type = cand
+                        continue
+                desc_lines.append(ln)
+            description = "\n".join(desc_lines).strip() or clean
+            if not title:
+                title = next((ln.strip()[:160] for ln in description.splitlines() if ln.strip()), clean[:100])
             return True, DraftTicket(
                 title=title,
                 description=description,
-                work_type=str(reply["work_type"]),
-                labels=tuple(str(x) for x in reply.get("labels", [])) or profile.tracker.labels,
+                work_type=work_type,
+                labels=profile.tracker.labels,
                 project_id=profile.id,
             )
 
@@ -88,7 +100,7 @@ class TicketFormalizer:
             run_id=run_id,
             budget_policy=budget_policy or profile.budgets,
             prompt=prompt,
-            schema=FORMALIZE_SCHEMA,
+            schema={},
             parse=parse,
             allow_project_paused=True,
         )

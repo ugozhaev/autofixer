@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -93,37 +92,35 @@ class TestWorkflowEngine(unittest.TestCase):
                 },
                 network=NetworkConfig(),
             )
-            seen_edit_bodies: list[dict] = []
+            seen_edit_prompts: list[str] = []
             rev_calls = [0]
 
             class _Router(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
-                    body = json.loads(prompt.split("\nDATA\n", 1)[1])
-                    ctx = body["context"]
-                    if "approved" in schema["properties"]:
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                    assert schema == {}
+                    if stage == "review":
                         rev_calls[0] += 1
                         if rev_calls[0] == 1:
                             return ProviderResult(
-                                reply={"context": ctx, "approved": False, "summary": "Also bump web LABEL to v2", "findings": ["web/src/ui.py still v1"]},
+                                reply={"text": "REJECT\nAlso bump web LABEL to v2\n- web/src/ui.py still v1"},
                                 metadata={}, input_tokens=20, output_tokens=10,
                             ), 0.01
                         return ProviderResult(
-                            reply={"context": ctx, "approved": True, "summary": "LGTM", "findings": []},
+                            reply={"text": "APPROVE\nEverything looks clean and tested."},
                             metadata={}, input_tokens=20, output_tokens=10,
                         ), 0.01
                     assert agentic is not None
-                    seen_edit_bodies.append(body)
-                    if len(seen_edit_bodies) == 1:
+                    seen_edit_prompts.append(prompt)
+                    if len(seen_edit_prompts) == 1:
                         (agentic.workspace_dir / "api/src/calc.py").write_text("def price(x):\n    return x * 3\n", encoding="utf-8")
                         return ProviderResult(
-                            reply={"context": ctx, "cause": "Wrong multiplier", "summary": "Updated calc multiplier", "edited_files": ["api/src/calc.py"], "missing_mcp_capabilities": []},
+                            reply={"text": "Fixed price multiplier in api/src/calc.py"},
                             metadata={}, input_tokens=30, output_tokens=15,
                         ), 0.02
-                    # Attempt 2 must see attempt 1's edit pre-seeded in /workspace + review feedback
                     assert "return x * 3" in (agentic.workspace_dir / "api/src/calc.py").read_text(encoding="utf-8")
                     (agentic.workspace_dir / "web/src/ui.py").write_text("LABEL = 'v2'\n", encoding="utf-8")
                     return ProviderResult(
-                        reply={"context": ctx, "cause": "Wrong multiplier and label", "summary": "Updated calc and web label", "edited_files": ["api/src/calc.py", "web/src/ui.py"], "missing_mcp_capabilities": []},
+                        reply={"text": "Updated calc multiplier and bumped web LABEL to v2"},
                         metadata={}, input_tokens=30, output_tokens=15,
                     ), 0.02
 
@@ -149,14 +146,12 @@ class TestWorkflowEngine(unittest.TestCase):
                 self.assertEqual(out.attempts, 2)
                 self.assertEqual(out.branch, "repair/shop-1-v1")
                 self.assertEqual(set(out.commits.keys()), {"api", "web"})
-                # Ticket text is passed raw without redaction
-                self.assertEqual(seen_edit_bodies[0]["task"]["description"], raw_desc)
-                # Checkpoint cleared on successful publish
+                self.assertIn(raw_desc, seen_edit_prompts[0])
                 self.assertEqual(store.load_patch_checkpoint("shop", "SHOP-1"), {})
             finally:
                 store.close()
 
-    def test_reviewer_accepts_extra_keys_and_worker_fallback_kicks_in_on_attempt_3(self):
+    def test_plain_text_reviewer_and_worker_fallback_kicks_in_on_attempt_3(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "app"
@@ -193,28 +188,20 @@ class TestWorkflowEngine(unittest.TestCase):
             seen_worker_tiers: list[str] = []
 
             class _FallbackRouter(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
-                    from autofixer.llm.providers import validate_json_schema
-
-                    body = json.loads(prompt.split("\nDATA\n", 1)[1])
-                    ctx = body["context"]
-                    if "approved" in schema["properties"]:
-                        # Simulate reviewer adding extra keys like rationale/notes — must NOT fail validation
-                        reply = {"context": ctx, "approved": True, "summary": "LGTM", "findings": [], "rationale": "All checks green"}
-                        validate_json_schema(reply, schema)
-                        return ProviderResult(reply=reply, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                    assert schema == {}
+                    if stage == "review":
+                        return ProviderResult(
+                            reply={"text": "**APPROVE**\nPatch sets X=2 cleanly and tests pass."},
+                            metadata={}, input_tokens=10, output_tokens=5,
+                        ), 0.01
                     assert agentic is not None
                     seen_worker_tiers.append(tier.name)
                     if tier.name == "w1":
                         (agentic.workspace_dir / "app/src/app.py").write_text("X = 999\n", encoding="utf-8")
-                        reply = {"context": ctx, "cause": "Try 1/2", "summary": "Wrong value", "edited_files": ["app/src/app.py"], "notes": "extra ok"}
-                        validate_json_schema(reply, schema)
-                        return ProviderResult(reply=reply, metadata={}, input_tokens=10, output_tokens=5), 0.01
-                    # Attempt 3 runs on fallback tier w2 and fixes the bug
+                        return ProviderResult(reply={"text": "Tried setting X=999"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
                     (agentic.workspace_dir / "app/src/app.py").write_text("X = 2\n", encoding="utf-8")
-                    reply = {"context": ctx, "cause": "Set X=2", "summary": "Fixed X", "edited_files": ["app/src/app.py"]}
-                    validate_json_schema(reply, schema)
-                    return ProviderResult(reply=reply, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                    return ProviderResult(reply={"text": "Set X=2 to match test expectation"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
 
             store = StateStore(root / "state.db")
             try:
@@ -274,27 +261,18 @@ class TestWorkflowEngine(unittest.TestCase):
             edit_calls = [0]
 
             class _TimeoutRouter(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
-                    body = json.loads(prompt.split("\nDATA\n", 1)[1])
-                    ctx = body["context"]
-                    if "approved" in schema["properties"]:
-                        return ProviderResult(
-                            reply={"context": ctx, "approved": True, "summary": "ok", "findings": []},
-                            metadata={}, input_tokens=10, output_tokens=5,
-                        ), 0.01
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                    if stage == "review":
+                        return ProviderResult(reply={"text": "APPROVE\nok"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
                     assert agentic is not None
                     edit_calls[0] += 1
                     if edit_calls[0] == 1:
                         (agentic.workspace_dir / "app/src/a.py").write_text("A = 2\n", encoding="utf-8")
                         raise OSError("agentic command timed out")
-                    # Attempt 2 receives preserved partial edit from attempt 1
                     assert (agentic.workspace_dir / "app/src/a.py").read_text(encoding="utf-8") == "A = 2\n"
-                    assert "app/src/a.py" in body.get("previous_attempt_files_in_workspace", [])
+                    assert "app/src/a.py" in prompt
                     (agentic.workspace_dir / "app/src/b.py").write_text("B = 2\n", encoding="utf-8")
-                    return ProviderResult(
-                        reply={"context": ctx, "cause": "Updated A and B", "summary": "Set A=2 and B=2", "edited_files": ["app/src/a.py", "app/src/b.py"], "missing_mcp_capabilities": []},
-                        metadata={}, input_tokens=20, output_tokens=10,
-                    ), 0.01
+                    return ProviderResult(reply={"text": "Set A=2 and B=2"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
 
             store = StateStore(root / "state.db")
             try:
@@ -424,29 +402,18 @@ class TestWorkflowEngine(unittest.TestCase):
                         raise AssertionError("Must update existing PR branch in-place, not open duplicate PR")
 
                 class _ConflictRouter(ModelRouter):
-                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
-                        body = json.loads(prompt.split("\nDATA\n", 1)[1])
-                        ctx = body["context"]
-                        if "approved" in schema["properties"]:
-                            return ProviderResult(
-                                reply={"context": ctx, "approved": True, "summary": "Conflict resolved cleanly", "findings": []},
-                                metadata={}, input_tokens=10, output_tokens=5,
-                            ), 0.01
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nConflict resolved cleanly"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
                         assert agentic is not None
-                        assert body["conflict_resolution"]["existing_branch"] == pub_init.branch
-                        assert body["conflict_resolution"]["conflicting_files"] == {"mcp": ["src/reg.py"]}
+                        assert "MERGE CONFLICT RESOLUTION MODE" in prompt
+                        assert "src/reg.py" in prompt
                         edit_calls[0] += 1
                         reg_path = agentic.workspace_dir / "mcp/src/reg.py"
                         if edit_calls[0] == 1:
-                            return ProviderResult(
-                                reply={"context": ctx, "cause": "oops", "summary": "left markers", "edited_files": ["mcp/src/reg.py"], "missing_mcp_capabilities": []},
-                                metadata={}, input_tokens=10, output_tokens=5,
-                            ), 0.01
+                            return ProviderResult(reply={"text": "left markers"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
                         reg_path.write_text("TOOLS = ['a', 'limits', 'geo']\n", encoding="utf-8")
-                        return ProviderResult(
-                            reply={"context": ctx, "cause": "Merged limits and geo", "summary": "Resolved conflict in mcp/src/reg.py", "edited_files": ["mcp/src/reg.py"], "missing_mcp_capabilities": []},
-                            metadata={}, input_tokens=15, output_tokens=10,
-                        ), 0.01
+                        return ProviderResult(reply={"text": "Resolved conflict in mcp/src/reg.py"}, metadata={}, input_tokens=15, output_tokens=10), 0.01
 
                 journal = EventJournal(store, component="worker")
                 budgets = BudgetManager(store)
@@ -600,18 +567,13 @@ class TestWorkflowEngine(unittest.TestCase):
                     return {"sha": "abc123"}
 
             class _AutoMergeRouter(ModelRouter):
-                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, **_kw):
-                    body = json.loads(prompt.split("\nDATA\n", 1)[1])
-                    ctx = body["context"]
-                    if "approved" in schema["properties"]:
-                        return ProviderResult(reply={"context": ctx, "approved": True, "summary": "LGTM", "findings": []}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                    if stage == "review":
+                        return ProviderResult(reply={"text": "APPROVE\nLGTM"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
                     assert agentic is not None
                     (agentic.workspace_dir / "api/src/a.py").write_text("VAL = 2\n", encoding="utf-8")
                     (agentic.workspace_dir / "web/src/b.py").write_text("VAL = 2\n", encoding="utf-8")
-                    return ProviderResult(
-                        reply={"context": ctx, "cause": "VAL was 1", "summary": "Set VAL=2", "edited_files": ["api/src/a.py", "web/src/b.py"], "missing_mcp_capabilities": []},
-                        metadata={}, input_tokens=20, output_tokens=10,
-                    ), 0.01
+                    return ProviderResult(reply={"text": "Updated VAL to 2 across api and web"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
 
             store = StateStore(root / "state.db")
             try:
