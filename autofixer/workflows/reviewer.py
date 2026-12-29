@@ -12,6 +12,7 @@ from ..llm.router import ModelRouter
 from ..vcs.workspace import MultiRepoWorkspace
 
 _VERDICT_PREFIX_RE = re.compile(r"^[\s#*`>_-]*(APPROVE|APPROVED|LGTM|REJECT|REJECTED)\b[:\s-]*(.*)$", re.IGNORECASE)
+MAX_REVIEWER_SESSION_TURNS = 3
 
 
 def _parse_review_reply(reply: Any) -> tuple[bool, str, tuple[str, ...]]:
@@ -74,6 +75,11 @@ class IndependentReviewer:
         patch: PatchSet,
         verification: VerificationResult,
         workspace: MultiRepoWorkspace | None = None,
+        session_dir: Path | None = None,
+        resume_conversation_id: str = "",
+        resume_provider: str = "",
+        resume_model: str = "",
+        handoff_summary: str = "",
     ) -> ReviewVerdict:
         tiers = self.router.select_reviewer_tiers(profile.models, project_id=profile.id)
         mcp_tools = [
@@ -108,6 +114,9 @@ class IndependentReviewer:
             if task.comments:
                 parts.append("### Comments")
                 parts.extend(f"- {c}" for c in task.comments[:10])
+            if handoff_summary:
+                parts.append("## Context from previous review/session")
+                parts.append(handoff_summary.strip())
             hints = [
                 f"- {alias}: {profile.repos[alias].runtime_hint}"
                 for alias in patch.affected_repos
@@ -120,36 +129,71 @@ class IndependentReviewer:
                 parts.append(f"## Read-only MCP tools: {', '.join(mcp_tools)}")
             parts.append(f"## Offline verification: passed={verification.passed} — {verification.summary}")
             parts.append(f"## Unified diff\n{patch.unified_diff}")
-            prompt = "\n".join(parts)
+            full_prompt = "\n".join(parts)
+
+            can_resume = bool(
+                use_agentic
+                and tier.provider == "agy"
+                and session_dir is not None
+                and resume_conversation_id
+                and (not resume_provider or resume_provider == tier.provider)
+                and (not resume_model or resume_model == tier.model)
+            )
+            delta_prompt = (
+                "The worker updated the patch for this same ticket. Re-review the updated diff mounted at /workspace/<repo_alias>. "
+                "Verify whether your previous findings are resolved and no new regressions were introduced.\n"
+                + language_instruction(profile.autonomy.report_language)
+                + "FORMAT: First line MUST be exactly APPROVE or REJECT. Below it, write a concise plain-text summary (and bullet findings if REJECT).\n\n"
+                f"## Offline verification: passed={verification.passed} — {verification.summary}\n"
+                f"## Updated unified diff\n{patch.unified_diff}"
+            )
 
             try:
+                used_resume = can_resume
                 if use_agentic and workspace is not None:
+                    if session_dir is not None and tier.provider == "agy":
+                        session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        (session_dir / "gemini").mkdir(mode=0o700, parents=True, exist_ok=True)
+                        (session_dir / "ctl").mkdir(mode=0o700, parents=True, exist_ok=True)
                     with tempfile.TemporaryDirectory(prefix=f"autofixer-review-{profile.id}-") as tmp:
                         review_dir = Path(tmp) / "workspace"
                         workspace.export_sanitized_dir(review_dir, overlay=patch.files_by_repo)
-                        agentic = AgenticContext(
-                            workspace_dir=review_dir,
-                            mode="review",
-                            mcp_servers=profile.mcp_servers,
-                            timeout_s=600,
-                        )
-                        res, cost = self.router.invoke(
-                            project_id=profile.id,
-                            run_id=run_id,
-                            tier=tier,
-                            budget_policy=profile.budgets,
-                            prompt=prompt,
-                            schema={},
-                            agentic=agentic,
-                            stage="review",
-                        )
+
+                        def _run_review_once(cid: str, ptext: str) -> tuple[Any, float]:
+                            agentic = AgenticContext(
+                                workspace_dir=review_dir,
+                                mode="review",
+                                mcp_servers=profile.mcp_servers,
+                                timeout_s=600,
+                                session_dir=session_dir if (session_dir is not None and tier.provider == "agy") else None,
+                                resume_conversation_id=cid if tier.provider == "agy" else "",
+                            )
+                            return self.router.invoke(
+                                project_id=profile.id,
+                                run_id=run_id,
+                                tier=tier,
+                                budget_policy=profile.budgets,
+                                prompt=ptext,
+                                schema={},
+                                agentic=agentic,
+                                stage="review",
+                            )
+
+                        try:
+                            res, cost = _run_review_once(resume_conversation_id if can_resume else "", delta_prompt if can_resume else full_prompt)
+                        except (OSError, RejectedReply, ValueError) as exc:
+                            if not can_resume:
+                                raise
+                            used_resume = False
+                            res, cost = _run_review_once("", full_prompt)
                 else:
+                    used_resume = False
                     res, cost = self.router.invoke(
                         project_id=profile.id,
                         run_id=run_id,
                         tier=tier,
                         budget_policy=profile.budgets,
-                        prompt=prompt,
+                        prompt=full_prompt,
                         schema={},
                         stage="review",
                     )
@@ -159,6 +203,7 @@ class IndependentReviewer:
                 tier_errors.append(f"{tier.name}: {str(exc)[:180]}")
                 continue
 
+            conv_id = str((res.metadata or {}).get("conversation_id") or (resume_conversation_id if used_resume else "") or "").strip()
             return ReviewVerdict(
                 approved=approved,
                 summary=summary,
@@ -166,6 +211,9 @@ class IndependentReviewer:
                 model=tier.model,
                 tokens=res.total_tokens,
                 cost_usd=cost,
+                conversation_id=conv_id,
+                provider=tier.provider,
+                resumed=used_resume,
             )
 
         assert last_error is not None

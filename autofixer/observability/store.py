@@ -290,6 +290,24 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_context (
+    project_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    task_dir TEXT NOT NULL DEFAULT '',
+    base_commits_json TEXT NOT NULL DEFAULT '{}',
+    worker_conversation_id TEXT NOT NULL DEFAULT '',
+    worker_provider TEXT NOT NULL DEFAULT '',
+    worker_model TEXT NOT NULL DEFAULT '',
+    worker_turns INTEGER NOT NULL DEFAULT 0,
+    reviewer_conversation_id TEXT NOT NULL DEFAULT '',
+    reviewer_provider TEXT NOT NULL DEFAULT '',
+    reviewer_model TEXT NOT NULL DEFAULT '',
+    reviewer_turns INTEGER NOT NULL DEFAULT 0,
+    handoff_summary TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, task_key)
+);
 CREATE INDEX IF NOT EXISTS idx_live_sessions_task ON live_sessions(project_id, task_key, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_live_sessions_status ON live_sessions(status, updated_at);
 """
@@ -3266,3 +3284,122 @@ class StateStore:
                 (project_id, task_key, *sorted(ACTIVE_LIVE_SESSION_STATUSES)),
             ).fetchone()
         return row is not None
+
+    def _decode_task_context(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["base_commits"] = json.loads(d.pop("base_commits_json", "{}") or "{}")
+        except json.JSONDecodeError:
+            d["base_commits"] = {}
+        d["worker_turns"] = int(d.get("worker_turns") or 0)
+        d["reviewer_turns"] = int(d.get("reviewer_turns") or 0)
+        return d
+
+    def get_task_context(self, project_id: str, task_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM task_context WHERE project_id = ? AND task_key = ?",
+                (project_id, task_key),
+            ).fetchone()
+        return self._decode_task_context(row) if row is not None else None
+
+    def upsert_task_context(
+        self,
+        project_id: str,
+        task_key: str,
+        *,
+        task_dir: str | None = None,
+        base_commits: dict[str, str] | None = None,
+        worker_conversation_id: str | None = None,
+        worker_provider: str | None = None,
+        worker_model: str | None = None,
+        worker_turns: int | None = None,
+        reviewer_conversation_id: str | None = None,
+        reviewer_provider: str | None = None,
+        reviewer_model: str | None = None,
+        reviewer_turns: int | None = None,
+        handoff_summary: str | None = None,
+    ) -> dict[str, Any]:
+        now = _now_iso()
+        with self._lock:
+            existing_row = self._conn.execute(
+                "SELECT * FROM task_context WHERE project_id = ? AND task_key = ?",
+                (project_id, task_key),
+            ).fetchone()
+            existing = self._decode_task_context(existing_row) if existing_row is not None else {}
+            merged_dir = task_dir if task_dir is not None else str(existing.get("task_dir") or "")
+            merged_bases = base_commits if base_commits is not None else dict(existing.get("base_commits") or {})
+            w_cid = worker_conversation_id if worker_conversation_id is not None else str(existing.get("worker_conversation_id") or "")
+            w_prov = worker_provider if worker_provider is not None else str(existing.get("worker_provider") or "")
+            w_mod = worker_model if worker_model is not None else str(existing.get("worker_model") or "")
+            w_turns = int(worker_turns) if worker_turns is not None else int(existing.get("worker_turns") or 0)
+            r_cid = reviewer_conversation_id if reviewer_conversation_id is not None else str(existing.get("reviewer_conversation_id") or "")
+            r_prov = reviewer_provider if reviewer_provider is not None else str(existing.get("reviewer_provider") or "")
+            r_mod = reviewer_model if reviewer_model is not None else str(existing.get("reviewer_model") or "")
+            r_turns = int(reviewer_turns) if reviewer_turns is not None else int(existing.get("reviewer_turns") or 0)
+            handoff = (handoff_summary if handoff_summary is not None else str(existing.get("handoff_summary") or ""))[:4000]
+            self._conn.execute(
+                """
+                INSERT INTO task_context(
+                    project_id, task_key, task_dir, base_commits_json,
+                    worker_conversation_id, worker_provider, worker_model, worker_turns,
+                    reviewer_conversation_id, reviewer_provider, reviewer_model, reviewer_turns,
+                    handoff_summary, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, task_key) DO UPDATE SET
+                    task_dir=excluded.task_dir,
+                    base_commits_json=excluded.base_commits_json,
+                    worker_conversation_id=excluded.worker_conversation_id,
+                    worker_provider=excluded.worker_provider,
+                    worker_model=excluded.worker_model,
+                    worker_turns=excluded.worker_turns,
+                    reviewer_conversation_id=excluded.reviewer_conversation_id,
+                    reviewer_provider=excluded.reviewer_provider,
+                    reviewer_model=excluded.reviewer_model,
+                    reviewer_turns=excluded.reviewer_turns,
+                    handoff_summary=excluded.handoff_summary,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    project_id,
+                    task_key,
+                    merged_dir,
+                    json.dumps(merged_bases, sort_keys=True),
+                    w_cid,
+                    w_prov,
+                    w_mod,
+                    w_turns,
+                    r_cid,
+                    r_prov,
+                    r_mod,
+                    r_turns,
+                    handoff,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM task_context WHERE project_id = ? AND task_key = ?",
+                (project_id, task_key),
+            ).fetchone()
+        return self._decode_task_context(row)
+
+    def delete_task_context(self, project_id: str, task_key: str) -> str:
+        """Delete task_context row and return its stored task_dir (if any) for disk cleanup."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT task_dir FROM task_context WHERE project_id = ? AND task_key = ?",
+                (project_id, task_key),
+            ).fetchone()
+            task_dir = str(row["task_dir"] or "") if row is not None else ""
+            self._conn.execute(
+                "DELETE FROM task_context WHERE project_id = ? AND task_key = ?",
+                (project_id, task_key),
+            )
+            self._conn.commit()
+        return task_dir
+
+    def list_task_contexts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM task_context ORDER BY updated_at ASC").fetchall()
+        return [self._decode_task_context(r) for r in rows]

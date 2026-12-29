@@ -14,6 +14,47 @@ from ..vcs.patch import collect_patch_from_dir, validate_edit_path
 from ..vcs.workspace import MultiRepoWorkspace
 
 _ORIG_MARKER = "\n---\n**Исходное обращение:**\n\n"
+MAX_WORKER_SESSION_TURNS = 6
+
+
+def cleanup_task_workspace_dir(task_dir: Path | str | None) -> None:
+    """Remove a persistent ticket directory (workspace + worker/reviewer sessions) on terminal completion."""
+    if not task_dir:
+        return
+    root = Path(task_dir)
+    if root.exists():
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def build_handoff_summary(
+    *,
+    task_key: str,
+    cause: str = "",
+    edited_files: list[str] | tuple[str, ...] = (),
+    verify_summary: str = "",
+    review_summary: str = "",
+    review_findings: list[str] | tuple[str, ...] = (),
+    last_error: str = "",
+    previous_handoff: str = "",
+) -> str:
+    """Build a compact plain-text handoff summary across sessions (zero extra LLM calls)."""
+    lines: list[str] = []
+    if cause:
+        lines.append(f"Root cause / notes ({task_key}): {cause.strip()[:400]}")
+    if edited_files:
+        lines.append("Modified files on disk: " + ", ".join(str(f) for f in edited_files[:20]))
+    if verify_summary:
+        lines.append(f"Last verification: {verify_summary.strip()[:500]}")
+    if review_summary:
+        lines.append(f"Last review: {review_summary.strip()[:500]}")
+    if review_findings:
+        lines.append("Open review findings:\n" + "\n".join(f"- {str(f).strip()[:240]}" for f in review_findings[:8]))
+    if last_error:
+        lines.append(f"Last failure: {last_error.strip()[:400]}")
+    text = "\n".join(lines).strip()
+    if not text:
+        return (previous_handoff or "").strip()[:2500]
+    return text[:2500]
 
 
 def merge_triage_description(original: str, summary: str) -> str:
@@ -131,6 +172,7 @@ def _format_edit_prompt(
     conflict_context: dict[str, Any] | None,
     available_labels: tuple[str, ...] = (),
     allow_defer: bool = False,
+    handoff_summary: str = "",
 ) -> str:
     lines: list[str] = [
         "You are a fully autonomous senior software engineer working in /workspace.",
@@ -203,6 +245,9 @@ def _format_edit_prompt(
         for alias, diffs in sorted((conflict_context.get("original_branch_diffs") or {}).items()):
             for rel, diff in sorted(diffs.items()):
                 lines.append(f"### Original fix diff: {alias}/{rel}\n{diff}")
+    if handoff_summary:
+        lines.append("## Handoff from previous session (workspace already contains prior edits)")
+        lines.append(handoff_summary.strip())
     if history:
         lines.append("## History from previous attempts")
         for item in history[-6:]:
@@ -241,6 +286,10 @@ class StageController:
         tier_override: TierSpec | None = None,
         available_labels: tuple[str, ...] = (),
         allow_defer: bool = False,
+        task_workspace_dir: Path | None = None,
+        handoff_summary: str = "",
+        delta_prompt: str = "",
+        refresh_workspace: bool = False,
     ) -> tuple[PatchSet | None, int, float, str, dict[str, Any]]:
         """Run an isolated agentic coding session over /workspace and diff edits directly from disk."""
         tier = tier_override or self.router.select_worker_tier(profile.models, attempt=attempt, project_id=profile.id)
@@ -249,17 +298,19 @@ class StageController:
                 session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 (session_dir / "gemini").mkdir(mode=0o700, parents=True, exist_ok=True)
                 (session_dir / "ctl").mkdir(mode=0o700, parents=True, exist_ok=True)
+            if task_workspace_dir is not None:
+                work_dir = task_workspace_dir
+            elif session_dir is not None:
                 work_dir = session_dir / "workspace"
             else:
                 tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"autofixer-agent-{profile.id}-"))
                 work_dir = Path(tmp) / "workspace"
 
-            resuming_existing = bool(resume_conversation_id and work_dir.is_dir())
+            baseline = workspace.files_by_repo()
             seeded_files: list[str] = []
-            if resuming_existing:
-                baseline = workspace.files_by_repo()
-            else:
-                if session_dir is not None and work_dir.exists():
+            reuse_existing_dir = work_dir.is_dir() and not refresh_workspace and (task_workspace_dir is not None or bool(resume_conversation_id))
+            if not reuse_existing_dir:
+                if work_dir.exists():
                     shutil.rmtree(work_dir, ignore_errors=True)
                 baseline = workspace.export_sanitized_dir(work_dir)
                 if seed_overlay:
@@ -272,81 +323,131 @@ class StageController:
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.write_text(content, encoding="utf-8")
                             seeded_files.append(f"{alias}/{rel}")
+            elif seed_overlay and conflict_context is not None:
+                for alias, rel_map in sorted(seed_overlay.items()):
+                    if alias not in profile.repos:
+                        continue
+                    for rel, content in sorted(rel_map.items()):
+                        validate_edit_path(profile.repos[alias], rel)
+                        dest = work_dir / alias / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(content, encoding="utf-8")
+                        seeded_files.append(f"{alias}/{rel}")
 
             mcp_tools = [
                 f"{srv.name}/{tname}"
                 for srv in profile.mcp_servers
                 for tname in srv.allowed_tools
             ]
-            if resuming_existing:
-                prompt = (
-                    resume_prompt.strip()
-                    or "Оператор вернул управление автовыполнению. Продолжи и заверши решение задачи в /workspace, затем кратко опиши изменения."
-                )
-            else:
-                prompt = _format_edit_prompt(
-                    profile=profile,
-                    task=task,
-                    mcp_tools=mcp_tools,
-                    history=history or [],
-                    seeded_files=seeded_files,
-                    conflict_context=conflict_context,
-                    available_labels=available_labels,
-                    allow_defer=allow_defer,
-                )
-            agentic = AgenticContext(
-                workspace_dir=work_dir,
-                mode="edit",
-                mcp_servers=profile.mcp_servers,
-                timeout_s=timeout_s,
-                session_dir=session_dir if tier.provider == "agy" else None,
-                resume_conversation_id=resume_conversation_id if tier.provider == "agy" else "",
+            full_prompt = _format_edit_prompt(
+                profile=profile,
+                task=task,
+                mcp_tools=mcp_tools,
+                history=history or [],
+                seeded_files=seeded_files,
+                conflict_context=conflict_context,
+                available_labels=available_labels,
+                allow_defer=allow_defer,
+                handoff_summary=handoff_summary,
             )
-            try:
-                res, cost = self.router.invoke(
+            resuming_existing = bool(resume_conversation_id and tier.provider == "agy" and work_dir.is_dir())
+            prompt = (
+                resume_prompt.strip()
+                or delta_prompt.strip()
+                or "Оператор вернул управление автовыполнению. Продолжи и заверши решение задачи в /workspace, затем кратко опиши изменения."
+            ) if resuming_existing else full_prompt
+
+            def _invoke_once(use_resume_id: str, use_prompt: str) -> tuple[Any, float]:
+                agentic = AgenticContext(
+                    workspace_dir=work_dir,
+                    mode="edit",
+                    mcp_servers=profile.mcp_servers,
+                    timeout_s=timeout_s,
+                    session_dir=session_dir if tier.provider == "agy" else None,
+                    resume_conversation_id=use_resume_id if tier.provider == "agy" else "",
+                )
+                return self.router.invoke(
                     project_id=profile.id,
                     run_id=run_id,
                     tier=tier,
                     budget_policy=profile.budgets,
-                    prompt=prompt,
+                    prompt=use_prompt,
                     schema={},
                     agentic=agentic,
                     stage=f"edit_{attempt}",
                 )
+
+            used_resume = resuming_existing
+            try:
+                res, cost = _invoke_once(resume_conversation_id if resuming_existing else "", prompt)
             except SessionPausedError:
                 raise
-            except OSError as exc:
-                try:
-                    partial = collect_patch_from_dir(profile, baseline, work_dir)
-                except ValueError:
-                    raise exc
-                raise PartialAgenticEditError(partial, str(exc)) from exc
-            except RejectedReply as exc:
-                if is_shell_or_tool_policy_rejection(exc) or "disallowed mcp tool" in str(exc).lower():
-                    raise
-                # Salvage valid on-disk edits even if provider returned a non-security rejection
-                try:
-                    patch = collect_patch_from_dir(profile, baseline, work_dir)
-                except ValueError:
-                    raise exc
-                meta = exc.metadata if isinstance(exc.metadata, dict) else {}
-                in_tok = int(meta.get("input_tokens", 0))
-                out_tok = int(meta.get("output_tokens", 0))
-                est_cost = tier.estimate_cost(in_tok, out_tok)
-                edited = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
-                return (
-                    patch,
-                    in_tok + out_tok,
-                    est_cost,
-                    tier.model,
-                    {"cause": f"Updated {', '.join(edited[:5])}", "summary": f"Edited {', '.join(edited[:5])}", "edited_files": edited},
-                )
+            except (OSError, RejectedReply) as exc:
+                if resuming_existing and not (
+                    is_shell_or_tool_policy_rejection(exc) or "disallowed mcp tool" in str(exc).lower()
+                ):
+                    # Soft fallback: if --resume failed (expired/corrupted session), retry cleanly in a fresh session with handoff on the same workspace.
+                    used_resume = False
+                    try:
+                        res, cost = _invoke_once("", full_prompt)
+                    except SessionPausedError:
+                        raise
+                    except OSError as exc2:
+                        try:
+                            partial = collect_patch_from_dir(profile, baseline, work_dir)
+                        except ValueError:
+                            raise exc2
+                        raise PartialAgenticEditError(partial, str(exc2)) from exc2
+                    except RejectedReply as exc2:
+                        if is_shell_or_tool_policy_rejection(exc2) or "disallowed mcp tool" in str(exc2).lower():
+                            raise
+                        try:
+                            patch = collect_patch_from_dir(profile, baseline, work_dir)
+                        except ValueError:
+                            raise exc2
+                        meta = exc2.metadata if isinstance(exc2.metadata, dict) else {}
+                        in_tok = int(meta.get("input_tokens", 0))
+                        out_tok = int(meta.get("output_tokens", 0))
+                        est_cost = tier.estimate_cost(in_tok, out_tok)
+                        edited = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
+                        return (
+                            patch,
+                            in_tok + out_tok,
+                            est_cost,
+                            tier.model,
+                            {"cause": f"Updated {', '.join(edited[:5])}", "summary": f"Edited {', '.join(edited[:5])}", "edited_files": edited, "resumed": False},
+                        )
+                elif isinstance(exc, OSError):
+                    try:
+                        partial = collect_patch_from_dir(profile, baseline, work_dir)
+                    except ValueError:
+                        raise exc
+                    raise PartialAgenticEditError(partial, str(exc)) from exc
+                else:
+                    if is_shell_or_tool_policy_rejection(exc) or "disallowed mcp tool" in str(exc).lower():
+                        raise
+                    try:
+                        patch = collect_patch_from_dir(profile, baseline, work_dir)
+                    except ValueError:
+                        raise exc
+                    meta = exc.metadata if isinstance(exc.metadata, dict) else {}
+                    in_tok = int(meta.get("input_tokens", 0))
+                    out_tok = int(meta.get("output_tokens", 0))
+                    est_cost = tier.estimate_cost(in_tok, out_tok)
+                    edited = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
+                    return (
+                        patch,
+                        in_tok + out_tok,
+                        est_cost,
+                        tier.model,
+                        {"cause": f"Updated {', '.join(edited[:5])}", "summary": f"Edited {', '.join(edited[:5])}", "edited_files": edited, "resumed": used_resume},
+                    )
 
             reply = res.reply if isinstance(res.reply, dict) else {"text": str(res.reply or "")}
             raw_text = str(reply.get("summary") or reply.get("text") or "").strip()
             triage = parse_ticket_triage(raw_text)
             body_text = str(triage.get("_body") or "").strip() or raw_text
-            conv_id = str(res.metadata.get("conversation_id") or resume_conversation_id or "").strip()
+            conv_id = str(res.metadata.get("conversation_id") or (resume_conversation_id if used_resume else "") or "").strip()
 
             if allow_defer and triage.get("action") == "defer":
                 try:
@@ -363,6 +464,7 @@ class StageController:
                             "action": "defer",
                             "triage": triage,
                             "summary": str(triage.get("summary") or body_text or "Отложено как фича").strip(),
+                            "resumed": used_resume,
                             **({"conversation_id": conv_id} if conv_id else {}),
                         },
                     )
@@ -384,6 +486,7 @@ class StageController:
                     "summary": summary,
                     "edited_files": edited,
                     "triage": triage,
+                    "resumed": used_resume,
                     **({"conversation_id": conv_id} if conv_id else {}),
                 },
             )

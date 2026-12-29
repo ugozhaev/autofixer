@@ -29,11 +29,14 @@ from ..vcs.publish import (
     publish_multi_repo,
 )
 from ..vcs.workspace import MultiRepoWorkspace, open_multi_repo_workspace
-from .reviewer import IndependentReviewer
+from .reviewer import IndependentReviewer, MAX_REVIEWER_SESSION_TURNS
 from .stages import (
+    MAX_WORKER_SESSION_TURNS,
     PartialAgenticEditError,
     StageController,
+    build_handoff_summary,
     cleanup_session_runtime_dirs,
+    cleanup_task_workspace_dir,
     format_shell_policy_feedback,
     is_shell_or_tool_policy_rejection,
     merge_triage_description,
@@ -98,10 +101,26 @@ class WorkflowEngine:
         self.merge_post_hook = merge_post_hook
         if sessions_dir is not None:
             self.sessions_dir: Path | None = Path(sessions_dir)
+            self.tasks_dir: Path | None = self.sessions_dir.parent / "tasks"
         elif hasattr(store, "db_path"):
             self.sessions_dir = Path(store.db_path).parent / "sessions"
+            self.tasks_dir = Path(store.db_path).parent / "tasks"
         else:
             self.sessions_dir = None
+            self.tasks_dir = None
+
+    def _task_dir_for(self, project_id: str, task_key: str) -> Path | None:
+        if self.tasks_dir is None:
+            return None
+        safe_pid = "".join(c if (c.isalnum() or c in "-_") else "_" for c in project_id)[:48] or "proj"
+        safe_tk = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in task_key)[:64] or "task"
+        return self.tasks_dir / f"{safe_pid}__{safe_tk}"
+
+    def _cleanup_ticket_context(self, project_id: str, task_key: str) -> None:
+        stored_dir = ""
+        if hasattr(self.store, "delete_task_context"):
+            stored_dir = self.store.delete_task_context(project_id, task_key)
+        cleanup_task_workspace_dir(stored_dir or self._task_dir_for(project_id, task_key))
 
     def execute(
         self,
@@ -140,7 +159,14 @@ class WorkflowEngine:
                 cost_usd=ledger_cost,
             )
 
-    def _finalize_live_session(self, run_id: str, session_dir: Path | None, *, status: str) -> None:
+    def _finalize_live_session(
+        self,
+        run_id: str,
+        session_dir: Path | None,
+        *,
+        status: str,
+        preserve_workspace: bool = False,
+    ) -> None:
         if hasattr(self.store, "get_live_session") and hasattr(self.store, "transition_live_session_status"):
             cur = self.store.get_live_session(run_id)
             if cur is not None and cur.get("status") not in ("paused", "closed", "completed"):
@@ -149,7 +175,8 @@ class WorkflowEngine:
                     expected_statuses=("running", "pausing", "chatting", "resume_requested"),
                     new_status=status,
                 )
-        cleanup_session_runtime_dirs(session_dir)
+        if not preserve_workspace:
+            cleanup_session_runtime_dirs(session_dir)
 
     def resume_session(
         self,
@@ -423,6 +450,7 @@ class WorkflowEngine:
             task_version=task.version,
             attempt=attempt,
         )
+        self._cleanup_ticket_context(profile.id, task.key)
         return WorkflowOutcome(
             run_id=run_id,
             status="merged",
@@ -696,12 +724,51 @@ class WorkflowEngine:
         total_cost = 0.0
         history: list[dict[str, Any]] = []
         last_error = ""
+        tctx = self.store.get_task_context(profile.id, task.key) if hasattr(self.store, "get_task_context") else None
+        tctx = tctx or {}
+        task_root = self._task_dir_for(profile.id, task.key)
+        task_ws_dir = (task_root / "workspace") if task_root is not None else None
+        task_reviewer_dir = (task_root / "reviewer") if task_root is not None else None
+        worker_cid = str(tctx.get("worker_conversation_id") or "").strip()
+        worker_provider = str(tctx.get("worker_provider") or "").strip()
+        worker_model = str(tctx.get("worker_model") or "").strip()
+        worker_turns = int(tctx.get("worker_turns") or 0)
+        reviewer_cid = str(tctx.get("reviewer_conversation_id") or "").strip()
+        reviewer_provider = str(tctx.get("reviewer_provider") or "").strip()
+        reviewer_model = str(tctx.get("reviewer_model") or "").strip()
+        reviewer_turns = int(tctx.get("reviewer_turns") or 0)
+        handoff_summary = str(tctx.get("handoff_summary") or "").strip()
+        saved_base_commits = dict(tctx.get("base_commits") or {})
+        last_cause = ""
+        last_verify_summary = ""
+        last_review_summary = ""
+        last_review_findings: tuple[str, ...] = ()
         active_session_dir: Path | None = (
             Path(str(resume_session["session_dir"]))
             if resume_session and str(resume_session.get("session_dir") or "").strip()
-            else None
+            else task_root
         )
         paused_cleanly = False
+        terminal_done = False
+
+        def _save_task_ctx(*, bases: dict[str, str] | None = None) -> None:
+            if not hasattr(self.store, "upsert_task_context"):
+                return
+            self.store.upsert_task_context(
+                profile.id,
+                task.key,
+                task_dir=str(task_root) if task_root is not None else "",
+                base_commits=bases,
+                worker_conversation_id=worker_cid,
+                worker_provider=worker_provider,
+                worker_model=worker_model,
+                worker_turns=worker_turns,
+                reviewer_conversation_id=reviewer_cid,
+                reviewer_provider=reviewer_provider,
+                reviewer_model=reviewer_model,
+                reviewer_turns=reviewer_turns,
+                handoff_summary=handoff_summary,
+            )
 
         try:
             with self.budgets.acquire_slot(profile.id, profile.max_concurrency):
@@ -726,6 +793,12 @@ class WorkflowEngine:
                         )
 
                     conflict_plan = self._build_conflict_plan(profile, ws, task.key)
+                    workspace_needs_refresh = bool(
+                        task_ws_dir is not None
+                        and (not task_ws_dir.is_dir() or (saved_base_commits and saved_base_commits != ws.bases))
+                    )
+                    base_refreshed_notice = bool(saved_base_commits and saved_base_commits != ws.bases)
+                    _save_task_ctx(bases=ws.bases)
                     if conflict_plan is not None:
                         self.store.upsert_run(
                             run_id=run_id, project_id=profile.id, board_id=task.board_id,
@@ -792,15 +865,58 @@ class WorkflowEngine:
                                 is_agy = tier.provider == "agy"
                                 cur_resume_conv = ""
                                 cur_resume_prompt = ""
+                                delta_prompt = ""
                                 if pending_resume is not None:
                                     cur_resume_conv = str(pending_resume.get("conversation_id") or "").strip()
                                     cur_resume_prompt = str(pending_resume.get("resume_prompt") or "").strip()
                                     if str(pending_resume.get("session_dir") or "").strip():
                                         active_session_dir = Path(str(pending_resume["session_dir"]))
                                     pending_resume = None
-                                if is_agy and self.sessions_dir is not None:
-                                    if active_session_dir is None:
-                                        active_session_dir = self.sessions_dir / run_id
+                                elif (
+                                    is_agy
+                                    and worker_cid
+                                    and worker_provider == tier.provider
+                                    and worker_model == tier.model
+                                    and worker_turns < MAX_WORKER_SESSION_TURNS
+                                    and active_session_dir is not None
+                                    and (active_session_dir / "gemini").is_dir()
+                                ):
+                                    cur_resume_conv = worker_cid
+                                    delta_parts: list[str] = []
+                                    if base_refreshed_notice:
+                                        delta_parts.append(
+                                            "Target branch updated; /workspace was refreshed with your previous edits preserved."
+                                        )
+                                        base_refreshed_notice = False
+                                    if conflict_plan is not None:
+                                        conf_desc = "; ".join(
+                                            f"{a}: {', '.join(s.conflicting_files)}" for a, s in sorted(conflict_plan.seeds.items())
+                                        )
+                                        delta_parts.append(
+                                            f"Resolve merge conflicts in /workspace ({conf_desc}). Leave ZERO Git conflict markers."
+                                        )
+                                    if history:
+                                        last_h = history[-1]
+                                        if last_h.get("stage") == "verify":
+                                            delta_parts.append(f"Offline verification failed:\n{last_h.get('failure', '')}")
+                                        elif last_h.get("stage") == "review":
+                                            f_lines = "\n".join(f"- {f}" for f in (last_h.get("findings") or []))
+                                            delta_parts.append(
+                                                f"Independent reviewer rejected the patch:\n{last_h.get('summary', '')}"
+                                                + (f"\nFindings:\n{f_lines}" if f_lines else "")
+                                            )
+                                        elif last_h.get("failure"):
+                                            delta_parts.append(f"Previous attempt failed:\n{last_h['failure']}")
+                                    elif handoff_summary:
+                                        delta_parts.append(f"Continue work on {task.key} in /workspace.\n{handoff_summary}")
+                                    delta_parts.append(
+                                        "Fix the remaining issues directly in /workspace and briefly summarize what you changed."
+                                    )
+                                    delta_prompt = "\n\n".join(p for p in delta_parts if p)
+
+                                if is_agy and active_session_dir is None and self.sessions_dir is not None:
+                                    active_session_dir = self.sessions_dir / run_id
+                                if is_agy and active_session_dir is not None:
                                     active_session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                                     try:
                                         (active_session_dir / "ctl" / "pause").unlink(missing_ok=True)
@@ -853,9 +969,41 @@ class WorkflowEngine:
                                         tier_override=tier,
                                         available_labels=available_labels,
                                         allow_defer=allow_defer,
+                                        task_workspace_dir=(
+                                            task_ws_dir
+                                            if (task_ws_dir is not None and (active_session_dir is None or active_session_dir == task_root))
+                                            else None
+                                        ),
+                                        handoff_summary=handoff_summary,
+                                        delta_prompt=delta_prompt,
+                                        refresh_workspace=workspace_needs_refresh,
                                     )
+                                    workspace_needs_refresh = False
                                     total_tokens += tok_c
                                     total_cost += cost_c
+                                    new_wcid = str(agent_meta.get("conversation_id") or "").strip()
+                                    if new_wcid:
+                                        worker_turns = (worker_turns + 1) if (agent_meta.get("resumed") and new_wcid == worker_cid) else 1
+                                        worker_cid = new_wcid
+                                        worker_provider = tier.provider
+                                        worker_model = tier.model
+                                    elif not is_agy:
+                                        worker_cid = ""
+                                        worker_provider = tier.provider
+                                        worker_model = tier.model
+                                        worker_turns = 1
+                                    if agent_meta.get("cause"):
+                                        last_cause = str(agent_meta["cause"]).strip()
+                                    handoff_summary = build_handoff_summary(
+                                        task_key=task.key,
+                                        cause=last_cause,
+                                        edited_files=agent_meta.get("edited_files") or (),
+                                        verify_summary=last_verify_summary,
+                                        review_summary=last_review_summary,
+                                        review_findings=last_review_findings,
+                                        previous_handoff=handoff_summary,
+                                    )
+                                    _save_task_ctx(bases=ws.bases)
                                     triage_meta = agent_meta.get("triage") if isinstance(agent_meta.get("triage"), dict) else {}
                                     if not triage_applied and any(triage_meta.get(k) for k in ("title", "type", "labels", "priority", "summary")):
                                         is_defer = agent_meta.get("action") == "defer" and patch is None
@@ -1064,6 +1212,18 @@ class WorkflowEngine:
                         if not verification.passed:
                             last_patch = patch
                             last_error = verification.summary
+                            last_verify_summary = f"FAILED: {verification.summary}"
+                            handoff_summary = build_handoff_summary(
+                                task_key=task.key,
+                                cause=last_cause,
+                                edited_files=changed_qpaths,
+                                verify_summary=last_verify_summary,
+                                review_summary=last_review_summary,
+                                review_findings=last_review_findings,
+                                last_error=last_error,
+                                previous_handoff=handoff_summary,
+                            )
+                            _save_task_ctx(bases=ws.bases)
                             history.append({
                                 "attempt": attempt,
                                 "stage": "verify",
@@ -1080,6 +1240,7 @@ class WorkflowEngine:
                                 _sync_stage("fixing", f"verify-fix-{attempt}")
                             continue
 
+                        last_verify_summary = f"PASSED: {verification.summary}"
                         self.store.upsert_run(
                             run_id=run_id, project_id=profile.id, board_id=task.board_id,
                             task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
@@ -1087,6 +1248,16 @@ class WorkflowEngine:
                             is_backlog=is_backlog,
                         )
                         _sync_stage("in_review", f"review-{attempt}")
+                        rev_resume_cid = (
+                            reviewer_cid
+                            if (
+                                reviewer_cid
+                                and reviewer_turns < MAX_REVIEWER_SESSION_TURNS
+                                and task_reviewer_dir is not None
+                                and (task_reviewer_dir / "gemini").is_dir()
+                            )
+                            else ""
+                        )
                         try:
                             review = self.reviewer.review(
                                 profile=profile,
@@ -1095,6 +1266,11 @@ class WorkflowEngine:
                                 patch=patch,
                                 verification=verification,
                                 workspace=ws,
+                                session_dir=task_reviewer_dir,
+                                resume_conversation_id=rev_resume_cid,
+                                resume_provider=reviewer_provider,
+                                resume_model=reviewer_model,
+                                handoff_summary=handoff_summary,
                             )
                         except (OSError, ValueError, RejectedReply) as exc:
                             last_error = str(exc)
@@ -1113,6 +1289,23 @@ class WorkflowEngine:
 
                         total_tokens += review.tokens
                         total_cost += review.cost_usd
+                        if review.conversation_id:
+                            reviewer_turns = (reviewer_turns + 1) if (review.resumed and review.conversation_id == reviewer_cid) else 1
+                            reviewer_cid = review.conversation_id
+                            reviewer_provider = review.provider
+                            reviewer_model = review.model
+                        last_review_summary = review.summary
+                        last_review_findings = review.findings
+                        handoff_summary = build_handoff_summary(
+                            task_key=task.key,
+                            cause=last_cause,
+                            edited_files=changed_qpaths,
+                            verify_summary=last_verify_summary,
+                            review_summary=last_review_summary,
+                            review_findings=last_review_findings,
+                            previous_handoff=handoff_summary,
+                        )
+                        _save_task_ctx(bases=ws.bases)
                         self.journal.emit(
                             run_id, "review", "confirmed" if review.approved else "rejected",
                             {"model": review.model, "summary": review.summary, "findings": list(review.findings)},
@@ -1209,6 +1402,8 @@ class WorkflowEngine:
                             total_cost=total_cost,
                             is_backlog=is_backlog,
                         )
+                        if outcome.status in ("merged", "done", "already_done", "obsolete"):
+                            terminal_done = True
                         return replace(outcome, final_task=task)
 
             fail_summary = f"Failed after {max_attempts} attempt(s)" + (f": {last_error[:300]}" if last_error else "")
@@ -1241,4 +1436,10 @@ class WorkflowEngine:
             )
         finally:
             if not paused_cleanly:
-                self._finalize_live_session(run_id, active_session_dir, status="completed")
+                preserve = bool(not terminal_done and task_root is not None and active_session_dir == task_root)
+                self._finalize_live_session(
+                    run_id,
+                    active_session_dir,
+                    status="completed",
+                    preserve_workspace=preserve,
+                )

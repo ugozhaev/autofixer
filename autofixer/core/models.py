@@ -237,6 +237,9 @@ class ReviewVerdict:
     model: str = ""
     tokens: int = 0
     cost_usd: float = 0.0
+    conversation_id: str = ""
+    provider: str = ""
+    resumed: bool = False
 
 
 @dataclass(frozen=True)

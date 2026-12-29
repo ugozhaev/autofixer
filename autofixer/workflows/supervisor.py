@@ -13,6 +13,7 @@ from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
 from ..trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
 from ..vcs.publish import check_merge_conflicts
+from .stages import cleanup_task_workspace_dir
 
 DONE_STATUSES = frozenset({"done", "closed", "resolved", "готово", "закрыта", "закрыт", "выполнено"})
 
@@ -295,6 +296,8 @@ class SupervisorEngine:
                         )
                         if moved_done and hasattr(self.store, "sync_task_board_state"):
                             self.store.sync_task_board_state(pid, tk, board_status=prof.tracker.done)
+                    if hasattr(self.store, "delete_task_context"):
+                        cleanup_task_workspace_dir(self.store.delete_task_context(pid, tk))
                     if (
                         prof.mode == "self_repair"
                         and self.runtime_deploy_hook is not None
@@ -454,5 +457,25 @@ class SupervisorEngine:
                     "branch": run["branch"],
                     "pr_urls": pr_map,
                 })
+
+        # 4. Cleanup persistent ticket workspaces & sessions for completed or stale (>14d) tasks.
+        if apply and hasattr(self.store, "list_task_contexts"):
+            cutoff_ts = now.timestamp() - 14 * 86400
+            for tctx in self.store.list_task_contexts():
+                t_pid = str(tctx.get("project_id") or "")
+                t_key = str(tctx.get("task_key") or "")
+                if not t_pid or not t_key:
+                    continue
+                latest_runs = self.store.list_runs_for_task(t_pid, t_key, limit=1)
+                latest_st = str(latest_runs[0].get("status") or "").lower() if latest_runs else ""
+                is_done = latest_st in DONE_STATUSES or latest_st in ("done", "merged", "already_done", "obsolete", "closed_externally")
+                is_old = False
+                upd_iso = str(tctx.get("updated_at") or "")
+                if upd_iso:
+                    upd_dt = _parse_iso(upd_iso)
+                    if upd_dt is not None:
+                        is_old = upd_dt.timestamp() < cutoff_ts
+                if is_done or is_old:
+                    cleanup_task_workspace_dir(self.store.delete_task_context(t_pid, t_key))
 
         return report

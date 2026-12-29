@@ -674,6 +674,118 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_ticket_bound_workspace_resumes_worker_and_reviewer_sessions_and_cleans_up_on_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_repo = root / "app"
+            _init_repo(app_repo, {"src/mod.py": "def calc(x):\n    return x\n"})
+            prof = ProjectProfile(
+                id="ctxproj",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": RepoConfig(alias="app", path=app_repo)},
+                models=ModelPolicy(worker="agy-w", reviewer="agy-r", fast="fast", max_attempts=3),
+            )
+            catalog = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "fast": TierSpec("fast", "fake", "m-fast"),
+                    "agy-w": TierSpec("agy-w", "agy", "gemini-4-neon-high"),
+                    "agy-r": TierSpec("agy-r", "agy", "claude-opus-5-5-high"),
+                },
+            )
+            seen_calls: list[tuple[str, str, str]] = []
+
+            class _SessionRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                    assert agentic is not None
+                    seen_calls.append((stage, agentic.resume_conversation_id, prompt[:120]))
+                    if stage.startswith("edit_"):
+                        if stage == "edit_1":
+                            (agentic.workspace_dir / "app/src/mod.py").write_text("def calc(x):\n    return x + 1\n", encoding="utf-8")
+                            return (
+                                ProviderResult(
+                                    reply={"text": "Fixed calc to x + 1"},
+                                    metadata={"conversation_id": "w-conv-1"},
+                                    input_tokens=100,
+                                    output_tokens=20,
+                                ),
+                                0.02,
+                            )
+                        (agentic.workspace_dir / "app/src/mod.py").write_text("def calc(x):\n    return x + 2\n", encoding="utf-8")
+                        return (
+                            ProviderResult(
+                                reply={"text": "Updated calc to x + 2 per review"},
+                                metadata={"conversation_id": "w-conv-1"},
+                                input_tokens=30,
+                                output_tokens=10,
+                            ),
+                            0.01,
+                        )
+                    if stage == "review":
+                        if not agentic.resume_conversation_id:
+                            return (
+                                ProviderResult(
+                                    reply={"text": "REJECT\n- Should add 2 instead of 1"},
+                                    metadata={"conversation_id": "r-conv-1"},
+                                    input_tokens=80,
+                                    output_tokens=15,
+                                ),
+                                0.02,
+                            )
+                        return (
+                            ProviderResult(
+                                reply={"text": "APPROVE\nPrevious finding resolved cleanly."},
+                                metadata={"conversation_id": "r-conv-1"},
+                                input_tokens=25,
+                                output_tokens=10,
+                            ),
+                            0.01,
+                        )
+                    raise AssertionError(f"unexpected stage {stage}")
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                engine = WorkflowEngine(
+                    router=_SessionRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                task = Task(board_id="b1", key="CTX-1", version=1, title="Fix calc", description="Return x + 2", status="TO DO")
+                out = engine.execute(prof, task, receipt_store=ReceiptStore(root / "ctx.json"))
+                self.assertEqual(out.status, "published")
+
+                # Verify attempt 2 resumed BOTH worker (w-conv-1) and reviewer (r-conv-1) sessions with delta prompts
+                self.assertEqual([c[0] for c in seen_calls], ["edit_1", "review", "edit_2", "review"])
+                self.assertEqual(seen_calls[0][1], "")
+                self.assertEqual(seen_calls[1][1], "")
+                self.assertEqual(seen_calls[2][1], "w-conv-1")
+                self.assertIn("Should add 2 instead of 1", seen_calls[2][2])
+                self.assertEqual(seen_calls[3][1], "r-conv-1")
+
+                # Task context + workspace + reviewer session persisted on disk while awaiting merge
+                tctx = store.get_task_context("ctxproj", "CTX-1")
+                assert tctx is not None
+                self.assertEqual(tctx["worker_conversation_id"], "w-conv-1")
+                self.assertEqual(tctx["worker_turns"], 2)
+                self.assertEqual(tctx["reviewer_conversation_id"], "r-conv-1")
+                self.assertEqual(tctx["reviewer_turns"], 2)
+                self.assertIn("Previous finding resolved", tctx["handoff_summary"])
+                task_dir = Path(tctx["task_dir"])
+                self.assertTrue((task_dir / "workspace" / "app" / "src" / "mod.py").is_file())
+                self.assertTrue((task_dir / "gemini").is_dir())
+                self.assertTrue((task_dir / "reviewer" / "gemini").is_dir())
+
+                # Cleanup removes both SQLite context and disk directory once task reaches done
+                engine._cleanup_ticket_context("ctxproj", "CTX-1")
+                self.assertIsNone(store.get_task_context("ctxproj", "CTX-1"))
+                self.assertFalse(task_dir.exists())
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
