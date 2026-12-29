@@ -7,9 +7,25 @@ import subprocess
 import sys
 
 try:
-    from .providers import AgyProvider, ClaudeProvider, CodexProvider, DshProvider, OpenAICompatProvider, RejectedReply
+    from .providers import (
+        AgyProvider,
+        ClaudeProvider,
+        CodexProvider,
+        DshProvider,
+        OpenAICompatProvider,
+        RejectedReply,
+        SessionPausedInterrupt,
+    )
 except ImportError:
-    from providers import AgyProvider, ClaudeProvider, CodexProvider, DshProvider, OpenAICompatProvider, RejectedReply  # type: ignore[no-redef]
+    from providers import (  # type: ignore[no-redef]
+        AgyProvider,
+        ClaudeProvider,
+        CodexProvider,
+        DshProvider,
+        OpenAICompatProvider,
+        RejectedReply,
+        SessionPausedInterrupt,
+    )
 
 
 def main() -> None:
@@ -121,7 +137,23 @@ def main() -> None:
                 workspace_dir=str(request.get("workspace_dir", "")),
                 allowed_mcp_tools=tuple(str(x) for x in request.get("allowed_mcp_tools", [])),
                 timeout_s=int(request.get("timeout_s", 180)),
+                session_ctl_dir=str(request.get("session_ctl_dir", "")),
+                resume_conversation_id=str(request.get("resume_conversation_id", "")),
             ).structured(request["text"], request["schema"])
+        except SessionPausedInterrupt as exc:
+            print(
+                json.dumps(
+                    {
+                        "paused": True,
+                        "conversation_id": exc.conversation_id,
+                        "metadata": exc.metadata,
+                        "input_tokens": exc.input_tokens,
+                        "output_tokens": exc.output_tokens,
+                    },
+                    allow_nan=False,
+                )
+            )
+            return
         except RejectedReply as exc:
             print(json.dumps({"rejected": exc.metadata, "reason": str(exc)}))
             return

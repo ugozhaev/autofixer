@@ -1,10 +1,12 @@
 """Isolated LLM providers (CLI and HTTP) with strict JSON Schema output enforcement."""
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import subprocess
 import tempfile
 import time
@@ -18,6 +20,83 @@ try:
 except ImportError:
     from json_utils import loads_strict  # type: ignore[no-redef]
 
+try:
+    from ..core.security import redact_text as _redact_text
+except ImportError:
+    try:
+        from security import redact_text as _redact_text  # type: ignore[no-redef]
+    except ImportError:
+        def _redact_text(text: str) -> str:
+            return text
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _write_session_meta(ctl_dir: Path | None, data: dict[str, Any]) -> None:
+    if ctl_dir is None:
+        return
+    try:
+        ctl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        meta_path = ctl_dir / "meta.json"
+        tmp_path = ctl_dir / f".meta.{os.getpid()}.tmp"
+        existing: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, ValueError):
+                pass
+        existing.update(data)
+        existing["updated_at"] = _utc_now_iso()
+        tmp_path.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(meta_path)
+    except OSError:
+        pass
+
+
+class _SessionEventWriter:
+    """Append-only redacted NDJSON writer for live executor step streaming."""
+
+    def __init__(self, ctl_dir: Path | None):
+        self.ctl_dir = ctl_dir
+        self._seq = 0
+        if ctl_dir is not None:
+            events_path = ctl_dir / "events.jsonl"
+            if events_path.is_file():
+                try:
+                    with events_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            if line.strip():
+                                self._seq += 1
+                except OSError:
+                    pass
+
+    def append(self, kind: str, **fields: Any) -> None:
+        if self.ctl_dir is None:
+            return
+        self._seq += 1
+        rec: dict[str, Any] = {
+            "seq": self._seq,
+            "ts": _utc_now_iso(),
+            "kind": kind,
+        }
+        for k, v in fields.items():
+            if v is None:
+                continue
+            if isinstance(v, str):
+                rec[k] = _redact_text(v)[:4000]
+            else:
+                rec[k] = v
+        try:
+            self.ctl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with (self.ctl_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
 
 def _run_streaming_with_idle_timeout(
     cmd: list[str],
@@ -27,6 +106,9 @@ def _run_streaming_with_idle_timeout(
     stdin_data: str,
     idle_timeout_s: float,
     max_timeout_s: float = 3600.0,
+    on_stdout_line: Callable[[str], None] | None = None,
+    should_pause: Callable[[], bool] | None = None,
+    pause_grace_s: float = 15.0,
 ) -> subprocess.CompletedProcess[str]:
     """Run a streaming CLI subprocess, killing it only after true stream silence (idle_timeout_s) or max_timeout_s."""
     proc = subprocess.Popen(
@@ -50,19 +132,56 @@ def _run_streaming_with_idle_timeout(
     sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    stdout_line_buf = b""
     started = time.monotonic()
     last_activity = started
+    pause_sent_at: float | None = None
+    term_sent = False
+
+    def _dispatch_stdout_lines(data: bytes, *, flush: bool = False) -> None:
+        nonlocal stdout_line_buf
+        if on_stdout_line is None:
+            return
+        stdout_line_buf += data
+        while b"\n" in stdout_line_buf:
+            raw_line, stdout_line_buf = stdout_line_buf.split(b"\n", 1)
+            on_stdout_line(raw_line.decode("utf-8", errors="replace"))
+        if flush and stdout_line_buf:
+            tail = stdout_line_buf
+            stdout_line_buf = b""
+            on_stdout_line(tail.decode("utf-8", errors="replace"))
 
     try:
         while sel.get_map():
             now = time.monotonic()
+            if should_pause is not None and pause_sent_at is None and should_pause():
+                pause_sent_at = now
+                try:
+                    proc.send_signal(signal.SIGINT)
+                except OSError:
+                    pass
+            elif pause_sent_at is not None:
+                elapsed_pause = now - pause_sent_at
+                if elapsed_pause > pause_grace_s and not term_sent:
+                    term_sent = True
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                elif elapsed_pause > pause_grace_s + 5.0:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
             idle_rem = idle_timeout_s - (now - last_activity)
             max_rem = max_timeout_s - (now - started)
-            if idle_rem <= 0 or max_rem <= 0:
+            if pause_sent_at is None and (idle_rem <= 0 or max_rem <= 0):
                 proc.kill()
                 proc.wait(timeout=5)
                 raise subprocess.TimeoutExpired(cmd, idle_timeout_s if idle_rem <= 0 else max_timeout_s)
-            wait_s = min(0.5, idle_rem, max_rem)
+            poll_cap = 0.25 if should_pause is not None else 0.5
+            wait_s = min(poll_cap, max(0.05, idle_rem), max(0.05, max_rem))
             events = sel.select(timeout=wait_s)
             if not events:
                 if proc.poll() is not None:
@@ -70,6 +189,8 @@ def _run_streaming_with_idle_timeout(
                         chunk = os.read(key.fd, 65536)
                         if chunk:
                             (out_chunks if key.data == "stdout" else err_chunks).append(chunk)
+                            if key.data == "stdout":
+                                _dispatch_stdout_lines(chunk)
                         sel.unregister(key.fileobj)
                     break
                 continue
@@ -80,7 +201,18 @@ def _run_streaming_with_idle_timeout(
                     continue
                 last_activity = time.monotonic()
                 (out_chunks if key.data == "stdout" else err_chunks).append(chunk)
+                if key.data == "stdout":
+                    _dispatch_stdout_lines(chunk)
+        _dispatch_stdout_lines(b"", flush=True)
         rc = proc.wait(timeout=15)
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
     finally:
         sel.close()
         try:
@@ -101,6 +233,25 @@ class RejectedReply(ValueError):
     def __init__(self, metadata: dict[str, Any], message: str = "unusable model result"):
         super().__init__(message)
         self.metadata = metadata
+
+
+class SessionPausedInterrupt(Exception):
+    """Raised when an operator pauses an in-flight agentic turn without terminating the session."""
+
+    def __init__(
+        self,
+        *,
+        conversation_id: str,
+        metadata: dict[str, Any],
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        message: str = "session paused by operator",
+    ):
+        super().__init__(message)
+        self.conversation_id = conversation_id
+        self.metadata = metadata
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 @dataclass(frozen=True)
@@ -559,6 +710,66 @@ class AgyProvider:
     def _check_readonly_command(cls, cmd_line: str) -> str | None:
         return None if cls._is_safe_readonly_command(cmd_line) else "disallowed shell command"
 
+    def _validate_step_update(self, step: dict[str, Any], allowed_mcp_set: set[str]) -> None:
+        stype = step.get("step_type")
+        if stype == "subagent":
+            if not self.agentic_mode:
+                raise RejectedReply(
+                    {"provider": self.name, "model_requested": self.model},
+                    "disallowed subagent event from agy",
+                )
+            return
+        if stype != "tool":
+            return
+        step_state = step.get("state")
+        if not self.agentic_mode:
+            if step_state in (None, "DONE"):
+                raise RejectedReply(
+                    {"provider": self.name, "model_requested": self.model},
+                    "disallowed tool event from agy",
+                )
+            return
+        tname = str(step.get("tool_name") or "")
+        if step_state in (None, "DONE"):
+            if tname in self.DISALLOWED_AGENTIC_TOOLS or tname.startswith("browser"):
+                raise RejectedReply(
+                    {"provider": self.name, "model_requested": self.model, "tool": tname},
+                    f"disallowed agentic tool from agy: {tname}",
+                )
+            if self.agentic_mode == "review" and tname in self.WRITE_TOOLS:
+                raise RejectedReply(
+                    {"provider": self.name, "model_requested": self.model, "tool": tname},
+                    f"disallowed write tool during review: {tname}",
+                )
+        if tname == "run_command" and step_state in (None, "DONE"):
+            tinfo = step.get("tool_info") or {}
+            tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
+            cmd_str = str(tparams.get("CommandLine") or "") if isinstance(tparams, dict) else ""
+            if cmd_str:
+                block_reason = self._check_readonly_command(cmd_str)
+                if block_reason is not None:
+                    raise RejectedReply(
+                        {
+                            "provider": self.name,
+                            "model_requested": self.model,
+                            "tool": tname,
+                            "cmd": cmd_str[:120],
+                            "policy_reason": block_reason,
+                        },
+                        f"disallowed shell command from agy: {cmd_str[:120]} ({block_reason})",
+                    )
+        if tname == "call_mcp_tool":
+            tinfo = step.get("tool_info") or {}
+            tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
+            if isinstance(tparams, dict):
+                srv = str(tparams.get("ServerName") or "")
+                mtool = str(tparams.get("ToolName") or "")
+                if srv and mtool and f"{srv}/{mtool}" not in allowed_mcp_set:
+                    raise RejectedReply(
+                        {"provider": self.name, "model_requested": self.model, "mcp": f"{srv}/{mtool}"},
+                        f"disallowed MCP tool from agy: {srv}/{mtool}",
+                    )
+
     def __init__(
         self,
         model: str = "gemini-4-neon-high",
@@ -568,6 +779,8 @@ class AgyProvider:
         workspace_dir: str = "",
         allowed_mcp_tools: tuple[str, ...] = (),
         timeout_s: int = 180,
+        session_ctl_dir: str = "",
+        resume_conversation_id: str = "",
         run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ):
         self.model = model
@@ -576,6 +789,8 @@ class AgyProvider:
         self.workspace_dir = workspace_dir
         self.allowed_mcp_tools = tuple(allowed_mcp_tools)
         self.timeout_s = timeout_s
+        self.session_ctl_dir = session_ctl_dir
+        self.resume_conversation_id = resume_conversation_id
         self._run_cmd = run_cmd or subprocess.run
 
     def structured(self, prompt: str, schema: dict[str, Any]) -> ProviderResult:
@@ -686,13 +901,17 @@ class AgyProvider:
                 "agy",
                 "--no-server",
                 "--disable-slash-commands",
+            ]
+            if self.resume_conversation_id:
+                cmd.extend(["--resume", self.resume_conversation_id])
+            cmd.extend([
                 "--input-format",
                 "stream-json",
                 "--output-format",
                 "stream-json",
                 "--model",
                 self.model,
-            ]
+            ])
             if self.effort and "orchestrator" not in self.model.lower():
                 cmd.extend(["--effort", self.effort])
             effective_prompt = prompt
@@ -718,6 +937,104 @@ class AgyProvider:
                 + "\n"
             )
             start = time.monotonic()
+            allowed_mcp_set = set(self.allowed_mcp_tools)
+            ctl_dir = Path(self.session_ctl_dir) if self.session_ctl_dir else None
+            pause_flag = (ctl_dir / "pause") if ctl_dir is not None else None
+            ev_writer = _SessionEventWriter(ctl_dir)
+            live_conv_id = self.resume_conversation_id
+            pause_triggered = False
+            step_text_buf: dict[int, str] = {}
+            step_last_flush: dict[int, float] = {}
+
+            def _should_pause() -> bool:
+                nonlocal pause_triggered
+                if pause_flag is not None and pause_flag.exists():
+                    pause_triggered = True
+                    return True
+                return False
+
+            def _summarize_tool_params(tname: str, step: dict[str, Any]) -> str:
+                tinfo = step.get("tool_info") or {}
+                params = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
+                if not isinstance(params, dict):
+                    return ""
+                if tname == "run_command":
+                    return str(params.get("CommandLine") or "")[:240]
+                for key in ("Path", "path", "FilePath", "TargetFile", "Query", "Pattern", "ToolName"):
+                    val = params.get(key)
+                    if val:
+                        return str(val)[:240]
+                return ""
+
+            def _flush_step_text(sidx: int, *, final: bool = False) -> None:
+                txt = step_text_buf.get(sidx, "").strip()
+                if not txt:
+                    return
+                ev_writer.append(
+                    "agent_message" if final else "agent_progress",
+                    step_index=sidx,
+                    text=txt,
+                )
+                step_last_flush[sidx] = time.monotonic()
+                if final:
+                    step_text_buf.pop(sidx, None)
+                    step_last_flush.pop(sidx, None)
+
+            def _validate_live_line(raw_line: str) -> None:
+                nonlocal live_conv_id
+                line = raw_line.strip()
+                if not line:
+                    return
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    return
+                if not isinstance(ev, dict):
+                    return
+                etype = ev.get("event")
+                if etype == "init":
+                    cid = str(ev.get("conversation_id") or "").strip()
+                    if cid:
+                        live_conv_id = cid
+                        _write_session_meta(ctl_dir, {"conversation_id": cid, "model": self.model, "status": "running"})
+                        ev_writer.append("init", conversation_id=cid, model=self.model)
+                    return
+                if etype == "step_update":
+                    step = ev.get("step_update") or {}
+                    if not isinstance(step, dict):
+                        return
+                    cid = str(step.get("conversation_id") or "").strip()
+                    if cid and cid != live_conv_id:
+                        live_conv_id = cid
+                        _write_session_meta(ctl_dir, {"conversation_id": cid, "model": self.model})
+                    self._validate_step_update(step, allowed_mcp_set)
+                    if ctl_dir is None:
+                        return
+                    stype = str(step.get("step_type") or "")
+                    sstate = str(step.get("state") or "")
+                    sidx = int(step.get("step_index") or 0)
+                    if stype == "tool":
+                        tname = str(step.get("tool_name") or "")
+                        if tname and sstate in ("ACTIVE", "DONE"):
+                            ev_writer.append(
+                                "tool_start" if sstate == "ACTIVE" else "tool_done",
+                                step_index=sidx,
+                                tool_name=tname,
+                                detail=_summarize_tool_params(tname, step),
+                            )
+                    elif stype in ("agent_response", "assistant", "planner_response", "message"):
+                        delta = str(step.get("text_delta") or "")
+                        full_txt = str(step.get("response") or step.get("text") or step.get("content") or "")
+                        if delta:
+                            step_text_buf[sidx] = step_text_buf.get(sidx, "") + delta
+                        elif full_txt and not step_text_buf.get(sidx):
+                            step_text_buf[sidx] = full_txt
+                        if sstate == "DONE":
+                            _flush_step_text(sidx, final=True)
+                        elif step_text_buf.get(sidx):
+                            now_t = time.monotonic()
+                            if now_t - step_last_flush.get(sidx, 0.0) >= 1.2:
+                                _flush_step_text(sidx, final=False)
 
             def _exec_agy() -> subprocess.CompletedProcess[str]:
                 if self._run_cmd is subprocess.run:
@@ -728,8 +1045,10 @@ class AgyProvider:
                         stdin_data=stdin_payload,
                         idle_timeout_s=float(self.timeout_s),
                         max_timeout_s=3600.0,
+                        on_stdout_line=_validate_live_line,
+                        should_pause=_should_pause if pause_flag is not None else None,
                     )
-                return self._run_cmd(
+                res_proc = self._run_cmd(
                     cmd,
                     cwd=work_cwd,
                     env=env,
@@ -738,26 +1057,30 @@ class AgyProvider:
                     capture_output=True,
                     text=True,
                 )
+                for ln in (res_proc.stdout or "").splitlines():
+                    _validate_live_line(ln)
+                if pause_flag is not None and pause_flag.exists():
+                    _should_pause()
+                return res_proc
 
             try:
                 proc = _exec_agy()
             except subprocess.TimeoutExpired as exc:
                 raise OSError(f"agy idle-timed out after {self.timeout_s}s without stream activity") from exc
-            if proc.returncode and "authentication failed or timed out" in (proc.stderr or "").lower():
+            if proc.returncode and not pause_triggered and "authentication failed or timed out" in (proc.stderr or "").lower():
                 time.sleep(2)
                 try:
                     proc = _exec_agy()
                 except subprocess.TimeoutExpired as exc:
                     raise OSError(f"agy idle-timed out after {self.timeout_s}s without stream activity (retry)") from exc
-            if proc.returncode:
-                err_tail = (proc.stderr or "").strip()[-400:]
-                raise OSError(f"agy exited with status {proc.returncode}: {err_tail}")
+
+            for rem_idx in list(step_text_buf.keys()):
+                _flush_step_text(rem_idx, final=True)
 
             result_payload: dict[str, Any] | None = None
             usage: dict[str, Any] = {}
             tools_used: list[str] = []
             last_text_step = ""
-            allowed_mcp_set = set(self.allowed_mcp_tools)
             for raw_line in proc.stdout.splitlines():
                 line = raw_line.strip()
                 if not line:
@@ -768,19 +1091,17 @@ class AgyProvider:
                     continue
                 if not isinstance(ev, dict):
                     continue
-                if ev.get("event") == "step_update":
+                if ev.get("event") == "init":
+                    cid = str(ev.get("conversation_id") or "").strip()
+                    if cid:
+                        live_conv_id = cid
+                elif ev.get("event") == "step_update":
                     step = ev.get("step_update") or {}
                     if not isinstance(step, dict):
                         continue
+                    self._validate_step_update(step, allowed_mcp_set)
                     stype = step.get("step_type")
-                    if stype == "subagent":
-                        if not self.agentic_mode:
-                            raise RejectedReply(
-                                {"provider": self.name, "model_requested": self.model},
-                                "disallowed subagent event from agy",
-                            )
-                        continue
-                    if stype in ("assistant", "planner_response", "message"):
+                    if stype in ("agent_response", "assistant", "planner_response", "message"):
                         cand_txt = str(step.get("response") or step.get("text") or step.get("content") or "").strip()
                         if not cand_txt:
                             for subkey in ("planner_response", "assistant", "message"):
@@ -791,66 +1112,19 @@ class AgyProvider:
                                         break
                         if cand_txt:
                             last_text_step = cand_txt
-                    if stype == "tool":
-                        if not self.agentic_mode:
-                            if step.get("state") in (None, "DONE"):
-                                raise RejectedReply(
-                                    {"provider": self.name, "model_requested": self.model},
-                                    "disallowed tool event from agy",
-                                )
-                            continue
+                    if stype == "tool" and step.get("state") == "DONE":
                         tname = str(step.get("tool_name") or "")
-                        step_state = step.get("state")
-                        if step_state in (None, "DONE"):
-                            if tname in self.DISALLOWED_AGENTIC_TOOLS or tname.startswith("browser"):
-                                raise RejectedReply(
-                                    {"provider": self.name, "model_requested": self.model, "tool": tname},
-                                    f"disallowed agentic tool from agy: {tname}",
-                                )
-                            if self.agentic_mode == "review" and tname in self.WRITE_TOOLS:
-                                raise RejectedReply(
-                                    {"provider": self.name, "model_requested": self.model, "tool": tname},
-                                    f"disallowed write tool during review: {tname}",
-                                )
-                        if tname == "run_command" and step_state in (None, "DONE"):
-                            tinfo = step.get("tool_info") or {}
-                            tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
-                            cmd_str = str(tparams.get("CommandLine") or "") if isinstance(tparams, dict) else ""
-                            if cmd_str:
-                                block_reason = self._check_readonly_command(cmd_str)
-                                if block_reason is not None:
-                                    raise RejectedReply(
-                                        {
-                                            "provider": self.name,
-                                            "model_requested": self.model,
-                                            "tool": tname,
-                                            "cmd": cmd_str[:120],
-                                            "policy_reason": block_reason,
-                                        },
-                                        f"disallowed shell command from agy: {cmd_str[:120]} ({block_reason})",
-                                    )
-                        if tname == "call_mcp_tool":
-                            tinfo = step.get("tool_info") or {}
-                            tparams = tinfo.get("parameters") if isinstance(tinfo, dict) else {}
-                            if isinstance(tparams, dict):
-                                srv = str(tparams.get("ServerName") or "")
-                                mtool = str(tparams.get("ToolName") or "")
-                                if srv and mtool and f"{srv}/{mtool}" not in allowed_mcp_set:
-                                    raise RejectedReply(
-                                        {"provider": self.name, "model_requested": self.model, "mcp": f"{srv}/{mtool}"},
-                                        f"disallowed MCP tool from agy: {srv}/{mtool}",
-                                    )
-                        if step.get("state") == "DONE" and tname:
+                        if tname:
                             tools_used.append(tname)
                 elif ev.get("event") == "result":
                     res_obj = ev.get("result")
                     if isinstance(res_obj, dict):
                         result_payload = res_obj
+                        cid = str(res_obj.get("conversation_id") or "").strip()
+                        if cid:
+                            live_conv_id = cid
                         raw_usage = res_obj.get("usage")
                         usage = raw_usage if isinstance(raw_usage, dict) else {}
-
-            if result_payload is None or result_payload.get("status") != "SUCCESS":
-                raise OSError("unconfirmed agy result")
 
             in_tok = int(usage.get("input_tokens", 0))
             out_tok = int(usage.get("output_tokens", 0))
@@ -859,13 +1133,40 @@ class AgyProvider:
                 "model_requested": self.model,
                 "effort_requested": self.effort,
                 "agentic_mode": self.agentic_mode,
+                "conversation_id": live_conv_id,
                 "tools_used": tools_used[:50],
                 "duration_ms": round((time.monotonic() - start) * 1000),
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
             }
+
+            interrupted_reason = str((result_payload or {}).get("finished_reason") or "").lower()
+            if pause_triggered or (pause_flag is not None and pause_flag.exists()) or interrupted_reason == "interrupted":
+                if pause_flag is not None:
+                    try:
+                        pause_flag.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                _write_session_meta(ctl_dir, {"conversation_id": live_conv_id, "status": "paused"})
+                ev_writer.append("paused", conversation_id=live_conv_id, reason="operator_pause")
+                raise SessionPausedInterrupt(
+                    conversation_id=live_conv_id,
+                    metadata=stats,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                )
+
+            if proc.returncode:
+                err_tail = (proc.stderr or "").strip()[-400:]
+                raise OSError(f"agy exited with status {proc.returncode}: {err_tail}")
+
+            if result_payload is None or result_payload.get("status") != "SUCCESS":
+                raise OSError("unconfirmed agy result")
+
             if not schema:
                 resp_text = str(result_payload.get("response") or "").strip() or last_text_step
+                if resp_text and ctl_dir is not None:
+                    ev_writer.append("turn_done", conversation_id=live_conv_id, text=resp_text)
                 return ProviderResult(reply={"text": resp_text}, metadata=stats, input_tokens=in_tok, output_tokens=out_tok)
             try:
                 raw_reply = result_payload.get("structured_output")

@@ -198,6 +198,13 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/v1/runs/{run_id}": {"get": {"summary": "Get run details and events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}/diff": {"get": {"summary": "Get unified multi-repo diff", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}/merge": {"post": {"summary": "Preflight or operator-confirmed merge of PRs in merge_order", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runs/{run_id}/session": {"get": {"summary": "Get live executor session state and recent redacted events", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runs/{run_id}/session/events": {"get": {"summary": "Tail redacted live executor session events after sequence number", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runs/{run_id}/session/pause": {"post": {"summary": "Pause active executor turn without terminating the session", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runs/{run_id}/session/message": {"post": {"summary": "Send an interactive message to a paused executor session", "responses": {"202": {"description": "Accepted"}}}},
+            "/api/v1/runs/{run_id}/session/resume": {"post": {"summary": "Resume a paused session back into autonomous workflow (continue or verify_now)", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runs/{run_id}/session/close": {"post": {"summary": "Close a paused session and clean up runtime directories", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runs/{run_id}/session/attach-command": {"post": {"summary": "Build isolated container command for interactive agy TUI attach", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals": {"get": {"summary": "List approvals", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals/{approval_id}/approve": {"post": {"summary": "Approve pending step (supports optional project_id override for intake_routing)", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/approvals/{approval_id}/reject": {"post": {"summary": "Reject pending step", "responses": {"200": {"description": "OK"}}}},
@@ -606,6 +613,20 @@ class ControlHttpServer:
                                 )
                             },
                         )
+                    elif path.startswith("/api/v1/runs/") and path.endswith("/session/events"):
+                        run_id = urllib.parse.unquote(path[len("/api/v1/runs/") : -len("/session/events")])
+                        self._send_json(
+                            200,
+                            outer.service.list_live_session_events(
+                                auth,
+                                run_id,
+                                after_seq=int(qs.get("after_seq", ["0"])[0]),
+                                limit=int(qs.get("limit", ["200"])[0]),
+                            ),
+                        )
+                    elif path.startswith("/api/v1/runs/") and path.endswith("/session"):
+                        run_id = urllib.parse.unquote(path[len("/api/v1/runs/") : -len("/session")])
+                        self._send_json(200, outer.service.get_live_session(auth, run_id))
                     elif path.startswith("/api/v1/runs/") and path.endswith("/diff"):
                         run_id = path[len("/api/v1/runs/") : -len("/diff")]
                         self._send_json(200, outer.service.get_run_diff(auth, run_id))
@@ -1037,6 +1058,42 @@ class ControlHttpServer:
                             task_type=str(body.get("task_type", "")),
                             idempotency_key=idem,
                         )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/runs/") and path.endswith("/session/pause"):
+                        run_id = urllib.parse.unquote(path[len("/api/v1/runs/") : -len("/session/pause")])
+                        res = outer.service.pause_live_session(auth, run_id, idempotency_key=idem)
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/runs/") and path.endswith("/session/message"):
+                        run_id = urllib.parse.unquote(path[len("/api/v1/runs/") : -len("/session/message")])
+                        res = outer.service.send_live_session_message(
+                            auth,
+                            run_id,
+                            text=str(body.get("text", "")),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(202, res)
+                    elif path.startswith("/api/v1/runs/") and path.endswith("/session/resume"):
+                        run_id = urllib.parse.unquote(path[len("/api/v1/runs/") : -len("/session/resume")])
+                        res = outer.service.resume_live_session(
+                            auth,
+                            run_id,
+                            mode=str(body.get("mode", "continue")),
+                            prompt=str(body.get("prompt", "")),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/runs/") and path.endswith("/session/close"):
+                        run_id = urllib.parse.unquote(path[len("/api/v1/runs/") : -len("/session/close")])
+                        res = outer.service.close_live_session(
+                            auth,
+                            run_id,
+                            requeue=bool(body.get("requeue", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/runs/") and path.endswith("/session/attach-command"):
+                        run_id = urllib.parse.unquote(path[len("/api/v1/runs/") : -len("/session/attach-command")])
+                        res = outer.service.get_live_session_attach_command(auth, run_id)
                         self._send_json(200, res)
                     elif path.startswith("/api/v1/runs/") and path.endswith("/merge"):
                         run_id = path[len("/api/v1/runs/") : -len("/merge")]

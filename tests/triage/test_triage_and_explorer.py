@@ -8,7 +8,7 @@ from autofixer.llm.providers import FakeProvider
 from autofixer.llm.router import ModelCatalog, ModelRouter, TierSpec
 from autofixer.messengers.channels import ChannelMatcher, ChatChannelRule
 from autofixer.triage.classifier import TaskClassifier
-from autofixer.triage.formalizer import TicketFormalizer
+from autofixer.workflows.stages import merge_triage_description, parse_ticket_triage
 from autofixer.vcs.workspace import git_run
 
 
@@ -68,7 +68,7 @@ class TestTriageAndFormalizer(unittest.TestCase):
         self.assertTrue(dec_skip.skip)
         self.assertEqual(dec_skip.project_id, "")
 
-    def test_formalizer_and_llm_channel_filter(self):
+    def test_triage_parsing_preserves_original_and_llm_channel_filter(self):
         policy = ModelPolicy(worker="worker", reviewer="rev", fast="fast")
         p_auth = ProjectProfile(
             id="auth",
@@ -77,10 +77,29 @@ class TestTriageAndFormalizer(unittest.TestCase):
             models=policy,
         )
 
+        parsed = parse_ticket_triage(
+            "TICKET_TITLE: Кнопка экспорта не работает\n"
+            "TICKET_TYPE: Feature\n"
+            "TICKET_LABELS: vk, js\n"
+            "TICKET_PRIORITY: High\n"
+            "TICKET_ACTION: defer\n"
+            "TICKET_SUMMARY: Нужен новый экспорт в XLSX.\n"
+            "Дополнительная заметка."
+        )
+        self.assertEqual(parsed["title"], "Кнопка экспорта не работает")
+        self.assertEqual(parsed["type"], "Feature")
+        self.assertEqual(parsed["labels"], ("vk", "js"))
+        self.assertEqual(parsed["priority"], "High")
+        self.assertEqual(parsed["action"], "defer")
+        merged = merge_triage_description("Сырое сообщение пользователя #123", parsed["summary"])
+        self.assertIn("Нужен новый экспорт в XLSX.", merged)
+        self.assertIn("Сырое сообщение пользователя #123", merged)
+        merged_again = merge_triage_description(merged, "Обновлённое резюме")
+        self.assertIn("Обновлённое резюме", merged_again)
+        self.assertEqual(merged_again.count("Сырое сообщение пользователя #123"), 1)
+
         def factory(tier: TierSpec):
             def handle(prompt: str, schema: dict):
-                if "TITLE:" in prompt:
-                    return {"text": "TITLE: Feature X\nTYPE: feature\n---\nAdd X cleanly"}
                 if "спасибо" in prompt:
                     return {"text": "relevant: no\nconfidence: 0.95\nreason: chatter"}
                 return {"text": "relevant: yes\nconfidence: 0.88\nreason: real bug"}
@@ -88,10 +107,6 @@ class TestTriageAndFormalizer(unittest.TestCase):
             return FakeProvider(handle, model=tier.model)
 
         router = ModelRouter(self._catalog(), factory)
-        draft = TicketFormalizer(router).from_message(p_auth, "Please add X", run_id="r-form")
-        self.assertEqual(draft.title, "Feature X")
-        self.assertEqual(draft.description, "Add X cleanly")
-
         rule = ChatChannelRule(
             id="ch1",
             chat_id="-100",

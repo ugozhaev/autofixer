@@ -2,8 +2,10 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import inspect
+import json
 import os
 from pathlib import Path
+import threading
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
@@ -12,13 +14,16 @@ from ..core.models import BudgetPolicy, ProjectProfile, Task
 from ..core.receipts import ReceiptStore
 from ..core.security import contains_secrets, redact_text
 from ..core.summary import format_approval_summary, format_run_summary
+from ..llm.executor import AgenticContext, AuthorExecutor, ContainerLLMProvider, SessionPausedError
+from ..llm.providers import RejectedReply
 from ..observability.journal import EventJournal
-from ..observability.store import TERMINAL_BOARD_STATUSES, StateStore
+from ..observability.store import ACTIVE_LIVE_SESSION_STATUSES, TERMINAL_BOARD_STATUSES, StateStore
+from ..trackers.base import ConflictError
 from ..trackers.outbox import safe_post_comment, safe_transition
 from ..triage.classifier import TaskClassifier
-from ..triage.formalizer import TicketFormalizer
 from ..vcs.merge import execute_run_merge_chain, preflight_run_merge_chain
 from ..vcs.publish import check_merge_conflicts
+from ..workflows.stages import cleanup_session_runtime_dirs
 from .dialog_usage import collect_session_usage_delta, session_marker
 from .health import ServiceHealthMonitor
 
@@ -26,19 +31,32 @@ TokenScope = Literal["read", "intake", "control"]
 SCOPE_ORDER = {"read": 1, "intake": 2, "control": 3}
 PANEL_DIALOG_PROJECT_ID = "__panel__"
 
-_ACTIVE_STATUSES = {"running"}
-_ATTENTION_STATUSES = {"awaiting_approval", "published"}
+_ACTIVE_STATUSES = {"running", "in_progress", "in_review", "fixing"}
+_ATTENTION_STATUSES = {"awaiting_approval", "published", "ready_to_merge"}
 _PROBLEM_STATUSES = {
     "failed",
     "rejected",
     "needs_info",
     "needs_human",
+    "needs_attention",
     "budget_exhausted",
     "paused",
     "error",
     "timed_out",
 }
-_DONE_STATUSES = {"merged", "already_done", "obsolete", "skipped_type"}
+_DONE_STATUSES = {"merged", "already_done", "obsolete", "skipped_type", "done"}
+
+_PIPELINE_STATUS_KEYS = (
+    "unlabeled",
+    "deferred",
+    "ready",
+    "in_progress",
+    "in_review",
+    "fixing",
+    "ready_to_merge",
+    "done",
+    "needs_attention",
+)
 
 
 def _format_blocker_badge(reason: str, label: str) -> str:
@@ -66,20 +84,34 @@ def _format_blocker_label(blocker_key: str) -> str:
     return raw
 
 
-def canonical_task_status(status: str, *, has_pending_approval: bool = False) -> str:
-    """Collapse internal run/board statuses into 5 canonical states: queued, running, review, done, failed."""
+def canonical_task_status(
+    status: str,
+    *,
+    board_status: str = "",
+    has_pending_approval: bool = False,
+) -> str:
+    """Map internal run/board statuses 1-to-1 into the 9 canonical pipeline states."""
     if has_pending_approval:
-        return "review"
+        return "ready_to_merge"
     s = str(status or "").strip().lower()
-    if s in ("running", "pr_conflict"):
-        return "running"
-    if s in ("queued", "approved", "held", "paused"):
-        return "queued"
-    if s in ("published", "awaiting_approval", "in_review"):
-        return "review"
-    if s in ("merged", "already_done", "obsolete", "skipped_type", "closed_externally", "completed", "report_ready"):
+    bs = str(board_status or "").strip().lower()
+    if s in ("published", "ready_to_merge", "awaiting_approval") or bs == "на мердже":
+        return "ready_to_merge"
+    if s == "in_review" or bs == "на ревью":
+        return "in_review"
+    if s in ("fixing", "pr_conflict") or bs == "на исправлении":
+        return "fixing"
+    if s in ("running", "in_progress") or bs == "в работе":
+        return "in_progress"
+    if s in ("deferred", "feature") or bs == "отложено":
+        return "deferred"
+    if s in ("ready", "bug") or bs == "в очереди":
+        return "ready"
+    if s in ("merged", "already_done", "obsolete", "skipped_type", "closed_externally", "completed", "report_ready", "done") or bs in ("готово", "done"):
         return "done"
-    return "failed"
+    if s in ("unlabeled", "queued", "approved", "held", "paused") or bs in ("не размечено", "to do"):
+        return "unlabeled"
+    return "needs_attention"
 
 
 def classify_status_group(status: str, *, has_pending_approval: bool = False) -> str:
@@ -144,6 +176,7 @@ class ControlService:
         router: Any | None = None,
         runtime_deploy_handler: Callable[[bool, str], dict[str, Any]] | None = None,
         runtime_deploy_status_handler: Callable[[], dict[str, Any]] | None = None,
+        session_turn_runner: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -164,6 +197,7 @@ class ControlService:
         self.router = router
         self.runtime_deploy_handler = runtime_deploy_handler
         self.runtime_deploy_status_handler = runtime_deploy_status_handler
+        self.session_turn_runner = session_turn_runner
 
     @staticmethod
     def _require_scope(auth: AuthContext, required: TokenScope) -> None:
@@ -252,11 +286,15 @@ class ControlService:
         review_col = prof.tracker.review.strip().lower() if prof else ""
         done_col = prof.tracker.done.strip().lower() if (prof and prof.tracker.done) else ""
 
-        if st == "running":
-            return "running", "active"
-        if bs and (bs in TERMINAL_BOARD_STATUSES or (done_col and bs == done_col)):
-            return (st if st in ("merged", "already_done", "obsolete") else "closed_externally"), "done"
-        if st in ("merged", "already_done", "obsolete", "skipped_type"):
+        if st in ("running", "in_progress"):
+            return "in_progress", "active"
+        if st == "in_review":
+            return "in_review", "active"
+        if st == "fixing":
+            return "fixing", "active"
+        if bs and (bs in TERMINAL_BOARD_STATUSES or bs == "готово" or (done_col and bs == done_col)):
+            return (st if st in ("merged", "already_done", "obsolete", "done") else "closed_externally"), "done"
+        if st in ("merged", "already_done", "obsolete", "skipped_type", "done"):
             return st, "done"
         if waiting_blockers:
             return "blocked", "problem"
@@ -265,23 +303,31 @@ class ControlService:
         if has_pending_approval or st == "awaiting_approval":
             return "awaiting_approval", "attention"
         if st == "pr_conflict":
-            return "pr_conflict", "queued"
-        if st == "published":
+            return "fixing", "queued"
+        if st in ("published", "ready_to_merge") or bs == "на мердже":
             return "published", "attention"
+        if st in ("deferred", "feature") or bs == "отложено":
+            return "deferred", "queued"
+        if bs == "на ревью":
+            return "in_review", "active"
+        if bs == "на исправлении":
+            return "fixing", "active"
         if review_col and bs == review_col:
-            return "in_review", "attention"
+            return "published", "attention"
         if st == "budget_exhausted":
             has_headroom = self.budgets.has_daily_headroom(project_id, prof.budgets) if prof else True
             if not has_headroom:
                 return "budget_exhausted", "problem"
-            if not bs or not todo_col or bs == todo_col:
-                return "queued", "queued"
+            if not bs or not todo_col or bs in (todo_col, "не размечено", "в очереди"):
+                return ("ready" if bs == "в очереди" else "queued"), "queued"
             return "budget_exhausted", "problem"
-        if todo_col and bs == todo_col:
+        if bs == "в очереди":
+            return "ready", "queued"
+        if bs == "не размечено" or (todo_col and bs == todo_col):
             return "queued", "queued"
         if st == "approved":
             return "queued", "queued"
-        return (st or "failed"), "problem"
+        return (st or "needs_attention"), "problem"
 
     def _board_stale_days(self, board_id: str) -> int:
         matching = [p.backlog.stale_after_days for p in self.profiles.values() if p.tracker.board_id == board_id]
@@ -739,7 +785,7 @@ class ControlService:
                 held=is_held,
                 waiting_blockers=[b["label"] for b in blockers],
             )
-            if eff_status in ("queued", "pr_conflict") and bid:
+            if eff_status in ("queued", "ready", "pr_conflict", "fixing") and bid:
                 extra_queued_by_board.setdefault(bid, []).append(tk)
             dlg_tok, dlg_cost = dlg_usage.get((pid, tk), (0, 0.0))
             prof_obj = self.profiles.get(pid)
@@ -759,7 +805,11 @@ class ControlService:
                     "status": st,
                     "last_run_status": st,
                     "effective_status": eff_status,
-                    "simple_status": canonical_task_status(eff_status, has_pending_approval=matched_ap is not None),
+                    "simple_status": canonical_task_status(
+                        eff_status,
+                        board_status=board_status,
+                        has_pending_approval=matched_ap is not None,
+                    ),
                     "board_status": board_status,
                     "board_synced_at": str(latest.get("board_synced_at") or ""),
                     "sprint_id": entry["sprint_id"],
@@ -785,6 +835,7 @@ class ControlService:
                     "queue_position": None,
                     "held": is_held,
                     "hold_reason": str(ctrl.get("reason") or ""),
+                    "live_session": self._active_live_session_for_task(pid, tk),
                 }
             )
 
@@ -800,7 +851,16 @@ class ControlService:
                 continue
             ctrl = all_controls.get((bid, tk)) or {}
             is_held = bool(ctrl.get("held"))
-            eff_status = "held" if is_held else "queued"
+            bs_low = board_status.strip().lower()
+            if is_held:
+                eff_status = "held"
+            elif bs_low == "в очереди":
+                eff_status = "ready"
+            elif bs_low == "отложено":
+                eff_status = "deferred"
+            else:
+                eff_status = "queued"
+            simple_st = canonical_task_status(eff_status, board_status=board_status)
             dlg_tok, dlg_cost = dlg_usage.get((owner_pid, tk), (0, 0.0))
             owner_prof = self.profiles.get(owner_pid)
             owner_tracker_type = owner_prof.tracker.type if owner_prof is not None else ""
@@ -816,10 +876,10 @@ class ControlService:
                     "task_version": 0,
                     "work_type": wtype,
                     "complexity": "",
-                    "status": "queued",
+                    "status": eff_status,
                     "last_run_status": "",
                     "effective_status": eff_status,
-                    "simple_status": "queued",
+                    "simple_status": simple_st,
                     "board_status": board_status,
                     "board_synced_at": str(bq.get("synced_at") or ""),
                     "sprint_id": str(bq.get("sprint_id") or ""),
@@ -845,13 +905,14 @@ class ControlService:
                     "queue_position": None,
                     "held": is_held,
                     "hold_reason": str(ctrl.get("reason") or ""),
+                    "live_session": self._active_live_session_for_task(owner_pid, tk),
                 }
             )
 
         board_pos_cache: dict[str, dict[str, int]] = {}
         queued_items: list[dict[str, Any]] = []
         for it in items:
-            if it["effective_status"] in ("queued", "pr_conflict") and it["board_id"]:
+            if it["effective_status"] in ("queued", "ready", "pr_conflict") and it["board_id"]:
                 bid = str(it["board_id"])
                 if bid not in board_pos_cache:
                     b_ctrl = {k: v for (b, k), v in all_controls.items() if b == bid}
@@ -921,24 +982,47 @@ class ControlService:
             visible_items.append(it)
         items = visible_items
 
-        status_counts = {"all": len(items), "active": 0, "queued": 0, "attention": 0, "problem": 0, "done": 0}
+        status_counts: dict[str, int] = {
+            "all": len(items),
+            "active": 0,
+            "queued": 0,
+            "attention": 0,
+            "problem": 0,
+            "done": 0,
+            "unlabeled": 0,
+            "deferred": 0,
+            "ready": 0,
+            "in_progress": 0,
+            "in_review": 0,
+            "fixing": 0,
+            "ready_to_merge": 0,
+            "needs_attention": 0,
+        }
         raw_status_counts: dict[str, int] = {}
         for it in items:
             grp = str(it["status_group"])
-            if grp in status_counts:
+            if grp in ("active", "queued", "attention", "problem", "done"):
                 status_counts[grp] += 1
+            simple = str(it.get("simple_status") or "")
+            if simple in status_counts and simple != "done":
+                status_counts[simple] += 1
             raw_st = str(it["effective_status"])
             raw_status_counts[raw_st] = raw_status_counts.get(raw_st, 0) + 1
 
         sg_norm = (status_group or "").strip().lower()
         st_norm = (status or "").strip().lower()
         if sg_norm and sg_norm != "all":
-            items = [it for it in items if it["status_group"] == sg_norm]
+            if sg_norm in _PIPELINE_STATUS_KEYS:
+                items = [it for it in items if str(it.get("simple_status") or "") == sg_norm]
+            else:
+                items = [it for it in items if it["status_group"] == sg_norm]
         if st_norm:
             items = [
                 it
                 for it in items
-                if str(it["effective_status"]).lower() == st_norm or str(it["status"]).lower() == st_norm
+                if str(it["effective_status"]).lower() == st_norm
+                or str(it["status"]).lower() == st_norm
+                or str(it.get("simple_status") or "").lower() == st_norm
             ]
 
         # Stable multi-key sorting
@@ -956,9 +1040,9 @@ class ControlService:
                 is_sr = 0 if (prof_it is not None and prof_it.mode == "self_repair") else 1
                 if it["pending_approval"] is not None or it["effective_status"] == "awaiting_approval":
                     return (0, is_sr, 0, 0)
-                if it["effective_status"] == "running":
+                if it["effective_status"] in ("running", "in_progress", "in_review", "fixing"):
                     return (1, is_sr, 0, 0)
-                if it["effective_status"] in ("published", "in_review"):
+                if it["effective_status"] in ("published", "ready_to_merge"):
                     return (2, is_sr, 0, 0)
                 if it["status_group"] == "queued":
                     if it["held"]:
@@ -1023,8 +1107,8 @@ class ControlService:
                     "complexity": "",
                     "status": "queued",
                     "last_run_status": "",
-                    "effective_status": "held" if is_held else "queued",
-                    "simple_status": "queued",
+                    "effective_status": "held" if is_held else ("ready" if str(bq.get("status") or "").strip().lower() == "в очереди" else "queued"),
+                    "simple_status": canonical_task_status("held" if is_held else "queued", board_status=str(bq.get("status") or "")),
                     "board_status": str(bq.get("status") or ""),
                     "board_synced_at": str(bq.get("synced_at") or ""),
                     "status_group": "queued",
@@ -1158,7 +1242,11 @@ class ControlService:
                 "status": str(latest.get("status") or ""),
                 "last_run_status": str(latest.get("status") or ""),
                 "effective_status": eff_status,
-                "simple_status": canonical_task_status(eff_status, has_pending_approval=bool(pending_ap)),
+                "simple_status": canonical_task_status(
+                    eff_status,
+                    board_status=board_status,
+                    has_pending_approval=bool(pending_ap),
+                ),
                 "board_status": board_status,
                 "board_synced_at": str(latest.get("board_synced_at") or ""),
                 "status_group": status_group,
@@ -1186,11 +1274,13 @@ class ControlService:
                 "queue_position": q_pos,
                 "held": is_held,
                 "hold_reason": str(ctrl.get("reason") or ""),
+                "live_session": self._active_live_session_for_task(project_id, task_key),
             },
             "latest_run": latest,
             "attempts": runs,
             "pending_approval": pending_ap,
             "quarantined": quarantined,
+            "live_session": self._active_live_session_for_task(project_id, task_key),
         }
 
     def unblock_task(
@@ -2232,26 +2322,14 @@ class ControlService:
         if dry_run:
             cls = self._analyze_intake(clean_text, project_id=pid, auto_intent=auto_intent)
             candidates = self._candidate_projects_list()
-            target_prof = self.profiles.get(cls["project_id"]) if cls["project_id"] else None
-            if target_prof is not None:
-                draft_obj = TicketFormalizer(router=self.router).from_message(
-                    target_prof, clean_text, run_id=str(uuid4())
-                )
-                draft_dict: dict[str, Any] = {
-                    "title": draft_obj.title,
-                    "description": draft_obj.description,
-                    "work_type": draft_obj.work_type,
-                    "labels": list(draft_obj.labels),
-                    "project_id": draft_obj.project_id,
-                }
-            else:
-                draft_dict = {
-                    "title": clean_text.splitlines()[0][:100],
-                    "description": clean_text,
-                    "work_type": cls["work_type"],
-                    "labels": list(labels),
-                    "project_id": cls["project_id"],
-                }
+            first_line = next((ln.strip() for ln in clean_text.splitlines() if ln.strip()), "")
+            draft_dict: dict[str, Any] = {
+                "title": (first_line[:140] or "Новое обращение"),
+                "description": clean_text,
+                "work_type": cls["work_type"],
+                "labels": list(labels),
+                "project_id": cls["project_id"],
+            }
             if cls["ambiguous"]:
                 pred_action = "needs_clarification"
             elif auto_intent and cls["intent"] == "idea":
@@ -3296,3 +3374,532 @@ class ControlService:
             }
 
         return self._run_idempotent(f"tracker_create:{project_id}", idempotency_key, _do)
+
+    # ------------------------------------------------------------------
+    # Interactive live worker sessions
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _read_session_meta(session_dir: str) -> dict[str, Any]:
+        if not session_dir:
+            return {}
+        meta_path = Path(session_dir) / "ctl" / "meta.json"
+        if not meta_path.is_file():
+            return {}
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _read_session_events_file(
+        session_dir: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 200,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if not session_dir:
+            return [], max(0, int(after_seq))
+        events_path = Path(session_dir) / "ctl" / "events.jsonl"
+        if not events_path.is_file():
+            return [], max(0, int(after_seq))
+        items: list[dict[str, Any]] = []
+        last_seq = max(0, int(after_seq))
+        cap = max(1, min(500, int(limit)))
+        try:
+            with events_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, raw in enumerate(fh, start=1):
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    seq = int(rec.get("seq") or idx)
+                    if seq > last_seq:
+                        last_seq = seq
+                    if seq <= after_seq:
+                        continue
+                    safe_rec: dict[str, Any] = {"seq": seq}
+                    for k, v in rec.items():
+                        if k == "seq":
+                            continue
+                        safe_rec[k] = redact_text(v)[:4000] if isinstance(v, str) else v
+                    items.append(safe_rec)
+        except OSError:
+            return [], last_seq
+        if len(items) > cap:
+            items = items[-cap:]
+        return items, last_seq
+
+    @staticmethod
+    def _append_session_ctl_event(session_dir: str, kind: str, **fields: Any) -> dict[str, Any]:
+        if not session_dir:
+            return {}
+        ctl_dir = Path(session_dir) / "ctl"
+        ctl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        events_path = ctl_dir / "events.jsonl"
+        seq = 0
+        if events_path.is_file():
+            try:
+                with events_path.open("r", encoding="utf-8", errors="replace") as fh:
+                    for raw in fh:
+                        if raw.strip():
+                            seq += 1
+            except OSError:
+                pass
+        seq += 1
+        rec: dict[str, Any] = {
+            "seq": seq,
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "kind": kind,
+        }
+        for k, v in fields.items():
+            if v is None:
+                continue
+            rec[k] = redact_text(v)[:4000] if isinstance(v, str) else v
+        with events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
+
+    def _compact_live_session(self, sess: dict[str, Any] | None) -> dict[str, Any] | None:
+        if sess is None:
+            return None
+        sdir = str(sess.get("session_dir") or "")
+        conv_id = str(sess.get("conversation_id") or "").strip()
+        if not conv_id and sdir:
+            meta = self._read_session_meta(sdir)
+            conv_id = str(meta.get("conversation_id") or "").strip()
+        events_count = 0
+        if sdir:
+            ev_path = Path(sdir) / "ctl" / "events.jsonl"
+            if ev_path.is_file():
+                try:
+                    with ev_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        events_count = sum(1 for ln in fh if ln.strip())
+                except OSError:
+                    events_count = 0
+        return {
+            "run_id": str(sess["run_id"]),
+            "project_id": str(sess["project_id"]),
+            "task_key": str(sess["task_key"]),
+            "status": str(sess["status"]),
+            "provider": str(sess.get("provider") or ""),
+            "tier_name": str(sess.get("tier_name") or ""),
+            "model": str(sess.get("model") or ""),
+            "effort": str(sess.get("effort") or ""),
+            "stage": str(sess.get("stage") or ""),
+            "attempt": int(sess.get("attempt") or 1),
+            "conversation_id": conv_id,
+            "interactive_supported": bool(sess.get("interactive_supported")),
+            "resume_mode": str(sess.get("resume_mode") or ""),
+            "last_error": str(sess.get("last_error") or ""),
+            "events_count": events_count,
+            "created_at": str(sess.get("created_at") or ""),
+            "updated_at": str(sess.get("updated_at") or ""),
+        }
+
+    def _active_live_session_for_task(self, project_id: str, task_key: str) -> dict[str, Any] | None:
+        if not hasattr(self.store, "get_latest_live_session_for_task"):
+            return None
+        sess = self.store.get_latest_live_session_for_task(project_id, task_key)
+        if sess is None or str(sess.get("status") or "") not in ACTIVE_LIVE_SESSION_STATUSES:
+            return None
+        return self._compact_live_session(sess)
+
+    def _require_live_session(self, run_id: str) -> dict[str, Any]:
+        sess = self.store.get_live_session(run_id)
+        if sess is None:
+            raise NotFoundError(f"live session not found for run: {run_id}")
+        return sess
+
+    def get_live_session(self, auth: AuthContext, run_id: str) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        sess = self._require_live_session(run_id)
+        events, last_seq = self._read_session_events_file(str(sess.get("session_dir") or ""), after_seq=0, limit=200)
+        return {
+            "session": self._compact_live_session(sess),
+            "events": events,
+            "last_seq": last_seq,
+        }
+
+    def list_live_session_events(
+        self,
+        auth: AuthContext,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "read")
+        sess = self._require_live_session(run_id)
+        events, last_seq = self._read_session_events_file(
+            str(sess.get("session_dir") or ""),
+            after_seq=after_seq,
+            limit=limit,
+        )
+        return {
+            "session": self._compact_live_session(sess),
+            "events": events,
+            "last_seq": last_seq,
+        }
+
+    def pause_live_session(
+        self,
+        auth: AuthContext,
+        run_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+
+        def _do() -> dict[str, Any]:
+            sess = self._require_live_session(run_id)
+            st = str(sess.get("status") or "")
+            if st == "paused":
+                return {"paused": True, "session": self._compact_live_session(sess)}
+            if not bool(sess.get("interactive_supported")):
+                raise ConflictError(
+                    f"live session pause is not supported for provider={sess.get('provider')!r}"
+                )
+            if st not in ("running", "chatting", "pausing"):
+                raise ConflictError(
+                    f"live session cannot be paused in status={st!r} (stage={sess.get('stage')!r})"
+                )
+            sdir = str(sess.get("session_dir") or "")
+            if not sdir:
+                raise ConflictError("live session directory missing")
+            ctl_dir = Path(sdir) / "ctl"
+            ctl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            pause_path = ctl_dir / "pause"
+            tmp_path = ctl_dir / f".pause.{os.getpid()}.tmp"
+            tmp_path.write_text(f"paused_by={auth.actor}\n", encoding="utf-8")
+            tmp_path.replace(pause_path)
+            updated = self.store.transition_live_session_status(
+                run_id,
+                expected_statuses=("running", "chatting", "pausing"),
+                new_status="pausing",
+            ) or self.store.get_live_session(run_id)
+            self.journal.emit(
+                str(uuid4()),
+                "session_pause",
+                "intent",
+                {"actor": auth.actor, "run_id": run_id},
+                project_id=str(sess["project_id"]),
+                run_id=run_id,
+                task_key=str(sess["task_key"]),
+            )
+            return {"paused": True, "session": self._compact_live_session(updated)}
+
+        return self._run_idempotent(f"session_pause:{run_id}", idempotency_key, _do)
+
+    def _resolve_session_tier(self, sess: dict[str, Any], prof: ProjectProfile | None):
+        if self.router is None:
+            raise ConflictError("LLM router is not configured on Control API server")
+        tier_name = str(sess.get("tier_name") or "").strip()
+        if tier_name and tier_name in self.router.catalog.tiers:
+            tier = self.router.catalog.tiers[tier_name]
+            if prof is not None:
+                return self.router._apply_policy_auth(tier, prof.models)
+            return tier
+        if prof is not None:
+            return self.router.select_worker_tier(prof.models, project_id=prof.id)
+        first = next(iter(self.router.catalog.tiers.values()))
+        return first
+
+    def send_live_session_message(
+        self,
+        auth: AuthContext,
+        run_id: str,
+        *,
+        text: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        raw_text = str(text or "").strip()
+        if not raw_text:
+            raise ValueError("message text cannot be empty")
+        if contains_secrets(raw_text):
+            raise ValueError("message rejected due to raw secrets or credentials")
+
+        def _do() -> dict[str, Any]:
+            sess = self._require_live_session(run_id)
+            if not bool(sess.get("interactive_supported")):
+                raise ConflictError("interactive messaging is not supported for this session provider")
+            sdir = str(sess.get("session_dir") or "")
+            conv_id = str(sess.get("conversation_id") or "").strip()
+            if not conv_id and sdir:
+                conv_id = str(self._read_session_meta(sdir).get("conversation_id") or "").strip()
+            if not conv_id:
+                raise ConflictError("session has no conversation_id yet")
+            if not sdir or not (Path(sdir) / "workspace").is_dir():
+                raise ConflictError("session workspace is no longer available")
+            if self.session_turn_runner is None and self.router is None:
+                raise ConflictError("LLM router is not configured on Control API server")
+
+            locked = self.store.transition_live_session_status(
+                run_id,
+                expected_statuses=("paused",),
+                new_status="chatting",
+                conversation_id=conv_id,
+                last_error="",
+            )
+            if locked is None:
+                cur = self.store.get_live_session(run_id)
+                cur_st = str(cur.get("status") if cur else "unknown")
+                raise ConflictError(f"session is busy or not paused (status={cur_st!r})")
+
+            try:
+                (Path(sdir) / "ctl" / "pause").unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._append_session_ctl_event(sdir, "operator_message", author=auth.actor, text=raw_text)
+            self.journal.emit(
+                str(uuid4()),
+                "session_message",
+                "intent",
+                {"actor": auth.actor, "run_id": run_id},
+                project_id=str(sess["project_id"]),
+                run_id=run_id,
+                task_key=str(sess["task_key"]),
+            )
+
+            def _run_turn() -> None:
+                prof = self.profiles.get(str(sess["project_id"]))
+                try:
+                    if self.session_turn_runner is not None:
+                        out = self.session_turn_runner(locked, raw_text)
+                        reply_txt = str((out or {}).get("text") or "").strip()
+                        new_cid = str((out or {}).get("conversation_id") or conv_id).strip()
+                        if reply_txt:
+                            self._append_session_ctl_event(sdir, "agent_message", text=reply_txt)
+                    else:
+                        tier = self._resolve_session_tier(locked, prof)
+                        bpol = prof.budgets if prof is not None else BudgetPolicy()
+                        mcp_servers = prof.mcp_servers if prof is not None else ()
+                        res, _cost = self.router.invoke(
+                            project_id=str(sess["project_id"]),
+                            run_id=run_id,
+                            tier=tier,
+                            budget_policy=bpol,
+                            prompt=raw_text,
+                            schema={},
+                            allow_project_paused=True,
+                            agentic=AgenticContext(
+                                workspace_dir=Path(sdir) / "workspace",
+                                mode="edit",
+                                mcp_servers=mcp_servers,
+                                timeout_s=900,
+                                session_dir=Path(sdir),
+                                resume_conversation_id=conv_id,
+                            ),
+                            stage="session_chat",
+                        )
+                        new_cid = str(res.metadata.get("conversation_id") or conv_id).strip()
+                    self.store.transition_live_session_status(
+                        run_id,
+                        expected_statuses=("chatting", "pausing"),
+                        new_status="paused",
+                        conversation_id=new_cid,
+                        last_error="",
+                    )
+                    self.journal.emit(
+                        str(uuid4()),
+                        "session_message",
+                        "confirmed",
+                        {"actor": auth.actor, "run_id": run_id},
+                        project_id=str(sess["project_id"]),
+                        run_id=run_id,
+                        task_key=str(sess["task_key"]),
+                    )
+                except SessionPausedError as exc:
+                    self.store.transition_live_session_status(
+                        run_id,
+                        expected_statuses=("chatting", "pausing"),
+                        new_status="paused",
+                        conversation_id=exc.conversation_id or conv_id,
+                        last_error="",
+                    )
+                    self.journal.emit(
+                        str(uuid4()),
+                        "session_pause",
+                        "paused",
+                        {"actor": auth.actor, "run_id": run_id},
+                        project_id=str(sess["project_id"]),
+                        run_id=run_id,
+                        task_key=str(sess["task_key"]),
+                    )
+                except (RejectedReply, OSError, ValueError, Exception) as exc:
+                    err_s = redact_text(str(exc))[:300]
+                    self._append_session_ctl_event(sdir, "error", text=err_s)
+                    self.store.transition_live_session_status(
+                        run_id,
+                        expected_statuses=("chatting", "pausing"),
+                        new_status="paused",
+                        conversation_id=conv_id,
+                        last_error=err_s,
+                    )
+                    self.journal.emit(
+                        str(uuid4()),
+                        "session_message",
+                        "rejected",
+                        {"actor": auth.actor, "run_id": run_id, "error": err_s},
+                        project_id=str(sess["project_id"]),
+                        run_id=run_id,
+                        task_key=str(sess["task_key"]),
+                    )
+
+            t = threading.Thread(target=_run_turn, name=f"session-chat-{run_id[:8]}", daemon=True)
+            t.start()
+            return {"accepted": True, "session": self._compact_live_session(locked)}
+
+        return self._run_idempotent(f"session_message:{run_id}", idempotency_key, _do)
+
+    def resume_live_session(
+        self,
+        auth: AuthContext,
+        run_id: str,
+        *,
+        mode: str = "continue",
+        prompt: str = "",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        clean_mode = str(mode or "continue").strip().lower()
+        if clean_mode not in ("continue", "verify_now"):
+            raise ValueError("resume mode must be 'continue' or 'verify_now'")
+        clean_prompt = str(prompt or "").strip()
+        if clean_prompt and contains_secrets(clean_prompt):
+            raise ValueError("resume prompt rejected due to raw secrets or credentials")
+
+        def _do() -> dict[str, Any]:
+            sess = self._require_live_session(run_id)
+            updated = self.store.transition_live_session_status(
+                run_id,
+                expected_statuses=("paused",),
+                new_status="resume_requested",
+                resume_mode=clean_mode,
+                resume_prompt=clean_prompt,
+                last_error="",
+            )
+            if updated is None:
+                raise ConflictError(f"session must be paused to resume (status={sess.get('status')!r})")
+            sdir = str(sess.get("session_dir") or "")
+            if sdir:
+                try:
+                    (Path(sdir) / "ctl" / "pause").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._append_session_ctl_event(
+                    sdir,
+                    "resumed",
+                    author=auth.actor,
+                    mode=clean_mode,
+                    text=clean_prompt or ("Продолжить автовыполнение" if clean_mode == "continue" else "Проверить и опубликовать"),
+                )
+            self.journal.emit(
+                str(uuid4()),
+                "session_resume",
+                "intent",
+                {"actor": auth.actor, "run_id": run_id, "mode": clean_mode},
+                project_id=str(sess["project_id"]),
+                run_id=run_id,
+                task_key=str(sess["task_key"]),
+            )
+            return {"resumed": True, "session": self._compact_live_session(updated)}
+
+        return self._run_idempotent(f"session_resume:{run_id}:{clean_mode}", idempotency_key, _do)
+
+    def close_live_session(
+        self,
+        auth: AuthContext,
+        run_id: str,
+        *,
+        requeue: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+
+        def _do() -> dict[str, Any]:
+            sess = self._require_live_session(run_id)
+            updated = self.store.transition_live_session_status(
+                run_id,
+                expected_statuses=("paused", "failed", "resume_requested"),
+                new_status="closed",
+            )
+            if updated is None:
+                raise ConflictError(
+                    f"session cannot be closed while active (status={sess.get('status')!r}); pause it first"
+                )
+            sdir = str(sess.get("session_dir") or "")
+            if sdir:
+                self._append_session_ctl_event(sdir, "closed", author=auth.actor)
+                cleanup_session_runtime_dirs(sdir)
+            run_row = self.store.get_run(run_id)
+            if run_row is not None and str(run_row.get("status") or "") in ("running", "paused"):
+                self.store.upsert_run(
+                    run_id=run_id,
+                    project_id=str(run_row["project_id"]),
+                    board_id=str(run_row.get("board_id") or ""),
+                    task_key=str(run_row["task_key"]),
+                    task_version=int(run_row.get("task_version") or 0),
+                    work_type=str(run_row.get("work_type") or "bug"),
+                    complexity=str(run_row.get("complexity") or "low"),
+                    status="failed",
+                    summary="Сессия закрыта оператором",
+                    is_backlog=bool(run_row.get("is_backlog")),
+                )
+            if requeue and hasattr(self.store, "clear_patch_checkpoint"):
+                self.store.clear_patch_checkpoint(str(sess["project_id"]), str(sess["task_key"]))
+            self.journal.emit(
+                str(uuid4()),
+                "session_close",
+                "confirmed",
+                {"actor": auth.actor, "run_id": run_id, "requeue": bool(requeue)},
+                project_id=str(sess["project_id"]),
+                run_id=run_id,
+                task_key=str(sess["task_key"]),
+            )
+            return {"closed": True, "session": self._compact_live_session(updated)}
+
+        return self._run_idempotent(f"session_close:{run_id}", idempotency_key, _do)
+
+    def get_live_session_attach_command(self, auth: AuthContext, run_id: str) -> dict[str, Any]:
+        self._require_scope(auth, "control")
+        sess = self._require_live_session(run_id)
+        if not bool(sess.get("interactive_supported")):
+            raise ConflictError("interactive terminal attach is only supported for agy sessions")
+        if str(sess.get("status") or "") != "paused":
+            raise ConflictError(f"session must be paused before attaching terminal (status={sess.get('status')!r})")
+        sdir = str(sess.get("session_dir") or "")
+        conv_id = str(sess.get("conversation_id") or "").strip()
+        if not conv_id and sdir:
+            conv_id = str(self._read_session_meta(sdir).get("conversation_id") or "").strip()
+        if not conv_id or not sdir:
+            raise ConflictError("session conversation_id or workspace directory unavailable")
+        prof = self.profiles.get(str(sess["project_id"]))
+        tier = self._resolve_session_tier(sess, prof)
+        provider_obj = self.router.provider_factory(tier) if self.router is not None else None
+        if isinstance(provider_obj, ContainerLLMProvider):
+            executor = provider_obj.executor
+        else:
+            executor = AuthorExecutor(self.router.catalog.network if self.router is not None else None)
+        auth_file = Path(tier.auth_path).expanduser() if getattr(tier, "auth_path", "") else None
+        desc = executor.build_interactive_attach_command(
+            session_dir=Path(sdir),
+            conversation_id=conv_id,
+            model=str(sess.get("model") or tier.model),
+            effort=str(sess.get("effort") or tier.effort),
+            mcp_servers=prof.mcp_servers if prof is not None else (),
+            auth_file=auth_file,
+        )
+        return {
+            "run_id": run_id,
+            "project_id": str(sess["project_id"]),
+            "task_key": str(sess["task_key"]),
+            **desc,
+        }

@@ -14,11 +14,15 @@ const SHIPPED_LAYOUTS = new Set(["main", "terminals", "win98"]);
 
 const STATUS_BUCKETS = [
   { id: "all", label: "Все" },
-  { id: "active", label: "В работе" },
-  { id: "queued", label: "В очереди" },
-  { id: "attention", label: "На мердж" },
-  { id: "problem", label: "Ошибки" },
+  { id: "unlabeled", label: "Не размечено" },
+  { id: "deferred", label: "Отложено" },
+  { id: "ready", label: "В очереди" },
+  { id: "in_progress", label: "В работе" },
+  { id: "in_review", label: "На ревью" },
+  { id: "fixing", label: "На исправлении" },
+  { id: "ready_to_merge", label: "На мердже" },
   { id: "done", label: "Готово" },
+  { id: "needs_attention", label: "Требует внимания" },
 ];
 
 const SORT_OPTIONS = [
@@ -49,16 +53,25 @@ const STATS_METRICS = [
 ];
 
 const STATUS_LABELS = {
-  running: "в работе",
-  pr_conflict: "в работе",
-  queued: "в очереди",
-  approved: "в очереди",
-  paused: "в очереди",
+  unlabeled: "не размечено",
+  queued: "не размечено",
+  approved: "не размечено",
+  paused: "не размечено",
   held: "не брать",
-  published: "на мердж",
-  awaiting_approval: "на мердж",
-  in_review: "на мердж",
-  review: "на мердж",
+  deferred: "отложено",
+  feature: "отложено",
+  ready: "в очереди",
+  bug: "в очереди",
+  in_progress: "в работе",
+  running: "в работе",
+  in_review: "на ревью",
+  fixing: "на исправлении",
+  pr_conflict: "на исправлении",
+  ready_to_merge: "на мердже",
+  published: "на мердже",
+  awaiting_approval: "на мердже",
+  review: "на мердже",
+  done: "готово",
   merged: "готово",
   already_done: "готово",
   closed_externally: "готово",
@@ -66,14 +79,14 @@ const STATUS_LABELS = {
   obsolete: "готово",
   completed: "готово",
   report_ready: "готово",
-  done: "готово",
-  failed: "ошибка",
-  blocked: "ошибка",
-  rejected: "ошибка",
-  needs_info: "ошибка",
-  needs_human: "ошибка",
-  not_reproducible: "ошибка",
-  budget_exhausted: "ошибка",
+  needs_attention: "требует внимания",
+  failed: "требует внимания",
+  blocked: "требует внимания",
+  rejected: "требует внимания",
+  needs_info: "требует внимания",
+  needs_human: "требует внимания",
+  not_reproducible: "требует внимания",
+  budget_exhausted: "требует внимания",
 };
 
 const LIMIT_FIELDS = [
@@ -92,7 +105,18 @@ export default class AutofixerPanel extends View {
     this.status = null;
     this.projects = [];
     this.tasks = [];
-    this.statusCounts = { all: 0, active: 0, queued: 0, attention: 0, problem: 0, done: 0 };
+    this.statusCounts = {
+      all: 0,
+      unlabeled: 0,
+      deferred: 0,
+      ready: 0,
+      in_progress: 0,
+      in_review: 0,
+      fixing: 0,
+      ready_to_merge: 0,
+      done: 0,
+      needs_attention: 0,
+    };
     this.archivedDoneCount = 0;
 
     // Task feed filters & sorting
@@ -133,6 +157,12 @@ export default class AutofixerPanel extends View {
     this.intakeBusy = false;
     this.intakeResult = null;
     this.intakeLastText = "";
+
+    // Inline live worker session state
+    this.liveSessionView = null;
+    this.liveSessionInput = null;
+    this.liveSessionDraft = "";
+    this._liveSessionLoop = null;
 
     // Modal state (created in init() when dialogMode != "")
     this.handle = null;
@@ -285,6 +315,18 @@ export default class AutofixerPanel extends View {
     this.intakeInput.set_soft_wrap(true);
     this.intakeInput.on("change", (_ev, c) => {
       this.intakeText = String(this.intakeInput.value() || "");
+      c.notify();
+    });
+
+    this.liveSessionInput = TextareaState.new({
+      value: "",
+      placeholder: "Напишите исполнителю задачи (когда сессия на паузе)...",
+      rows: 2,
+    });
+    this.liveSessionInput.set_auto_grow(2, 6);
+    this.liveSessionInput.set_soft_wrap(true);
+    this.liveSessionInput.on("change", (_ev, c) => {
+      this.liveSessionDraft = String(this.liveSessionInput.value() || "");
       c.notify();
     });
 
@@ -1494,10 +1536,10 @@ export default class AutofixerPanel extends View {
   }
 
   bucketColor(t, bucket) {
-    if (bucket === "active") return t.working;
-    if (bucket === "queued") return t.muted;
-    if (bucket === "attention") return t.accent || t.working;
-    if (bucket === "problem") return t.blocked;
+    if (["active", "in_progress", "in_review", "fixing"].includes(bucket)) return t.working;
+    if (["queued", "unlabeled", "deferred", "ready", "feature", "bug"].includes(bucket)) return t.muted;
+    if (["attention", "ready_to_merge"].includes(bucket)) return t.accent || t.working;
+    if (["problem", "needs_attention"].includes(bucket)) return t.blocked;
     if (bucket === "done") return t.done;
     return t.foreground;
   }
@@ -1505,15 +1547,14 @@ export default class AutofixerPanel extends View {
   statusColor(t, status, group = "") {
     const s = String(status || "").toLowerCase();
     if (s === "held") return t.dim;
-    if (s === "pr_conflict") return t.accent || t.working;
-    if (group) return this.bucketColor(t, group);
-    if (["running", "working", "in_progress"].includes(s)) return t.working;
-    if (["queued", "pending"].includes(s)) return t.muted;
-    if (["awaiting_approval", "published", "in_review"].includes(s)) return t.accent || t.working;
-    if (["failed", "error", "rejected", "cancelled", "timed_out", "blocked", "budget_exhausted", "needs_info", "needs_human", "paused"].includes(s)) {
+    if (["fixing", "pr_conflict", "ready_to_merge", "published", "awaiting_approval"].includes(s)) return t.accent || t.working;
+    if (["running", "working", "in_progress", "in_review"].includes(s)) return t.working;
+    if (["unlabeled", "deferred", "ready", "feature", "bug", "queued", "pending"].includes(s)) return t.muted;
+    if (["needs_attention", "failed", "error", "rejected", "cancelled", "timed_out", "blocked", "budget_exhausted", "needs_info", "needs_human", "paused"].includes(s)) {
       return t.blocked;
     }
     if (["completed", "succeeded", "done", "merged", "approved", "already_done", "closed_externally", "ok", "confirmed"].includes(s)) return t.done;
+    if (group) return this.bucketColor(t, group);
     return t.muted;
   }
 
@@ -1521,7 +1562,6 @@ export default class AutofixerPanel extends View {
     const eff = task.effective_status || task.status || "";
     if (Boolean(task.held) || eff === "held") return "не брать";
     const simple = task.simple_status || "";
-    if ((simple === "running" || eff === "running") && task.current_stage) return `в работе: ${task.current_stage}`;
     return STATUS_LABELS[simple] || STATUS_LABELS[eff] || eff || "-";
   }
 
@@ -2642,6 +2682,26 @@ export default class AutofixerPanel extends View {
                       .child(qPosLabel)
                   )
                 )
+                .when(Boolean(task.live_session), (el) => {
+                  const ls = task.live_session;
+                  const isPaused = ls?.status === "paused";
+                  const lsCol = isPaused ? t.working : t.done;
+                  return el.child(
+                    div()
+                      .flex_none()
+                      .px(4)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(lsCol)
+                      .text_size(9.5)
+                      .font_semibold()
+                      .text_color(lsCol)
+                      .tooltip(`Живая сессия исполнителя: ${this.sessionStatusLabel(ls?.status)}`)
+                      .child(isPaused ? "⏸ Пауза" : "● Сессия")
+                  );
+                })
                 .child(div().flex_none().text_size(12).font_semibold().text_color(isHeld ? t.muted : t.foreground).child(task.task_key))
                 .child(
                   div()
@@ -2814,7 +2874,44 @@ export default class AutofixerPanel extends View {
           (task.effective_status || task.status) === "blocked" ||
           Boolean(det?.quarantined) ||
           blockers.length > 0;
+        const liveSess = det?.live_session || task.live_session || null;
+        const canPauseSess = Boolean(
+          liveSess &&
+            liveSess.interactive_supported &&
+            (liveSess.status === "running" || liveSess.status === "chatting")
+        );
         return el
+          .when(Boolean(liveSess), (b) =>
+            b.child(
+              this.renderBtn(
+                t,
+                "af-open-live-session",
+                liveSess.status === "paused" ? "⏸ Сессия" : "● Сессия",
+                (_ev, clickCx) =>
+                  this.openLiveSessionView(clickCx, liveSess.run_id, task.project_id, task.task_key, task.task_title || ""),
+                {
+                  active: true,
+                  compact: true,
+                  tooltip: "Открыть живую сессию исполнителя задачи",
+                }
+              )
+            )
+          )
+          .when(canPauseSess, (b) =>
+            b.child(
+              this.renderBtn(
+                t,
+                "af-pause-live-session",
+                "Пауза",
+                (_ev, clickCx) => this.pauseLiveSession(clickCx, liveSess.run_id),
+                {
+                  danger: true,
+                  compact: true,
+                  tooltip: "Остановить выполнение без завершения сессии, чтобы пообщаться с исполнителем",
+                }
+              )
+            )
+          )
           .when(canUnblock, (b) =>
             b.child(
               this.renderBtn(
@@ -2827,7 +2924,7 @@ export default class AutofixerPanel extends View {
                     `/api/v1/tasks/${encodeURIComponent(task.project_id)}/${encodeURIComponent(task.task_key)}/unblock`
                   ),
                 {
-                  active: true,
+                  active: !liveSess,
                   compact: true,
                   tooltip: "Снять карантин и блокеры и вернуть задачу в очередь (TO DO)",
                 }
@@ -2840,7 +2937,7 @@ export default class AutofixerPanel extends View {
               "af-open-task-dialog",
               task.messages_count > 0 ? `Диалог (${task.messages_count})` : "Диалог",
               (_ev, clickCx) => this.openTaskDialogModal(clickCx, task.project_id, task.task_key, task.task_title || ""),
-              { active: !canUnblock, compact: true, tooltip: "Открыть интерактивный терминал агента и заметки по этой задаче" }
+              { active: !canUnblock && !liveSess, compact: true, tooltip: "Открыть интерактивный терминал агента и заметки по этой задаче" }
             )
           )
           .child(
@@ -4751,6 +4848,555 @@ export default class AutofixerPanel extends View {
       .when(Boolean(resultCard), (el) => el.child(resultCard));
   }
 
+  sessionStatusLabel(st) {
+    const map = {
+      running: "Работает",
+      pausing: "Останавливается…",
+      paused: "На паузе",
+      chatting: "Отвечает…",
+      resume_requested: "Возобновление…",
+      completed: "Завершена",
+      closed: "Закрыта",
+      failed: "Ошибка",
+    };
+    return map[String(st || "")] || String(st || "—");
+  }
+
+  openLiveSessionView(cx, runId, projectId, taskKey, title = "") {
+    this.intakeOpen = false;
+    this.liveSessionView = {
+      runId,
+      projectId,
+      taskKey,
+      title,
+      session: null,
+      events: [],
+      lastSeq: 0,
+      busy: true,
+      actionBusy: false,
+      error: "",
+      notice: "",
+    };
+    this.liveSessionDraft = "";
+    if (this.liveSessionInput) this.liveSessionInput.set_value("");
+    cx.notify();
+    if (checking()) return;
+    this._pollLiveSession(cx, true);
+    const loopId = (this._liveSessionLoop || 0) + 1;
+    this._liveSessionLoop = loopId;
+    const tick = () => {
+      if (this._liveSessionLoop !== loopId || !this.liveSessionView) return;
+      this._pollLiveSession(cx, false).finally(() => {
+        if (this._liveSessionLoop === loopId && this.liveSessionView) {
+          cx.timer.after(1500, tick);
+        }
+      });
+    };
+    cx.timer.after(1500, tick);
+  }
+
+  closeLiveSessionView(cx) {
+    this._liveSessionLoop = (this._liveSessionLoop || 0) + 1;
+    this.liveSessionView = null;
+    cx.notify();
+  }
+
+  async _pollLiveSession(cx, forceFull = false) {
+    const v = this.liveSessionView;
+    if (!v) return;
+    try {
+      const after = forceFull ? 0 : v.lastSeq || 0;
+      const res = await this.api(
+        `/api/v1/runs/${encodeURIComponent(v.runId)}/session/events?after_seq=${after}&limit=200`
+      );
+      if (this.liveSessionView !== v) return;
+      v.session = res.session || v.session;
+      const incoming = Array.isArray(res.events) ? res.events : [];
+      if (forceFull) {
+        v.events = incoming;
+      } else if (incoming.length) {
+        v.events = v.events.concat(incoming).slice(-350);
+      }
+      v.lastSeq = Number(res.last_seq ?? v.lastSeq);
+      v.busy = false;
+      v.error = "";
+    } catch (err) {
+      if (this.liveSessionView === v) {
+        v.busy = false;
+        v.error = String(err?.message || err);
+      }
+    }
+    cx.notify();
+  }
+
+  async pauseLiveSession(cx, runId) {
+    const v = this.liveSessionView && this.liveSessionView.runId === runId ? this.liveSessionView : null;
+    if (v) {
+      v.actionBusy = true;
+      v.error = "";
+      v.notice = "Останавливаем текущий ход без закрытия сессии…";
+      cx.notify();
+    }
+    try {
+      const res = await this.api(`/api/v1/runs/${encodeURIComponent(runId)}/session/pause`, "POST", {});
+      if (v) {
+        v.session = res.session || v.session;
+        v.notice = "Сигнал паузы отправлен…";
+      }
+      await this.refresh(cx);
+    } catch (err) {
+      if (v) v.error = String(err?.message || err);
+      else this.error = String(err?.message || err);
+    } finally {
+      if (v) v.actionBusy = false;
+      cx.notify();
+    }
+  }
+
+  async sendLiveSessionMessage(cx) {
+    const v = this.liveSessionView;
+    if (!v || v.actionBusy) return;
+    const text = String(this.liveSessionDraft || "").trim();
+    if (!text) {
+      v.error = "Введите сообщение для исполнителя";
+      cx.notify();
+      return;
+    }
+    v.actionBusy = true;
+    v.error = "";
+    v.notice = "Отправлено исполнителю…";
+    cx.notify();
+    try {
+      const res = await this.api(`/api/v1/runs/${encodeURIComponent(v.runId)}/session/message`, "POST", { text });
+      v.session = res.session || v.session;
+      this.liveSessionDraft = "";
+      if (this.liveSessionInput) this.liveSessionInput.set_value("");
+      v.notice = "";
+      await this._pollLiveSession(cx, false);
+    } catch (err) {
+      v.error = String(err?.message || err);
+      v.notice = "";
+    } finally {
+      v.actionBusy = false;
+      cx.notify();
+    }
+  }
+
+  async resumeLiveSession(cx, runId, mode = "continue") {
+    const v = this.liveSessionView && this.liveSessionView.runId === runId ? this.liveSessionView : null;
+    const prompt = String(this.liveSessionDraft || "").trim();
+    if (v) {
+      v.actionBusy = true;
+      v.error = "";
+      cx.notify();
+    }
+    try {
+      const res = await this.api(`/api/v1/runs/${encodeURIComponent(runId)}/session/resume`, "POST", { mode, prompt });
+      if (v) {
+        v.session = res.session || v.session;
+        this.liveSessionDraft = "";
+        if (this.liveSessionInput) this.liveSessionInput.set_value("");
+        v.notice =
+          mode === "verify_now"
+            ? "Поставлено в очередь на проверку, ревью и публикацию"
+            : "Поставлено в очередь на продолжение автовыполнения";
+      }
+      await this.refresh(cx);
+    } catch (err) {
+      if (v) v.error = String(err?.message || err);
+      else this.error = String(err?.message || err);
+    } finally {
+      if (v) v.actionBusy = false;
+      cx.notify();
+    }
+  }
+
+  async closeLiveSessionRemote(cx, runId) {
+    const v = this.liveSessionView && this.liveSessionView.runId === runId ? this.liveSessionView : null;
+    if (v) {
+      v.actionBusy = true;
+      v.error = "";
+      cx.notify();
+    }
+    try {
+      const res = await this.api(`/api/v1/runs/${encodeURIComponent(runId)}/session/close`, "POST", { requeue: false });
+      if (v) {
+        v.session = res.session || v.session;
+        v.notice = "Сессия закрыта";
+      }
+      await this.refresh(cx);
+    } catch (err) {
+      if (v) v.error = String(err?.message || err);
+      else this.error = String(err?.message || err);
+    } finally {
+      if (v) v.actionBusy = false;
+      cx.notify();
+    }
+  }
+
+  async attachLiveSessionTerminal(cx, runId) {
+    const v = this.liveSessionView && this.liveSessionView.runId === runId ? this.liveSessionView : null;
+    if (v) {
+      v.actionBusy = true;
+      v.error = "";
+      v.notice = "Запускаем интерактивный терминал agy в изолированном контейнере…";
+      cx.notify();
+    }
+    try {
+      const desc = await this.api(`/api/v1/runs/${encodeURIComponent(runId)}/session/attach-command`, "POST", {});
+      const argv = Array.isArray(desc.argv) ? desc.argv : [];
+      if (!argv.length) throw new Error("empty attach command");
+      const envEntries = Object.entries(desc.env || {}).map(([k, val]) => `${k}=${val}`);
+      const scopeKey = `live:${runId}`;
+      const hcArgs = [
+        "run",
+        "--bg",
+        "--no-parent",
+        "--outlive-parent",
+        "--label",
+        `autofixer.dialog=${scopeKey}`,
+        "--label",
+        `autofixer.live_session=${runId}`,
+        "--label",
+        "autofixer.agent=agy",
+        "--json",
+      ];
+      if (desc.cwd) hcArgs.push("--cwd", String(desc.cwd));
+      hcArgs.push("--", "env", ...envEntries, ...argv);
+      const res = await hc(hcArgs);
+      if (res.code !== 0) {
+        throw new Error((res.stderr || res.stdout || `hc exit ${res.code}`).trim().slice(0, 180));
+      }
+      const parsed = JSON.parse(res.stdout);
+      const address = String(parsed.address || "");
+      this.openDialogWindow({
+        scopeType: "task",
+        projectId: v?.projectId || desc.project_id || "",
+        taskKey: v?.taskKey || desc.task_key || "",
+        title: `Сессия ${v?.taskKey || desc.task_key || runId.slice(0, 8)}`,
+        scopeKey,
+        winKey: `af-live-${runId}`,
+        viewMode: "terminal",
+        terminal: address,
+        agentKey: "antigravity",
+        folder: String(desc.cwd || ""),
+        sessionId: "",
+      });
+    } catch (err) {
+      if (v) {
+        v.error = String(err?.message || err);
+        v.notice = "";
+      } else {
+        this.error = String(err?.message || err);
+      }
+    } finally {
+      if (v) v.actionBusy = false;
+      cx.notify();
+    }
+  }
+
+  renderLiveSessionView(t) {
+    const v = this.liveSessionView;
+    const sess = v?.session || {};
+    const st = String(sess.status || "running");
+    const isPaused = st === "paused";
+    const canPause = Boolean(sess.interactive_supported) && (st === "running" || st === "chatting");
+    const canChat = isPaused && Boolean(sess.interactive_supported);
+    const stCol = isPaused ? t.working : st === "running" || st === "chatting" ? t.done : t.muted;
+    const events = Array.isArray(v?.events) ? v.events : [];
+
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .gap(8)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .flex_wrap()
+          .gap(6)
+          .child(
+            this.renderBtn(
+              t,
+              "af-ls-back",
+              "← Назад",
+              (_ev, clickCx) => this.closeLiveSessionView(clickCx),
+              { compact: true }
+            )
+          )
+          .child(div().text_size(12).font_semibold().child(`Сессия: ${v.projectId}/${v.taskKey}`))
+          .child(
+            div()
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .bg(t.raised)
+              .border_1()
+              .border_color(stCol)
+              .text_size(10)
+              .font_semibold()
+              .text_color(stCol)
+              .child(this.sessionStatusLabel(st))
+          )
+          .when(Boolean(sess.model), (el) =>
+            el.child(div().text_size(10).text_color(t.muted).child(String(sess.model)))
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .flex_wrap()
+          .gap(5)
+          .when(canPause, (el) =>
+            el.child(
+              this.renderBtn(
+                t,
+                "af-ls-pause",
+                "Пауза",
+                (_ev, clickCx) => this.pauseLiveSession(clickCx, v.runId),
+                {
+                  compact: true,
+                  danger: true,
+                  tooltip: "Остановить ход исполнителя, сохранив сессию живой",
+                }
+              )
+            )
+          )
+          .when(isPaused && Boolean(sess.interactive_supported), (el) =>
+            el.child(
+              this.renderBtn(
+                t,
+                "af-ls-attach",
+                "Терминал (agy)",
+                (_ev, clickCx) => this.attachLiveSessionTerminal(clickCx, v.runId),
+                {
+                  compact: true,
+                  active: true,
+                  tooltip: "Открыть интерактивный TUI agy --resume внутри изолированного контейнера",
+                }
+              )
+            )
+          )
+          .when(isPaused, (el) =>
+            el
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-ls-continue",
+                  "Продолжить",
+                  (_ev, clickCx) => this.resumeLiveSession(clickCx, v.runId, "continue"),
+                  {
+                    compact: true,
+                    primary: true,
+                    tooltip: "Вернуть управление агенту, чтобы он доделал задачу и опубликовал PR",
+                  }
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-ls-verify",
+                  "Проверить и PR",
+                  (_ev, clickCx) => this.resumeLiveSession(clickCx, v.runId, "verify_now"),
+                  {
+                    compact: true,
+                    tooltip: "Сразу запустить проверку, ревью и публикацию по текущим файлам в /workspace",
+                  }
+                )
+              )
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-ls-close",
+                  "Закрыть",
+                  (_ev, clickCx) => this.closeLiveSessionRemote(clickCx, v.runId),
+                  {
+                    compact: true,
+                    danger: true,
+                    tooltip: "Закрыть сессию и очистить временные файлы",
+                  }
+                )
+              )
+          )
+          .child(
+            this.renderBtn(
+              t,
+              "af-ls-refresh",
+              "↻",
+              (_ev, clickCx) => this._pollLiveSession(clickCx, true),
+              { compact: true, tooltip: "Обновить ленту событий сессии" }
+            )
+          )
+      )
+      .when(Boolean(v.error || sess.last_error), (el) =>
+        el.child(
+          div()
+            .w_full()
+            .p(6)
+            .rounded(6)
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(10.5)
+            .text_color(t.blocked)
+            .whitespace_normal()
+            .child(String(v.error || sess.last_error))
+        )
+      )
+      .when(Boolean(v.notice), (el) =>
+        el.child(
+          div()
+            .w_full()
+            .p(6)
+            .rounded(6)
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.done)
+            .text_size(10.5)
+            .text_color(t.done)
+            .whitespace_normal()
+            .child(String(v.notice))
+        )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .min_w(0)
+          .gap(5)
+          .when(events.length === 0, (el) =>
+            el.child(
+              div()
+                .p(8)
+                .text_size(11)
+                .text_color(t.muted)
+                .child(st === "running" ? "Ожидание первых шагов исполнителя…" : "Событий сессии пока нет.")
+            )
+          )
+          .children(
+            events.slice(-120).map((ev, idx) => {
+              const kind = String(ev.kind || "");
+              const ts = String(ev.ts || "").slice(11, 19);
+              if (kind === "operator_message" || kind === "agent_message" || kind === "agent_progress" || kind === "turn_done") {
+                const isOp = kind === "operator_message";
+                return v_flex()
+                  .id(`af-lsev-${ev.seq || idx}`)
+                  .w_full()
+                  .min_w(0)
+                  .gap(3)
+                  .p(7)
+                  .rounded(6)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(isOp ? t.accent || t.border : t.border)
+                  .child(
+                    h_flex()
+                      .w_full()
+                      .items_center()
+                      .gap(5)
+                      .child(
+                        div()
+                          .text_size(10)
+                          .font_semibold()
+                          .text_color(isOp ? t.foreground : t.accent || t.done)
+                          .child(isOp ? "Оператор" : "Исполнитель")
+                      )
+                      .child(div().flex_1())
+                      .child(div().text_size(9.5).text_color(t.dim).child(ts))
+                  )
+                  .child(
+                    div()
+                      .w_full()
+                      .min_w(0)
+                      .whitespace_normal()
+                      .text_size(11)
+                      .text_color(t.foreground)
+                      .child(String(ev.text || ""))
+                  );
+              }
+              const line =
+                kind === "tool_start"
+                  ? `▶ ${ev.tool_name || "tool"}${ev.detail ? `: ${ev.detail}` : ""}`
+                  : kind === "tool_done"
+                    ? `✓ ${ev.tool_name || "tool"}${ev.detail ? `: ${ev.detail}` : ""}`
+                    : kind === "paused"
+                      ? "⏸ Выполнение на паузе — можно писать исполнителю"
+                      : kind === "resumed"
+                        ? `▶ Возвращено в автовыполнение (${ev.mode || "continue"})`
+                        : kind === "closed"
+                          ? "✕ Сессия закрыта"
+                          : kind === "error"
+                            ? `Ошибка: ${ev.text || ""}`
+                            : `${kind}${ev.model ? ` (${ev.model})` : ""}`;
+              return h_flex()
+                .id(`af-lsev-${ev.seq || idx}`)
+                .w_full()
+                .min_w(0)
+                .items_center()
+                .gap(5)
+                .px(6)
+                .py(3)
+                .rounded(5)
+                .bg(t.background)
+                .border_1()
+                .border_color(kind === "error" ? t.blocked : t.border)
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .whitespace_normal()
+                    .text_size(10)
+                    .text_color(kind === "error" ? t.blocked : t.muted)
+                    .child(line)
+                )
+                .child(div().flex_none().text_size(9.5).text_color(t.dim).child(ts));
+            })
+          )
+      )
+      .when(canChat, (el) =>
+        el
+          .child(
+            div()
+              .w_full()
+              .min_w(0)
+              .p(6)
+              .rounded(6)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .child(Textarea(this.liveSessionInput))
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .justify_end()
+              .child(
+                this.renderBtn(
+                  t,
+                  "af-ls-send",
+                  v.actionBusy ? "Отправка…" : "Отправить исполнителю",
+                  (_ev, clickCx) => this.sendLiveSessionMessage(clickCx),
+                  { compact: true, primary: true }
+                )
+              )
+          )
+      )
+      .when(!canChat, (el) =>
+        el.child(
+          div()
+            .text_size(10.5)
+            .text_color(t.muted)
+            .whitespace_normal()
+            .child(
+              st === "running" || st === "chatting"
+                ? "Исполнитель сейчас работает — нажмите «Пауза», чтобы остановить ход и написать ему."
+                : !sess.interactive_supported
+                  ? "Интерактивная пауза и чат поддерживаются только для провайдера agy."
+                  : `Статус сессии: ${this.sessionStatusLabel(st)}`
+            )
+        )
+      );
+  }
+
   render(_cx) {
     const t = theme();
     if (this.dialogMode === "limits") return this.renderLimitsModal(t);
@@ -4765,8 +5411,8 @@ export default class AutofixerPanel extends View {
       .bg(t.background)
       .text_color(t.foreground)
       .child(this.renderHeader(t))
-      .when(!this.intakeOpen && this.activeTab === "tasks" && !this.selectedTaskRef, (el) => el.child(this.renderTasksFilterBar(t)))
-      .when(!this.intakeOpen && this.activeTab === "tasks" && Boolean(this.selectedTaskRef), (el) =>
+      .when(!this.intakeOpen && !this.liveSessionView && this.activeTab === "tasks" && !this.selectedTaskRef, (el) => el.child(this.renderTasksFilterBar(t)))
+      .when(!this.intakeOpen && !this.liveSessionView && this.activeTab === "tasks" && Boolean(this.selectedTaskRef), (el) =>
         el.child(this.renderTaskDetailBar(t))
       )
       .when(Boolean(this.error), (el) =>
@@ -4800,17 +5446,19 @@ export default class AutofixerPanel extends View {
           .overflow_y_scrollbar()
           .mode("hover")
           .child(
-            this.intakeOpen
-              ? this.renderIntakeView(t)
-              : this.activeTab === "tasks"
-                ? this.selectedTaskRef
-                  ? this.renderTaskDetail(t)
-                  : this.renderTasksFeed(t)
-                : this.activeTab === "projects"
-                  ? this.selectedProjectId
-                    ? this.renderProjectDetail(t)
-                    : this.renderProjectsList(t)
-                  : this.renderCostsTab(t)
+            this.liveSessionView
+              ? this.renderLiveSessionView(t)
+              : this.intakeOpen
+                ? this.renderIntakeView(t)
+                : this.activeTab === "tasks"
+                  ? this.selectedTaskRef
+                    ? this.renderTaskDetail(t)
+                    : this.renderTasksFeed(t)
+                  : this.activeTab === "projects"
+                    ? this.selectedProjectId
+                      ? this.renderProjectDetail(t)
+                      : this.renderProjectsList(t)
+                    : this.renderCostsTab(t)
           )
       );
   }

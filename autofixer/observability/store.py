@@ -263,6 +263,35 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions(user_id, revoked_at);
 CREATE INDEX IF NOT EXISTS idx_web_sessions_exp ON web_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS live_sessions (
+    run_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    board_id TEXT NOT NULL DEFAULT '',
+    task_key TEXT NOT NULL,
+    task_version INTEGER NOT NULL DEFAULT 0,
+    work_type TEXT NOT NULL DEFAULT 'bug',
+    complexity TEXT NOT NULL DEFAULT 'low',
+    provider TEXT NOT NULL DEFAULT '',
+    tier_name TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT 'edit',
+    attempt INTEGER NOT NULL DEFAULT 1,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    interactive_supported INTEGER NOT NULL DEFAULT 0,
+    resume_mode TEXT NOT NULL DEFAULT '',
+    resume_prompt TEXT NOT NULL DEFAULT '',
+    session_dir TEXT NOT NULL DEFAULT '',
+    base_commits_json TEXT NOT NULL DEFAULT '{}',
+    is_backlog INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_live_sessions_task ON live_sessions(project_id, task_key, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_live_sessions_status ON live_sessions(status, updated_at);
 """
 
 TERMINAL_BOARD_STATUSES = frozenset(
@@ -295,7 +324,14 @@ _NON_EXEC_EVENT_STAGES = frozenset(
         "tracker_create",
         "dialog_session_started",
         "dialog_session_closed",
+        "session_pause",
+        "session_resume",
+        "session_close",
+        "session_message",
     }
+)
+ACTIVE_LIVE_SESSION_STATUSES = frozenset(
+    {"running", "pausing", "paused", "chatting", "resume_requested"}
 )
 _DIALOG_BUDGET_STAGES = frozenset({"dialog_chat", "interactive_dialog"})
 _COMPLETED_RUN_STATUSES = frozenset({"merged", "already_done", "obsolete", "closed_externally"})
@@ -2102,6 +2138,31 @@ class StateStore:
             row = self._conn.execute("SELECT * FROM chat_messages WHERE msg_uid = ?", (msg_uid,)).fetchone()
         return dict(row)
 
+    def get_bound_project_for_task(self, task_key: str) -> str:
+        """Return strictly bound project_id for a task created via watched chat or intake, or empty string."""
+        tk = str(task_key or "").strip()
+        if not tk:
+            return ""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT project_id FROM chat_messages WHERE task_key = ? AND project_id != '' ORDER BY created_at DESC LIMIT 1",
+                (tk,),
+            ).fetchone()
+            if row is not None:
+                raw = str(row["project_id"] or "").strip()
+                parts = [p.strip() for p in raw.split(",") if p.strip()]
+                if len(parts) == 1:
+                    return parts[0]
+            idea = self._conn.execute(
+                "SELECT project_id FROM ideas WHERE ticket_key = ? AND project_id != '' ORDER BY created_at DESC LIMIT 1",
+                (tk,),
+            ).fetchone()
+            if idea is not None:
+                pid = str(idea["project_id"] or "").strip()
+                if pid:
+                    return pid
+        return ""
+
     def link_chat_message_to_task(
         self,
         *,
@@ -2970,3 +3031,238 @@ class StateStore:
                 )
             self._conn.commit()
             return int(cur.rowcount)
+
+    @staticmethod
+    def _decode_live_session(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            raw_bases = json.loads(item.pop("base_commits_json", "{}") or "{}")
+            item["base_commits"] = (
+                {str(k): str(v) for k, v in raw_bases.items()} if isinstance(raw_bases, dict) else {}
+            )
+        except ValueError:
+            item["base_commits"] = {}
+        item["interactive_supported"] = bool(item.get("interactive_supported"))
+        item["is_backlog"] = bool(item.get("is_backlog"))
+        item["task_version"] = int(item.get("task_version") or 0)
+        item["attempt"] = int(item.get("attempt") or 1)
+        return item
+
+    def upsert_live_session(
+        self,
+        *,
+        run_id: str,
+        project_id: str,
+        task_key: str,
+        status: str,
+        board_id: str = "",
+        task_version: int = 0,
+        work_type: str = "bug",
+        complexity: str = "low",
+        provider: str = "",
+        tier_name: str = "",
+        model: str = "",
+        effort: str = "",
+        stage: str = "edit",
+        attempt: int = 1,
+        conversation_id: str = "",
+        interactive_supported: bool = False,
+        resume_mode: str = "",
+        resume_prompt: str = "",
+        session_dir: str = "",
+        base_commits: dict[str, str] | None = None,
+        is_backlog: bool = False,
+        last_error: str = "",
+    ) -> dict[str, Any]:
+        """Insert or update a per-run live executor session record."""
+        now = _now_iso()
+        clean_err = redact_text(last_error)[:500] if last_error else ""
+        clean_prompt = redact_text(resume_prompt)[:4000] if resume_prompt else ""
+        bases_json = json.dumps(
+            {str(k): str(v) for k, v in sorted((base_commits or {}).items())},
+            sort_keys=True,
+        )
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM live_sessions WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if existing is None:
+                self._conn.execute(
+                    "INSERT INTO live_sessions("
+                    "run_id, project_id, board_id, task_key, task_version, work_type, complexity, "
+                    "provider, tier_name, model, effort, stage, attempt, conversation_id, status, "
+                    "interactive_supported, resume_mode, resume_prompt, session_dir, base_commits_json, "
+                    "is_backlog, last_error, created_at, updated_at"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        run_id,
+                        project_id,
+                        board_id,
+                        task_key,
+                        int(task_version),
+                        work_type,
+                        complexity,
+                        provider,
+                        tier_name,
+                        model,
+                        effort,
+                        stage,
+                        int(attempt),
+                        conversation_id,
+                        status,
+                        1 if interactive_supported else 0,
+                        resume_mode,
+                        clean_prompt,
+                        session_dir,
+                        bases_json,
+                        1 if is_backlog else 0,
+                        clean_err,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                prev = dict(existing)
+                self._conn.execute(
+                    "UPDATE live_sessions SET "
+                    "board_id=?, task_version=?, work_type=?, complexity=?, "
+                    "provider=?, tier_name=?, model=?, effort=?, stage=?, attempt=?, "
+                    "conversation_id=?, status=?, interactive_supported=?, "
+                    "resume_mode=?, resume_prompt=?, session_dir=?, base_commits_json=?, "
+                    "is_backlog=?, last_error=?, updated_at=? "
+                    "WHERE run_id=?",
+                    (
+                        board_id or str(prev.get("board_id") or ""),
+                        int(task_version) if task_version else int(prev.get("task_version") or 0),
+                        work_type or str(prev.get("work_type") or "bug"),
+                        complexity or str(prev.get("complexity") or "low"),
+                        provider or str(prev.get("provider") or ""),
+                        tier_name or str(prev.get("tier_name") or ""),
+                        model or str(prev.get("model") or ""),
+                        effort or str(prev.get("effort") or ""),
+                        stage or str(prev.get("stage") or "edit"),
+                        int(attempt) if attempt else int(prev.get("attempt") or 1),
+                        conversation_id or str(prev.get("conversation_id") or ""),
+                        status,
+                        1 if interactive_supported else int(prev.get("interactive_supported") or 0),
+                        resume_mode if resume_mode != "" else str(prev.get("resume_mode") or ""),
+                        clean_prompt if resume_prompt != "" else str(prev.get("resume_prompt") or ""),
+                        session_dir or str(prev.get("session_dir") or ""),
+                        bases_json if base_commits is not None else str(prev.get("base_commits_json") or "{}"),
+                        1 if is_backlog else int(prev.get("is_backlog") or 0),
+                        clean_err,
+                        now,
+                        run_id,
+                    ),
+                )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM live_sessions WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        assert row is not None
+        return self._decode_live_session(row)
+
+    def get_live_session(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM live_sessions WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return self._decode_live_session(row) if row is not None else None
+
+    def get_latest_live_session_for_task(self, project_id: str, task_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM live_sessions WHERE project_id = ? AND task_key = ? "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                (project_id, task_key),
+            ).fetchone()
+        return self._decode_live_session(row) if row is not None else None
+
+    def list_live_sessions(
+        self,
+        *,
+        status: str | tuple[str, ...] | None = None,
+        project_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            if isinstance(status, str):
+                clauses.append("status = ?")
+                params.append(status)
+            else:
+                st_list = [str(s) for s in status if str(s)]
+                if st_list:
+                    placeholders = ", ".join("?" for _ in st_list)
+                    clauses.append(f"status IN ({placeholders})")
+                    params.extend(st_list)
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM live_sessions{where} ORDER BY updated_at DESC, rowid DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [self._decode_live_session(r) for r in rows]
+
+    def transition_live_session_status(
+        self,
+        run_id: str,
+        *,
+        expected_statuses: tuple[str, ...],
+        new_status: str,
+        conversation_id: str | None = None,
+        resume_mode: str | None = None,
+        resume_prompt: str | None = None,
+        last_error: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically transition live_sessions.status when current status matches expected_statuses."""
+        if not expected_statuses:
+            return None
+        now = _now_iso()
+        sets = ["status = ?", "updated_at = ?"]
+        params: list[Any] = [new_status, now]
+        if conversation_id is not None:
+            sets.append("conversation_id = ?")
+            params.append(str(conversation_id))
+        if resume_mode is not None:
+            sets.append("resume_mode = ?")
+            params.append(str(resume_mode))
+        if resume_prompt is not None:
+            sets.append("resume_prompt = ?")
+            params.append(redact_text(resume_prompt)[:4000] if resume_prompt else "")
+        if last_error is not None:
+            sets.append("last_error = ?")
+            params.append(redact_text(last_error)[:500] if last_error else "")
+        placeholders = ", ".join("?" for _ in expected_statuses)
+        params.append(run_id)
+        params.extend(expected_statuses)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE live_sessions SET {', '.join(sets)} WHERE run_id = ? AND status IN ({placeholders})",
+                tuple(params),
+            )
+            if cur.rowcount <= 0:
+                return None
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM live_sessions WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return self._decode_live_session(row) if row is not None else None
+
+    def has_active_live_session(self, project_id: str, task_key: str) -> bool:
+        """Return True when the task has an active or paused live worker session."""
+        placeholders = ", ".join("?" for _ in ACTIVE_LIVE_SESSION_STATUSES)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT 1 FROM live_sessions WHERE project_id = ? AND task_key = ? "
+                f"AND status IN ({placeholders}) LIMIT 1",
+                (project_id, task_key, *sorted(ACTIVE_LIVE_SESSION_STATUSES)),
+            ).fetchone()
+        return row is not None

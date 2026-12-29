@@ -6,22 +6,21 @@
 
 ## Текущий этап
 
-**Завершена волна сквозного упрощения отбора задач, схемы профилей и всех рабочих конфигов: с доски берутся только назначенные пользователю задачи (`assignee = "me"`), выбор проекта и пропуск некодовых задач полностью переданы модели (`project: skip` + кэш по версии), удалены `edit_paths` / `max_file_bytes` / `max_changed_files` / `approval` / `shared_board`. Живой контур активен.**
+**Внедрена единая сквозная 9-статусная воронка (1-в-1 в трекере, движке, Control API, Web UI и Herdr-моде), сырой приём обращений без `TicketFormalizer`, жёсткая привязка чатов к проектам и однопроходная разметка сильной моделью с откладыванием фич. Авто-мердж отключён (`auto_merge = "off"`).**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `117/117 OK`, `test_repo_hygiene.py`: `0` утечек в публичном репо.
-- **Отбор задач строго по `assignee` + модель решает, что брать (`trackers/vibe.py`, `triage/classifier.py`, `cli.py`):**
-  - `TrackerConfig.assignee` передаётся нативно в `VibeTracker` (`assigneeId = "me"` в `list_pending`, `list_active_sprint_tasks`, `create_task` + автоподбор `teamId` через `get_project`), а также в `GitHubIssuesTracker`, `ForgejoIssuesTracker` и `InMemoryTracker`.
-  - Модель (`TaskClassifier.classify`) проверяет каждую задачу в `TO DO` и сама выбирает проект или отвечает `project: skip` для некодовых/непрофильных задач; пропуски кэшируются по `(board_id, task_key, version)` в `store`.
-  - Все 4 живых профиля переведены на `assignee = "me"` без `team`/`labels`/`task_types`/`approval`/`read_paths` (кроме `answer-checker` монорепо)/`edit_paths`/`max_file_bytes`/`max_changed_files`; 3 профиля `THP` (`autofixer-self`, `th-parser`, `th-ok-parser`) объединены на общую доску `th-vibe-thp`.
-- **Чистый текстовый протокол с LLM и снятие скриптовых ограничений (`llm/providers.py`, `workflows/stages.py`, `reviewer.py`, `vcs/`):**
-  - Все провайдеры и этапы работают в plain-text режиме (`schema={}`) без JSON-схем, `context`-хешей и скриптовой проверки содержимого.
-  - Из `RepoConfig`, `profiles.py`, `workspace.py`, `patch.py` и `publish.py` удалены `edit_paths`, `max_file_bytes`, `max_changed_files` и `validate_source_text`; оставлена только защита `.git`, `.env*`, `secrets/**` и `forbidden_paths`.
-  - В `AgyProvider` разрешены команды внутри `/workspace`, включён `worker_fallback` и read-only Telegram MCP (`telegram-ro`).
-- **Единый цикл, 5 статусов и компактный супервизор (`workflows/engine.py`, `supervisor.py`, `control/`, Web UI, Herdr-мод):**
-  - Единый цикл `edit -> verify -> review -> publish -> auto_merge`, компактный супервизор (~310 строк), 5 канонических статусов везде, живое переключение моделей (`Control API`, `MCP`, Telegram `/model`, Web UI, Herdr-мод).
+- **Docker suite (`bash check.sh all`):** `129/129 OK`, `node --check`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Единые 9 статусов везде (`core/models.py`, `trackers/vibe.py`, `workflows/engine.py`, `supervisor.py`, `control/service.py`, `control/web/app.js`, `clients/herdr-mod/main.js`):**
+  1. `Не размечено` (`unlabeled`) → 2. `Отложено` (`deferred`) → 3. `В очереди` (`ready`) → 4. `В работе` (`in_progress`) → 5. `На ревью` (`in_review`) → 6. `На исправлении` (`fixing`) → 7. `На мердже` (`ready_to_merge`) → 8. `Готово` (`done`) → 9. `Требует внимания` (`needs_attention`).
+  - `VibeTracker` автоматически читает колонки команд (`get_project(section="columns")`): работает 1-в-1 с 9 русскими колонками и безопасно маппится на существующие колонки (4-колоночная `Общая` и др.) без `VALIDATION`-ошибок; опрашивает `В очереди` → `Не размечено` / `TO DO` и пропускает `Отложено`.
+- **Сырой приём + однопроходная разметка сильной моделью (`cli.py`, `workflows/stages.py`, `engine.py`, `observability/store.py`):**
+  - Удалён `autofixer/triage/formalizer.py`: Telegram-сообщения (после отсева мусора) и intake сохраняются в тикет сырым текстом с жёсткой привязкой `(task_key -> project_id)` в SQLite (для них классификатор не вызывается).
+  - Сильная модель в одном проходе с кодом обновляет `title`, `type`, реальные `labels` проекта, `priority` и дописывает резюме над нетронутым исходным текстом; баги чинит сразу, фичи откладывает в `Отложено` без PR (перенос в `В очереди` запускает фичу без откладывания).
+- **Отбор по `assignee = "me"` и ручной мердж (`auto_merge = "off"`):**
+  - Все 4 живых профиля переведены на `assignee = "me"`, `auto_merge = "off"`, очищены от `edit_paths` / `max_file_bytes` / `max_changed_files` / `approval` / `labels` / `team`; чистый текстовый протокол LLM без JSON-схем и скриптового анализа содержимого.
 
 ### Идеи / бэклог
 
 - **Обратная связь во внешние каналы после прода:** после мерджа отвечать реплаем в исходный чат Telegram или закрывать внешний тикет.
+- **Критерии доверия для авто-мерджа:** сформулировать правила, при которых часть PR можно снова мерджить автоматически.

@@ -289,6 +289,24 @@ class TestWebAndMcp(unittest.TestCase):
                 server.stop()
                 store.close()
 
+    def test_live_session_endpoints_in_openapi_web_and_herdr_mod(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        web_js = (root / "autofixer" / "control" / "web" / "app.js").read_text(encoding="utf-8")
+        herdr_js = (root / "clients" / "herdr-mod" / "main.js").read_text(encoding="utf-8")
+        for needle in (
+            "/session/events",
+            "/session/pause",
+            "/session/message",
+            "/session/resume",
+            "/session/close",
+            "Сессия",
+            "Пауза",
+        ):
+            self.assertIn(needle, web_js)
+            self.assertIn(needle, herdr_js)
+        self.assertIn("/session/attach-command", herdr_js)
+        self.assertIn("Терминал (agy)", herdr_js)
+
 
 if __name__ == "__main__":
     unittest.main()

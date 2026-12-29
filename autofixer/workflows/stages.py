@@ -1,15 +1,96 @@
 """Plain-text agentic coding stage controller — disk diff is the sole source of truth, zero JSON parsing."""
+from contextlib import ExitStack
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any
 
 from ..core.models import PatchSet, ProjectProfile, Task
 from ..core.summary import language_instruction
-from ..llm.executor import AgenticContext
+from ..llm.executor import AgenticContext, SessionPausedError
 from ..llm.providers import RejectedReply
-from ..llm.router import ModelRouter
+from ..llm.router import ModelRouter, TierSpec
 from ..vcs.patch import collect_patch_from_dir, validate_edit_path
 from ..vcs.workspace import MultiRepoWorkspace
+
+_ORIG_MARKER = "\n---\n**Исходное обращение:**\n\n"
+
+
+def merge_triage_description(original: str, summary: str) -> str:
+    """Prepend structured triage summary while strictly preserving the raw original ticket text."""
+    clean_sum = (summary or "").strip()
+    orig = (original or "").strip()
+    if not clean_sum:
+        return orig
+    if "**Исходное обращение:**" in orig:
+        _, tail = orig.split("**Исходное обращение:**", 1)
+        orig_body = tail.strip()
+    else:
+        orig_body = orig
+    if not orig_body:
+        return clean_sum
+    return f"{clean_sum}{_ORIG_MARKER}{orig_body}"
+
+
+def parse_ticket_triage(raw_text: str) -> dict[str, Any]:
+    """Parse optional TICKET_* lines from the strong model's plain-text reply."""
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+    out: dict[str, Any] = {}
+    body_lines: list[str] = []
+    for line in text.splitlines():
+        clean = line.strip()
+        upper = clean.upper()
+        matched = False
+        for prefix, key in (
+            ("TICKET_TITLE:", "title"),
+            ("TICKET_TYPE:", "type"),
+            ("TICKET_LABELS:", "labels"),
+            ("TICKET_PRIORITY:", "priority"),
+            ("TICKET_ACTION:", "action"),
+            ("TICKET_SUMMARY:", "summary"),
+        ):
+            if upper.startswith(prefix):
+                val = clean[len(prefix) :].strip().strip("`*")
+                if val and val.lower() not in ("none", "null", "-", "нет"):
+                    if key == "labels":
+                        out[key] = tuple(x.strip() for x in val.split(",") if x.strip() and x.strip().lower() != "none")
+                    elif key == "type":
+                        low = val.lower()
+                        out[key] = "Feature" if low.startswith("feat") else ("Task" if low.startswith("task") else "Bug")
+                    elif key == "priority":
+                        norm = val.strip().capitalize()
+                        if norm in ("Lowest", "Low", "Medium", "High", "Highest"):
+                            out[key] = norm
+                    elif key == "action":
+                        out[key] = "defer" if val.lower().startswith(("defer", "feature", "skip", "отлож")) else "fix"
+                    else:
+                        out[key] = val
+                matched = True
+                break
+        if not matched:
+            body_lines.append(line)
+    out["_body"] = "\n".join(body_lines).strip()
+    return out
+
+
+def cleanup_session_runtime_dirs(session_dir: Path | str | None) -> None:
+    """Remove sensitive/bulky runtime subdirs (gemini auth/db, workspace copy, pause flag) on session end."""
+    if not session_dir:
+        return
+    root = Path(session_dir)
+    if not root.is_dir():
+        return
+    for sub in ("gemini", "workspace"):
+        target = root / sub
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+    pause_file = root / "ctl" / "pause"
+    try:
+        pause_file.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def is_shell_or_tool_policy_rejection(exc: Exception) -> bool:
@@ -48,10 +129,12 @@ def _format_edit_prompt(
     history: list[dict[str, Any]],
     seeded_files: list[str],
     conflict_context: dict[str, Any] | None,
+    available_labels: tuple[str, ...] = (),
+    allow_defer: bool = False,
 ) -> str:
     lines: list[str] = [
         "You are a fully autonomous senior software engineer working in /workspace.",
-        "Solve the task end-to-end by editing files directly in /workspace. Do NOT ask the human for clarification or defer follow-up work.",
+        "Inspect the real codebase first. Do NOT ask the human for clarification.",
     ]
     if conflict_context:
         lines.append(
@@ -76,8 +159,27 @@ def _format_edit_prompt(
         "Follow each repo's runtime_hint strictly. Offline verification runs automatically after you finish."
     )
     lines.append(
+        "ENVIRONMENT & SHELL POLICY: This authoring container only has basic shell/Python tools — target project runtimes "
+        "(php, node, npm, composer, etc.) are NOT installed here and run automatically in the offline verification container afterward. "
+        "Do NOT search outside /workspace for missing runtimes, and NEVER run env/printenv/curl/wget/ssh or read /run, /etc, /proc, /sys, /root "
+        "(any violating command immediately aborts and discards the entire attempt)."
+    )
+    if allow_defer:
+        lbl_hint = f" Allowed labels (use ONLY from this list): {', '.join(available_labels)}." if available_labels else ""
+        lines.append(
+            "SINGLE-PASS TRIAGE + FIX: After inspecting the code, classify this ticket and start your final plain-text reply with these exact lines:\n"
+            "TICKET_TITLE: <clean concise title>\n"
+            "TICKET_TYPE: Bug|Feature|Task\n"
+            "TICKET_LABELS: <comma-separated labels or none>\n"
+            "TICKET_PRIORITY: Low|Medium|High|Highest\n"
+            "TICKET_ACTION: fix|defer\n"
+            "TICKET_SUMMARY: <1-3 concise sentences of technical context (original text will be preserved automatically)>\n"
+            f"Rule: If this is a bug, regression, crash, or small fix -> set TICKET_ACTION: fix and implement the fix directly in /workspace right now. "
+            f"If this is a new product feature (TICKET_TYPE: Feature) -> set TICKET_ACTION: defer and leave /workspace untouched.{lbl_hint}"
+        )
+    lines.append(
         language_instruction(profile.autonomy.report_language)
-        + "When edits are saved in /workspace, reply in plain text (no JSON needed): briefly state the root cause and what you changed."
+        + "Reply in plain text (no JSON needed): briefly state the root cause and what you changed."
     )
     lines.append("")
     lines.append(f"## Task: {task.key} — {task.title}")
@@ -133,41 +235,72 @@ class StageController:
         seed_overlay: dict[str, dict[str, str]] | None = None,
         conflict_context: dict[str, Any] | None = None,
         timeout_s: int = 1200,
-    ) -> tuple[PatchSet, int, float, str, dict[str, Any]]:
+        session_dir: Path | None = None,
+        resume_conversation_id: str = "",
+        resume_prompt: str = "",
+        tier_override: TierSpec | None = None,
+        available_labels: tuple[str, ...] = (),
+        allow_defer: bool = False,
+    ) -> tuple[PatchSet | None, int, float, str, dict[str, Any]]:
         """Run an isolated agentic coding session over /workspace and diff edits directly from disk."""
-        tier = self.router.select_worker_tier(profile.models, attempt=attempt, project_id=profile.id)
-        with tempfile.TemporaryDirectory(prefix=f"autofixer-agent-{profile.id}-") as tmp:
-            work_dir = Path(tmp) / "workspace"
-            baseline = workspace.export_sanitized_dir(work_dir)
+        tier = tier_override or self.router.select_worker_tier(profile.models, attempt=attempt, project_id=profile.id)
+        with ExitStack() as stack:
+            if session_dir is not None:
+                session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (session_dir / "gemini").mkdir(mode=0o700, parents=True, exist_ok=True)
+                (session_dir / "ctl").mkdir(mode=0o700, parents=True, exist_ok=True)
+                work_dir = session_dir / "workspace"
+            else:
+                tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"autofixer-agent-{profile.id}-"))
+                work_dir = Path(tmp) / "workspace"
+
+            resuming_existing = bool(resume_conversation_id and work_dir.is_dir())
             seeded_files: list[str] = []
-            if seed_overlay:
-                for alias, rel_map in sorted(seed_overlay.items()):
-                    if alias not in profile.repos:
-                        continue
-                    for rel, content in sorted(rel_map.items()):
-                        validate_edit_path(profile.repos[alias], rel)
-                        dest = work_dir / alias / rel
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        dest.write_text(content, encoding="utf-8")
-                        seeded_files.append(f"{alias}/{rel}")
+            if resuming_existing:
+                baseline = workspace.files_by_repo()
+            else:
+                if session_dir is not None and work_dir.exists():
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                baseline = workspace.export_sanitized_dir(work_dir)
+                if seed_overlay:
+                    for alias, rel_map in sorted(seed_overlay.items()):
+                        if alias not in profile.repos:
+                            continue
+                        for rel, content in sorted(rel_map.items()):
+                            validate_edit_path(profile.repos[alias], rel)
+                            dest = work_dir / alias / rel
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            dest.write_text(content, encoding="utf-8")
+                            seeded_files.append(f"{alias}/{rel}")
+
             mcp_tools = [
                 f"{srv.name}/{tname}"
                 for srv in profile.mcp_servers
                 for tname in srv.allowed_tools
             ]
-            prompt = _format_edit_prompt(
-                profile=profile,
-                task=task,
-                mcp_tools=mcp_tools,
-                history=history or [],
-                seeded_files=seeded_files,
-                conflict_context=conflict_context,
-            )
+            if resuming_existing:
+                prompt = (
+                    resume_prompt.strip()
+                    or "Оператор вернул управление автовыполнению. Продолжи и заверши решение задачи в /workspace, затем кратко опиши изменения."
+                )
+            else:
+                prompt = _format_edit_prompt(
+                    profile=profile,
+                    task=task,
+                    mcp_tools=mcp_tools,
+                    history=history or [],
+                    seeded_files=seeded_files,
+                    conflict_context=conflict_context,
+                    available_labels=available_labels,
+                    allow_defer=allow_defer,
+                )
             agentic = AgenticContext(
                 workspace_dir=work_dir,
                 mode="edit",
                 mcp_servers=profile.mcp_servers,
                 timeout_s=timeout_s,
+                session_dir=session_dir if tier.provider == "agy" else None,
+                resume_conversation_id=resume_conversation_id if tier.provider == "agy" else "",
             )
             try:
                 res, cost = self.router.invoke(
@@ -180,6 +313,8 @@ class StageController:
                     agentic=agentic,
                     stage=f"edit_{attempt}",
                 )
+            except SessionPausedError:
+                raise
             except OSError as exc:
                 try:
                     partial = collect_patch_from_dir(profile, baseline, work_dir)
@@ -207,13 +342,48 @@ class StageController:
                     {"cause": f"Updated {', '.join(edited[:5])}", "summary": f"Edited {', '.join(edited[:5])}", "edited_files": edited},
                 )
 
-            patch = collect_patch_from_dir(profile, baseline, work_dir)
-            edited = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
             reply = res.reply if isinstance(res.reply, dict) else {"text": str(res.reply or "")}
             raw_text = str(reply.get("summary") or reply.get("text") or "").strip()
-            cause = str(reply.get("cause") or "").strip()
+            triage = parse_ticket_triage(raw_text)
+            body_text = str(triage.get("_body") or "").strip() or raw_text
+            conv_id = str(res.metadata.get("conversation_id") or resume_conversation_id or "").strip()
+
+            if allow_defer and triage.get("action") == "defer":
+                try:
+                    patch_check = collect_patch_from_dir(profile, baseline, work_dir)
+                except ValueError:
+                    patch_check = None
+                if patch_check is None:
+                    return (
+                        None,
+                        res.total_tokens,
+                        cost,
+                        tier.model,
+                        {
+                            "action": "defer",
+                            "triage": triage,
+                            "summary": str(triage.get("summary") or body_text or "Отложено как фича").strip(),
+                            **({"conversation_id": conv_id} if conv_id else {}),
+                        },
+                    )
+
+            patch = collect_patch_from_dir(profile, baseline, work_dir)
+            edited = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
+            cause = str(reply.get("cause") or triage.get("summary") or "").strip()
             if not cause:
-                first_line = next((ln.strip(" -#*>") for ln in raw_text.splitlines() if ln.strip()), "")
+                first_line = next((ln.strip(" -#*>") for ln in body_text.splitlines() if ln.strip()), "")
                 cause = first_line[:300] if first_line else f"Updated {', '.join(edited[:5])}"
-            summary = raw_text or f"Edited {', '.join(edited[:5])}"
-            return patch, res.total_tokens, cost, tier.model, {"cause": cause, "summary": summary, "edited_files": edited}
+            summary = body_text or f"Edited {', '.join(edited[:5])}"
+            return (
+                patch,
+                res.total_tokens,
+                cost,
+                tier.model,
+                {
+                    "cause": cause,
+                    "summary": summary,
+                    "edited_files": edited,
+                    "triage": triage,
+                    **({"conversation_id": conv_id} if conv_id else {}),
+                },
+            )

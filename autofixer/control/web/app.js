@@ -11,11 +11,15 @@
 
   const STATUS_BUCKETS = [
     { id: "all", label: "Все", dot: "dot-muted" },
-    { id: "active", label: "В работе", dot: "dot-active" },
-    { id: "queued", label: "В очереди", dot: "dot-queued" },
-    { id: "attention", label: "На мердж", dot: "dot-attention" },
-    { id: "problem", label: "Ошибки", dot: "dot-problem" },
+    { id: "unlabeled", label: "Не размечено", dot: "dot-queued" },
+    { id: "deferred", label: "Отложено", dot: "dot-muted" },
+    { id: "ready", label: "В очереди", dot: "dot-queued" },
+    { id: "in_progress", label: "В работе", dot: "dot-active" },
+    { id: "in_review", label: "На ревью", dot: "dot-active" },
+    { id: "fixing", label: "На исправлении", dot: "dot-active" },
+    { id: "ready_to_merge", label: "На мердже", dot: "dot-attention" },
     { id: "done", label: "Готово", dot: "dot-done" },
+    { id: "needs_attention", label: "Требует внимания", dot: "dot-problem" },
   ];
 
   const SORT_OPTIONS = [
@@ -46,16 +50,25 @@
   ];
 
   const STATUS_LABELS = {
-    running: "в работе",
-    pr_conflict: "в работе",
-    queued: "в очереди",
-    approved: "в очереди",
-    paused: "в очереди",
+    unlabeled: "не размечено",
+    queued: "не размечено",
+    approved: "не размечено",
+    paused: "не размечено",
     held: "не брать",
-    published: "на мердж",
-    awaiting_approval: "на мердж",
-    in_review: "на мердж",
-    review: "на мердж",
+    deferred: "отложено",
+    feature: "отложено",
+    ready: "в очереди",
+    bug: "в очереди",
+    in_progress: "в работе",
+    running: "в работе",
+    in_review: "на ревью",
+    fixing: "на исправлении",
+    pr_conflict: "на исправлении",
+    ready_to_merge: "на мердже",
+    published: "на мердже",
+    awaiting_approval: "на мердже",
+    review: "на мердже",
+    done: "готово",
     merged: "готово",
     already_done: "готово",
     closed_externally: "готово",
@@ -63,14 +76,14 @@
     obsolete: "готово",
     completed: "готово",
     report_ready: "готово",
-    done: "готово",
-    failed: "ошибка",
-    blocked: "ошибка",
-    rejected: "ошибка",
-    needs_info: "ошибка",
-    needs_human: "ошибка",
-    not_reproducible: "ошибка",
-    budget_exhausted: "ошибка",
+    needs_attention: "требует внимания",
+    failed: "требует внимания",
+    blocked: "требует внимания",
+    rejected: "требует внимания",
+    needs_info: "требует внимания",
+    needs_human: "требует внимания",
+    not_reproducible: "требует внимания",
+    budget_exhausted: "требует внимания",
   };
 
   const MODE_LABELS = {
@@ -79,6 +92,19 @@
     note_and_requeue: "инфо + в работу",
     intake: "идея",
   };
+
+  const SESSION_STATUS_LABELS = {
+    running: "Работает",
+    pausing: "Останавливается…",
+    paused: "На паузе",
+    chatting: "Отвечает…",
+    resume_requested: "Возобновление…",
+    completed: "Завершена",
+    closed: "Закрыта",
+    failed: "Ошибка",
+  };
+
+  let sessionPollTimer = null;
 
   const LIMIT_FIELDS = [
     { key: "daily_cost_usd", label: "Дневной лимит (USD)", step: "0.5" },
@@ -93,7 +119,18 @@
     status: null,
     projects: [],
     tasks: [],
-    statusCounts: { all: 0, active: 0, queued: 0, attention: 0, problem: 0, done: 0 },
+    statusCounts: {
+      all: 0,
+      unlabeled: 0,
+      deferred: 0,
+      ready: 0,
+      in_progress: 0,
+      in_review: 0,
+      fixing: 0,
+      ready_to_merge: 0,
+      done: 0,
+      needs_attention: 0,
+    },
     archivedDoneCount: 0,
     filters: { statusGroup: "all", projectId: "", workType: "", query: "", sort: "attention", includeArchived: false },
     selectedTask: null,
@@ -763,6 +800,18 @@
             qPosLabel
               ? h("span", { class: "pill pill-queue" + (qPrio > 0 ? " pill-attention" : ""), title: qPosTip }, qPosLabel)
               : null,
+            task.live_session
+              ? h(
+                  "span",
+                  {
+                    class:
+                      "pill " +
+                      (task.live_session.status === "paused" ? "pill-session-paused" : "pill-session-live"),
+                    title: `Сессия исполнителя: ${SESSION_STATUS_LABELS[task.live_session.status] || task.live_session.status}`,
+                  },
+                  task.live_session.status === "paused" ? "⏸ Пауза" : "● Сессия"
+                )
+              : null,
             h("span", { class: "card-key" }, task.task_key),
             h("span", { class: isHeld ? "pill pill-held" : groupPillClass(task.status_group) }, statusBadgeText(task)),
             h("span", { class: "card-spacer" }),
@@ -841,6 +890,12 @@
       blockers.length > 0;
     const qPos = task.queue_position;
     const qPrio = Number(task.queue_priority || 0);
+    const liveSess = det.live_session || task.live_session || null;
+    const canPauseSess = Boolean(
+      liveSess &&
+        liveSess.interactive_supported &&
+        (liveSess.status === "running" || liveSess.status === "chatting")
+    );
 
     pane.append(
       h(
@@ -856,11 +911,36 @@
           "← К задачам"
         ),
         h("span", { class: "card-spacer" }),
+        liveSess
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm " + (liveSess.status === "paused" ? "btn-warn" : "btn-session-live"),
+                title: "Открыть живую сессию исполнителя задачи",
+                onclick: () =>
+                  openLiveSessionModal(liveSess.run_id, task.project_id, task.task_key, task.task_title || ""),
+              },
+              liveSess.status === "paused" ? "⏸ Сессия" : "● Сессия"
+            )
+          : null,
+        canPauseSess
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm btn-danger",
+                title: "Остановить текущий ход без завершения сессии, чтобы пообщаться с исполнителем",
+                onclick: () => pauseLiveSessionAction(liveSess.run_id),
+              },
+              "Пауза"
+            )
+          : null,
         h(
           "button",
           {
             type: "button",
-            class: "btn-sm",
+            class: "btn-sm" + (liveSess ? " btn-secondary" : ""),
             onclick: () => openTaskDialog(task.project_id, task.task_key, task.task_title || ""),
           },
           task.messages_count > 0 ? `Диалог (${task.messages_count})` : "Диалог"
@@ -1985,7 +2065,15 @@
 
   // --- Modals & Full-Panel Inline Dialogs ---
 
+  function stopSessionPolling() {
+    if (sessionPollTimer) {
+      clearInterval(sessionPollTimer);
+      sessionPollTimer = null;
+    }
+  }
+
   function closeModal() {
+    stopSessionPolling();
     state.modal = null;
     $("modalBackdrop").classList.add("hidden");
     $("modalBox").innerHTML = "";
@@ -2100,6 +2188,172 @@
           h("button", { type: "button", class: "btn-sm", disabled: m.busy, onclick: () => saveLimits(false) }, m.busy ? "Сохранение..." : "Сохранить")
         )
       );
+      return;
+    }
+
+    if (m.type === "session") {
+      backdrop.classList.add("hidden");
+      box.innerHTML = "";
+      const host = dlgPane || box;
+      host.classList.remove("hidden");
+      host.innerHTML = "";
+      syncMobileNav();
+
+      const sess = m.session || {};
+      const st = String(sess.status || "running");
+      const stLabel = SESSION_STATUS_LABELS[st] || st;
+      const canPause = Boolean(sess.interactive_supported) && (st === "running" || st === "chatting");
+      const isPaused = st === "paused";
+      const canChat = isPaused && Boolean(sess.interactive_supported);
+
+      const thread = h("div", { class: "dialog-thread", id: "liveSessionThread" });
+      renderLiveSessionEventsInto(thread, m.events || [], sess);
+
+      const ta = h("textarea", {
+        id: "liveSessionDraft",
+        rows: "3",
+        disabled: !canChat || m.actionBusy,
+        placeholder: canChat
+          ? "Напишите исполнителю задачи (Ctrl+Enter — отправить)..."
+          : st === "running" || st === "chatting"
+            ? "Исполнитель сейчас работает — нажмите «Пауза», чтобы остановить ход и написать ему..."
+            : st === "pausing"
+              ? "Останавливаем текущий ход исполнителя..."
+              : !sess.interactive_supported
+                ? "Интерактивная пауза и чат доступны только для провайдера agy."
+                : "Сессия недоступна для отправки сообщений.",
+        value: m.draft || "",
+        oninput: (e) => { m.draft = e.target.value; },
+        onkeydown: (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && canChat && !m.actionBusy) {
+            e.preventDefault();
+            sendLiveSessionMessageAction();
+          }
+        },
+      });
+
+      const headerActions = [];
+      if (canPause) {
+        headerActions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "btn-sm btn-danger",
+              disabled: m.actionBusy,
+              title: "Остановить текущий ход, не закрывая сессию",
+              onclick: () => pauseLiveSessionAction(m.runId),
+            },
+            "Пауза"
+          )
+        );
+      }
+      if (isPaused) {
+        headerActions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "btn-sm",
+              disabled: m.actionBusy,
+              title: "Вернуть управление агенту, чтобы он продолжил и завершил задачу",
+              onclick: () => resumeLiveSessionAction(m.runId, "continue"),
+            },
+            "Продолжить"
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "btn-sm btn-secondary",
+              disabled: m.actionBusy,
+              title: "Пропустить доп. правки и сразу прогнать проверку, ревью и публикацию текущих файлов",
+              onclick: () => resumeLiveSessionAction(m.runId, "verify_now"),
+            },
+            "Проверить и PR"
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "btn-sm btn-danger",
+              disabled: m.actionBusy,
+              title: "Закрыть сессию и очистить временные файлы",
+              onclick: () => closeLiveSessionAction(m.runId),
+            },
+            "Закрыть"
+          )
+        );
+      }
+
+      const subParts = [
+        m.title || "",
+        sess.model ? `модель: ${sess.model}` : "",
+        sess.conversation_id ? `conv: ${String(sess.conversation_id).slice(0, 8)}` : "",
+      ].filter(Boolean);
+
+      host.append(
+        h(
+          "div",
+          { class: "dialog-pane-head" },
+          h("button", { type: "button", class: "btn-sm btn-secondary", onclick: closeModal }, "← Назад"),
+          h(
+            "div",
+            { class: "dialog-pane-title" },
+            h(
+              "div",
+              { class: "card-row wrap" },
+              h("h2", {}, `Сессия: ${m.projectId}/${m.taskKey}`),
+              h(
+                "span",
+                { class: "pill " + (isPaused ? "pill-session-paused" : st === "running" || st === "chatting" ? "pill-session-live" : "") },
+                stLabel
+              )
+            ),
+            subParts.length ? h("div", { class: "card-meta" }, subParts.join(" · ")) : null
+          )
+        ),
+        headerActions.length ? h("div", { class: "session-toolbar" }, ...headerActions) : null,
+        h(
+          "div",
+          { class: "dialog-pane-body" },
+          m.error ? h("div", { class: "error-banner", style: { margin: 0, display: "block" } }, m.error) : null,
+          sess.last_error ? h("div", { class: "error-banner", style: { margin: 0, display: "block" } }, sess.last_error) : null,
+          m.notice ? h("div", { class: "notice-ok" }, m.notice) : null,
+          thread
+        ),
+        h(
+          "div",
+          { class: "dialog-pane-composer" },
+          ta,
+          h(
+            "div",
+            { class: "dialog-pane-actions" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm btn-secondary",
+                disabled: m.busy,
+                onclick: () => pollLiveSessionEvents(true),
+              },
+              "↻ Обновить"
+            ),
+            h("span", { class: "card-spacer" }),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "btn-sm",
+                disabled: !canChat || m.actionBusy,
+                onclick: () => sendLiveSessionMessageAction(),
+              },
+              m.actionBusy ? "Отправка..." : "Отправить исполнителю"
+            )
+          )
+        )
+      );
+      thread.scrollTop = thread.scrollHeight;
       return;
     }
 
@@ -2328,6 +2582,266 @@
     } finally {
       m.busy = false;
       renderModal();
+    }
+  }
+
+  function renderLiveSessionEventsInto(thread, events, sess) {
+    thread.innerHTML = "";
+    if (!events.length) {
+      thread.append(
+        h(
+          "div",
+          { class: "empty-state" },
+          sess?.status === "running"
+            ? "Ожидание первых шагов исполнителя..."
+            : "Событий сессии пока нет."
+        )
+      );
+      return;
+    }
+    for (const ev of events) {
+      const kind = String(ev.kind || "");
+      const ts = String(ev.ts || "").slice(11, 19);
+      if (kind === "operator_message") {
+        thread.append(
+          h(
+            "div",
+            { class: "msg-bubble" },
+            h(
+              "div",
+              { class: "msg-meta" },
+              h("strong", {}, "Оператор"),
+              h("span", { class: "pill" }, "в сессию"),
+              h("span", { class: "card-spacer" }),
+              h("span", {}, ts)
+            ),
+            h("div", { class: "msg-content" }, ev.text || "")
+          )
+        );
+      } else if (kind === "agent_message" || kind === "agent_progress" || kind === "turn_done") {
+        thread.append(
+          h(
+            "div",
+            { class: "msg-bubble ai" },
+            h(
+              "div",
+              { class: "msg-meta" },
+              h("strong", { style: { color: "#60a5fa" } }, "Исполнитель"),
+              kind === "agent_progress" ? h("span", { class: "pill" }, "пишет…") : null,
+              h("span", { class: "card-spacer" }),
+              h("span", {}, ts)
+            ),
+            h("div", { class: "msg-content" }, ev.text || "")
+          )
+        );
+      } else if (kind === "tool_start" || kind === "tool_done") {
+        thread.append(
+          h(
+            "div",
+            { class: "session-tool" },
+            h("span", { class: "pill" }, kind === "tool_start" ? `▶ ${ev.tool_name || "tool"}` : `✓ ${ev.tool_name || "tool"}`),
+            ev.detail ? h("span", { class: "session-tool-detail" }, ev.detail) : null,
+            h("span", { class: "card-spacer" }),
+            h("span", { class: "dim" }, ts)
+          )
+        );
+      } else if (kind === "paused" || kind === "resumed" || kind === "closed" || kind === "init" || kind === "error") {
+        const labelMap = {
+          init: `Сессия запущена (${ev.model || ""})`,
+          paused: "Выполнение поставлено на паузу — сессия активна, можно писать исполнителю",
+          resumed: `Управление возвращено автовыполнению (${ev.mode || "continue"})${ev.text ? `: ${ev.text}` : ""}`,
+          closed: "Сессия закрыта оператором",
+          error: `Ошибка: ${ev.text || ""}`,
+        };
+        thread.append(
+          h(
+            "div",
+            { class: "session-event" + (kind === "error" ? " session-event-err" : "") },
+            h("span", {}, labelMap[kind] || kind),
+            h("span", { class: "card-spacer" }),
+            h("span", { class: "dim" }, ts)
+          )
+        );
+      }
+    }
+  }
+
+  async function openLiveSessionModal(runId, projectId, taskKey, title) {
+    stopSessionPolling();
+    state.modal = {
+      type: "session",
+      runId,
+      projectId,
+      taskKey,
+      title,
+      session: null,
+      events: [],
+      lastSeq: 0,
+      busy: true,
+      actionBusy: false,
+      error: "",
+      notice: "",
+      draft: "",
+    };
+    renderModal();
+    await pollLiveSessionEvents(true);
+    sessionPollTimer = setInterval(() => {
+      if (!state.modal || state.modal.type !== "session") {
+        stopSessionPolling();
+        return;
+      }
+      pollLiveSessionEvents(false);
+    }, 1500);
+  }
+
+  async function pollLiveSessionEvents(forceFull) {
+    const m = state.modal;
+    if (!m || m.type !== "session") return;
+    try {
+      const after = forceFull ? 0 : m.lastSeq || 0;
+      const res = await api(
+        `/api/v1/runs/${encodeURIComponent(m.runId)}/session/events?after_seq=${after}&limit=250`
+      );
+      const prevStatus = m.session?.status || "";
+      const prevConv = m.session?.conversation_id || "";
+      m.session = res.session || m.session;
+      const incoming = Array.isArray(res.events) ? res.events : [];
+      if (forceFull) {
+        m.events = incoming;
+      } else if (incoming.length) {
+        m.events = m.events.concat(incoming).slice(-400);
+      }
+      m.lastSeq = Number(res.last_seq ?? m.lastSeq);
+      m.busy = false;
+      m.error = "";
+      const newStatus = m.session?.status || "";
+      const newConv = m.session?.conversation_id || "";
+      if (forceFull || prevStatus !== newStatus || prevConv !== newConv) {
+        renderModal();
+      } else if (incoming.length) {
+        const thread = $("liveSessionThread");
+        if (thread) {
+          const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
+          renderLiveSessionEventsInto(thread, m.events, m.session);
+          if (atBottom) thread.scrollTop = thread.scrollHeight;
+        }
+      }
+    } catch (err) {
+      m.busy = false;
+      m.error = String(err);
+      renderModal();
+    }
+  }
+
+  async function pauseLiveSessionAction(runId) {
+    const m = state.modal && state.modal.type === "session" ? state.modal : null;
+    if (m) {
+      m.actionBusy = true;
+      m.error = "";
+      m.notice = "Останавливаем текущий ход без закрытия сессии...";
+      renderModal();
+    }
+    try {
+      const res = await api(`/api/v1/runs/${encodeURIComponent(runId)}/session/pause`, "POST", {});
+      if (m) {
+        m.session = res.session || m.session;
+        m.notice = "Сигнал паузы отправлен, ждём остановки хода...";
+      }
+      await refreshAll();
+    } catch (err) {
+      if (m) m.error = String(err);
+      else showError(err);
+    } finally {
+      if (m) {
+        m.actionBusy = false;
+        renderModal();
+      }
+    }
+  }
+
+  async function sendLiveSessionMessageAction() {
+    const m = state.modal;
+    if (!m || m.type !== "session" || m.actionBusy) return;
+    const text = String(m.draft || "").trim();
+    if (!text) {
+      m.error = "Введите сообщение для исполнителя";
+      renderModal();
+      return;
+    }
+    m.actionBusy = true;
+    m.error = "";
+    m.notice = "Отправлено исполнителю...";
+    renderModal();
+    try {
+      const res = await api(`/api/v1/runs/${encodeURIComponent(m.runId)}/session/message`, "POST", { text });
+      m.session = res.session || m.session;
+      m.draft = "";
+      m.notice = "";
+      await pollLiveSessionEvents(false);
+    } catch (err) {
+      m.error = String(err);
+      m.notice = "";
+    } finally {
+      m.actionBusy = false;
+      renderModal();
+    }
+  }
+
+  async function resumeLiveSessionAction(runId, mode) {
+    const m = state.modal && state.modal.type === "session" ? state.modal : null;
+    const prompt = m ? String(m.draft || "").trim() : "";
+    if (m) {
+      m.actionBusy = true;
+      m.error = "";
+      renderModal();
+    }
+    try {
+      const res = await api(`/api/v1/runs/${encodeURIComponent(runId)}/session/resume`, "POST", {
+        mode: mode || "continue",
+        prompt,
+      });
+      if (m) {
+        m.session = res.session || m.session;
+        m.draft = "";
+        m.notice =
+          mode === "verify_now"
+            ? "Поставлено в очередь на проверку, ревью и публикацию"
+            : "Поставлено в очередь на продолжение автовыполнения";
+      }
+      await refreshAll();
+    } catch (err) {
+      if (m) m.error = String(err);
+      else showError(err);
+    } finally {
+      if (m) {
+        m.actionBusy = false;
+        renderModal();
+      }
+    }
+  }
+
+  async function closeLiveSessionAction(runId) {
+    const m = state.modal && state.modal.type === "session" ? state.modal : null;
+    if (m) {
+      m.actionBusy = true;
+      m.error = "";
+      renderModal();
+    }
+    try {
+      const res = await api(`/api/v1/runs/${encodeURIComponent(runId)}/session/close`, "POST", { requeue: false });
+      if (m) {
+        m.session = res.session || m.session;
+        m.notice = "Сессия закрыта";
+      }
+      await refreshAll();
+    } catch (err) {
+      if (m) m.error = String(err);
+      else showError(err);
+    } finally {
+      if (m) {
+        m.actionBusy = false;
+        renderModal();
+      }
     }
   }
 

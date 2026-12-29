@@ -147,13 +147,78 @@ class TestTrackersAndPoller(unittest.TestCase):
         )
         tasks = vibe.list_pending()
         self.assertEqual(len(tasks), 1)
-        self.assertEqual(calls[0], ("list_tasks", {"projectKey": "DEMO", "column": "TO DO", "sort": "createdAsc", "limit": 100, "assigneeId": "me"}))
+        list_calls = [args for tool, args in calls if tool == "list_tasks"]
+        self.assertEqual(list_calls[0], {"projectKey": "DEMO", "column": "TO DO", "sort": "createdAsc", "limit": 100, "assigneeId": "me"})
 
         created = vibe.create_task(title="New bug", description="Details", idempotency_key="idem-assignee-1")
         self.assertEqual(created.key, "DEMO-2")
         create_call = [args for tool, args in calls if tool == "create_task"][0]
         self.assertEqual(create_call["teamId"], "General")
         self.assertEqual(create_call["assigneeId"], "me")
+
+    def test_vibe_nine_column_mapping_and_four_column_team_fallback(self):
+        def transport(tool, args):
+            if tool == "get_project" and args.get("section") == "columns":
+                return {
+                    "byTeam": [
+                        {
+                            "team": {"id": "t-full", "name": "Full9"},
+                            "columns": [
+                                {"name": c}
+                                for c in (
+                                    "Не размечено",
+                                    "Отложено",
+                                    "В очереди",
+                                    "В работе",
+                                    "На ревью",
+                                    "На исправлении",
+                                    "На мердже",
+                                    "Готово",
+                                    "Требует внимания",
+                                )
+                            ],
+                        },
+                        {
+                            "team": {"id": "t-basic", "name": "Basic4"},
+                            "columns": [{"name": c} for c in ("TO DO", "IN PROGRESS", "Отложено", "DONE")],
+                        },
+                    ]
+                }
+            if tool == "get_project" and args.get("section") == "labels":
+                return {"labels": [{"name": "vk"}, {"name": "js"}]}
+            if tool == "list_tasks":
+                col = args.get("column")
+                if col == "В очереди":
+                    return {"items": [{"key": "DEMO-B1", "version": 1, "title": "Ready", "columnName": "В очереди"}]}
+                if col == "Не размечено":
+                    return {"items": [{"key": "DEMO-U1", "version": 1, "title": "Raw", "columnName": "Не размечено"}]}
+                return {"items": []}
+            return {}
+
+        vibe = VibeTracker(
+            TrackerConfig(board_id="v9", type="vibe", project="DEMO", assignee="me"),
+            transport=transport,
+            discover_columns=True,
+        )
+        # 1-to-1 exact 9 columns for Full9 team
+        self.assertEqual(vibe.resolve_column_for_stage("unlabeled", team="Full9"), "Не размечено")
+        self.assertEqual(vibe.resolve_column_for_stage("deferred", team="Full9"), "Отложено")
+        self.assertEqual(vibe.resolve_column_for_stage("ready", team="Full9"), "В очереди")
+        self.assertEqual(vibe.resolve_column_for_stage("in_progress", team="Full9"), "В работе")
+        self.assertEqual(vibe.resolve_column_for_stage("in_review", team="Full9"), "На ревью")
+        self.assertEqual(vibe.resolve_column_for_stage("fixing", team="Full9"), "На исправлении")
+        self.assertEqual(vibe.resolve_column_for_stage("ready_to_merge", team="Full9"), "На мердже")
+        self.assertEqual(vibe.resolve_column_for_stage("done", team="Full9"), "Готово")
+        self.assertEqual(vibe.resolve_column_for_stage("needs_attention", team="Full9"), "Требует внимания")
+        # Safe fallback for Basic4 team without VALIDATION failures
+        self.assertEqual(vibe.resolve_column_for_stage("deferred", team="Basic4"), "Отложено")
+        self.assertEqual(vibe.resolve_column_for_stage("in_review", team="Basic4"), "IN PROGRESS")
+        self.assertEqual(vibe.resolve_column_for_stage("needs_attention", team="Basic4"), "Отложено")
+        self.assertEqual(vibe.resolve_column_for_stage("done", team="Basic4"), "DONE")
+        # Queue polling prioritizes В очереди ahead of Не размечено and skips Отложено
+        pending = vibe.list_pending()
+        self.assertEqual([t.key for t in pending], ["DEMO-B1", "DEMO-U1"])
+        self.assertEqual(vibe.list_project_labels(), ("vk", "js"))
 
     def test_trackers_hydrate_created_at_and_comments_on_get_task_only(self):
         vibe_calls = []

@@ -86,7 +86,7 @@ class MultiBoardPoller:
             if lease is not None:
                 lease.acquire(lease_key, token)
             current = adapter.get_task(task.key)
-            if current.status != adapter.config.todo:
+            if current.status not in {adapter.config.todo, "Не размечено", "В очереди"}:
                 if lease is not None:
                     lease.close()
                 return None

@@ -133,7 +133,7 @@ class SupervisorEngine:
         cutoff_stale = now - timedelta(minutes=stale_run_minutes)
         cutoff_dead_grace = now - timedelta(minutes=2)
         for run in self.store.list_runs(limit=100):
-            if run.get("status") != "running":
+            if run.get("status") not in ("running", "in_progress", "in_review", "fixing"):
                 continue
             last_activity = _parse_iso(str(run.get("updated_at", "")))
             for ev in self.store.list_events(run_id=str(run["run_id"]), limit=5):

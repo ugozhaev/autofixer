@@ -75,9 +75,11 @@ class VibeTracker:
         transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         home: Path | None = None,
         use_active_sprint: bool = False,
+        discover_columns: bool | None = None,
     ):
         self.config = config
         self.use_active_sprint = use_active_sprint
+        self._discover_columns = (transport is None) if discover_columns is None else bool(discover_columns)
         self.capabilities = TrackerCapabilities(
             optimistic_locking=True,
             idempotency_keys=True,
@@ -90,6 +92,10 @@ class VibeTracker:
         self._headers: dict[str, str] = {}
         self._initialized = False
         self._default_team: str | None = None
+        self._project_columns_loaded: bool = False
+        self._columns_by_team: dict[str, set[str]] = {}
+        self._all_columns: set[str] = set()
+        self._project_labels: tuple[str, ...] | None = None
 
     def _ensure_session(self) -> None:
         if self._initialized:
@@ -215,6 +221,12 @@ class VibeTracker:
             sprint_id = str(sprint_raw.get("id") or sprint_raw.get("name") or "")
         elif item.get("sprintId"):
             sprint_id = str(item["sprintId"])
+        team_raw = item.get("team")
+        team_name = ""
+        if isinstance(team_raw, dict):
+            team_name = str(team_raw.get("name") or team_raw.get("id") or "")
+        elif team_raw:
+            team_name = str(team_raw)
         return Task(
             board_id=self.config.board_id,
             key=str(item["key"]),
@@ -229,6 +241,7 @@ class VibeTracker:
             created_at=str(item.get("createdAt") or item.get("created_at") or ""),
             updated_at=str(item.get("updatedAt") or item.get("updated_at") or ""),
             sprint_id=sprint_id,
+            team=team_name,
         )
 
     def _list_tasks_page(self, base_params: dict[str, Any]) -> list[Task]:
@@ -263,32 +276,185 @@ class VibeTracker:
         self._default_team = ""
         return ""
 
+    def _load_project_columns(self) -> None:
+        if self._project_columns_loaded:
+            return
+        self._project_columns_loaded = True
+        if not self._discover_columns or not self.config.project:
+            return
+        try:
+            data = self._call("get_project", {"projectKey": self.config.project, "section": "columns"})
+        except (TrackerError, KeyError, TypeError):
+            return
+        for entry in data.get("byTeam") or []:
+            if not isinstance(entry, dict):
+                continue
+            team_info = entry.get("team") or {}
+            cols = {
+                str(c.get("name", "")).strip()
+                for c in (entry.get("columns") or [])
+                if isinstance(c, dict) and str(c.get("name", "")).strip()
+            }
+            if not cols:
+                continue
+            self._all_columns.update(cols)
+            for key in (team_info.get("name"), team_info.get("id")):
+                if key:
+                    self._columns_by_team[str(key).strip()] = cols
+
+    def list_project_labels(self) -> tuple[str, ...]:
+        if self._project_labels is not None:
+            return self._project_labels
+        if not self._discover_columns or not self.config.project:
+            self._project_labels = ()
+            return ()
+        try:
+            data = self._call("get_project", {"projectKey": self.config.project, "section": "labels"})
+        except (TrackerError, KeyError, TypeError):
+            self._project_labels = ()
+            return ()
+        names = tuple(
+            str(lbl.get("name", "")).strip()
+            for lbl in (data.get("labels") or [])
+            if isinstance(lbl, dict) and str(lbl.get("name", "")).strip()
+        )
+        self._project_labels = names
+        return names
+
+    def _team_columns(self, team: str = "") -> set[str]:
+        self._load_project_columns()
+        t = (team or self.config.team or "").strip()
+        if t and t in self._columns_by_team:
+            return self._columns_by_team[t]
+        return self._all_columns
+
+    def resolve_column_for_stage(self, stage: str, *, team: str = "") -> str:
+        """Resolve one of the 9 canonical pipeline stages to the best matching real Vibe column."""
+        candidates_map: dict[str, list[str]] = {
+            "unlabeled": ["Не размечено", self.config.todo, "TO DO"],
+            "deferred": ["Отложено"],
+            "ready": ["В очереди", self.config.todo, "TO DO"],
+            "in_progress": ["В работе", self.config.progress, "IN PROGRESS"],
+            "in_review": ["На ревью", self.config.review, "CODE REVIEW", "В работе", "IN PROGRESS"],
+            "fixing": ["На исправлении", self.config.rework, "НА ДОРАБОТКЕ", "В работе", "IN PROGRESS"],
+            "ready_to_merge": ["На мердже", self.config.review, "CODE REVIEW", "В работе", "IN PROGRESS"],
+            "done": ["Готово", self.config.done, "DONE"],
+            "needs_attention": ["Требует внимания", self.config.rework, "НА ДОРАБОТКЕ", "Отложено"],
+        }
+        candidates = [c for c in candidates_map.get(stage, [stage]) if c]
+        avail = self._team_columns(team)
+        if avail:
+            for cand in candidates:
+                if cand in avail:
+                    return cand
+            return ""
+        # Fallback when column discovery was not available (e.g. unit test mock without get_project)
+        legacy_defaults = {
+            "unlabeled": self.config.todo,
+            "deferred": "Отложено",
+            "ready": "В очереди",
+            "in_progress": self.config.progress,
+            "in_review": self.config.review,
+            "fixing": self.config.rework,
+            "ready_to_merge": self.config.review,
+            "done": self.config.done,
+            "needs_attention": self.config.rework,
+        }
+        return legacy_defaults.get(stage, candidates[0] if candidates else "")
+
+    def set_stage(self, task: Task, stage: str, *, idempotency_key: str) -> Task:
+        target_col = self.resolve_column_for_stage(stage, team=task.team)
+        if not target_col or target_col == task.status:
+            return task
+        return self.transition(task, target_col, idempotency_key=idempotency_key)
+
+    def _resolve_column_name(self, column: str, *, team: str = "") -> str:
+        """Map an explicit column name to an available column on the task's team when column catalog is known."""
+        if not column:
+            return ""
+        avail = self._team_columns(team)
+        if not avail or column in avail:
+            return column
+        # Map known aliases / canonical stages to an existing team column
+        alias_to_stage = {
+            self.config.todo: "unlabeled",
+            "TO DO": "unlabeled",
+            "Не размечено": "unlabeled",
+            "Отложено": "deferred",
+            "В очереди": "ready",
+            self.config.progress: "in_progress",
+            "IN PROGRESS": "in_progress",
+            "В работе": "in_progress",
+            "На ревью": "in_review",
+            "На исправлении": "fixing",
+            self.config.review: "ready_to_merge",
+            "CODE REVIEW": "ready_to_merge",
+            "На мердже": "ready_to_merge",
+            self.config.rework: "needs_attention",
+            "НА ДОРАБОТКЕ": "needs_attention",
+            "Требует внимания": "needs_attention",
+            self.config.done: "done",
+            "DONE": "done",
+            "Готово": "done",
+        }
+        stage = alias_to_stage.get(column)
+        if stage:
+            return self.resolve_column_for_stage(stage, team=team)
+        return ""
+
     def list_pending(self) -> list[Task]:
-        params: dict[str, Any] = {
+        base_params: dict[str, Any] = {
             "projectKey": self.config.project,
-            "column": self.config.todo,
             "sort": "createdAsc",
             "limit": 100,
         }
         if self.config.assignee:
-            params["assigneeId"] = self.config.assignee
+            base_params["assigneeId"] = self.config.assignee
         if self.config.team:
-            params["teamId"] = self.config.team
+            base_params["teamId"] = self.config.team
         if self.config.labels:
-            params["labels"] = list(self.config.labels)
+            base_params["labels"] = list(self.config.labels)
         if self.config.task_types:
-            params["type"] = list(self.config.task_types)
-        if not self.use_active_sprint:
-            return self._list_tasks_page(params)
+            base_params["type"] = list(self.config.task_types)
 
-        active_tasks: list[Task] = []
-        try:
-            active_tasks = self._list_tasks_page(dict(params, sprintId="active"))
-        except TrackerError:
-            active_tasks = []
-        all_tasks = self._list_tasks_page(params)
-        seen = {t.key for t in active_tasks}
-        return active_tasks + [t for t in all_tasks if t.key not in seen]
+        self._load_project_columns()
+        if self._all_columns:
+            # Poll queue columns in priority order: В очереди first, then Не размечено / configured todo / TO DO. Never poll Отложено.
+            queue_cols = [
+                c
+                for c in dict.fromkeys(["В очереди", "Не размечено", self.config.todo, "TO DO"])
+                if c and c in self._all_columns
+            ]
+        else:
+            queue_cols = [self.config.todo]
+
+        def _fetch_for_col(col: str) -> list[Task]:
+            params = dict(base_params, column=col)
+            if not self.use_active_sprint:
+                return self._list_tasks_page(params)
+            active_tasks: list[Task] = []
+            try:
+                active_tasks = self._list_tasks_page(dict(params, sprintId="active"))
+            except TrackerError:
+                active_tasks = []
+            all_tasks = self._list_tasks_page(params)
+            seen_k = {t.key for t in active_tasks}
+            return active_tasks + [t for t in all_tasks if t.key not in seen_k]
+
+        combined: list[Task] = []
+        seen_keys: set[str] = set()
+        for col in queue_cols:
+            try:
+                batch = _fetch_for_col(col)
+            except TrackerError:
+                if col == self.config.todo and not combined:
+                    raise
+                continue
+            for t in batch:
+                if t.key not in seen_keys:
+                    seen_keys.add(t.key)
+                    combined.append(t)
+        return combined
 
     def list_sprints(
         self,
@@ -360,6 +526,7 @@ class VibeTracker:
             created_at=mapped.created_at or original.created_at,
             updated_at=mapped.updated_at or original.updated_at,
             sprint_id=mapped.sprint_id or original.sprint_id,
+            team=mapped.team or original.team,
             comments=mapped.comments or original.comments,
             metadata={**original.metadata, **mapped.metadata},
         )
@@ -430,26 +597,37 @@ class VibeTracker:
             created_at=task.created_at,
             updated_at=task.updated_at,
             sprint_id=task.sprint_id,
+            team=task.team,
             comments=tuple(comments),
             metadata=task.metadata,
         )
 
     def claim(self, task: Task, *, idempotency_key: str) -> Task:
-        return self.transition(task, self.config.progress, idempotency_key=idempotency_key)
+        return self.set_stage(task, "in_progress", idempotency_key=idempotency_key)
 
     def post_comment(self, key: str, content: str, *, idempotency_key: str) -> None:
+        safe_content = (content or "").strip()[:4500]
+        if not safe_content:
+            return
         self._call(
             "save_task_comment",
-            {"taskKey": key, "content": content, "idempotencyKey": normalize_vibe_idempotency_key(idempotency_key)},
+            {"taskKey": key, "content": safe_content, "idempotencyKey": normalize_vibe_idempotency_key(idempotency_key)},
         )
 
     def transition(self, task: Task, column: str, *, idempotency_key: str) -> Task:
-        return self.update_task(task, column=column, idempotency_key=idempotency_key)
+        resolved = self._resolve_column_name(column, team=task.team)
+        if not resolved or resolved == task.status:
+            return task
+        return self.update_task(task, column=resolved, idempotency_key=idempotency_key)
 
     def update_task(
         self,
         task: Task,
         *,
+        title: str | None = None,
+        task_type: str | None = None,
+        labels: tuple[str, ...] | list[str] | None = None,
+        priority: str | None = None,
         description: str | None = None,
         column: str | None = None,
         idempotency_key: str,
@@ -459,18 +637,34 @@ class VibeTracker:
             "expectedVersion": task.version,
             "idempotencyKey": normalize_vibe_idempotency_key(idempotency_key),
         }
+        if title is not None and title.strip():
+            params["title"] = title.strip()[:200]
+        if task_type is not None and task_type.strip() in ("Task", "Bug", "Story", "Feature"):
+            params["type"] = task_type.strip()
+        if priority is not None and priority.strip() in ("Lowest", "Low", "Medium", "High", "Highest"):
+            params["priority"] = priority.strip()
+        if labels is not None:
+            valid = set(self.list_project_labels())
+            cleaned = [str(x).strip() for x in labels if str(x).strip()]
+            if valid:
+                cleaned = [x for x in cleaned if x in valid]
+            if cleaned:
+                params["labelIds"] = list(dict.fromkeys(cleaned))
         if description is not None:
-            params["description"] = description
+            params["description"] = description[:95000]
             params["contentFormat"] = "markdown"
         if column:
-            params["column"] = column
-        if "description" not in params and "column" not in params:
+            resolved = self._resolve_column_name(column, team=task.team)
+            if resolved and resolved != task.status:
+                params["column"] = resolved
+        mutating_keys = {"title", "type", "priority", "labelIds", "description", "column"}
+        if not (mutating_keys & set(params)):
             return task
         ack = self._call("update_task", params)
         updated = ack.get("task") or {}
         if updated.get("key") != task.key or int(updated.get("version", 0)) <= task.version:
             raise TrackerError("unconfirmed task update")
-        merged = self._merge_updated(task, updated, fallback_status=column or task.status)
+        merged = self._merge_updated(task, updated, fallback_status=params.get("column") or task.status)
         if description is not None and not merged.description:
             merged = Task(
                 board_id=merged.board_id,
@@ -486,6 +680,7 @@ class VibeTracker:
                 created_at=merged.created_at,
                 updated_at=merged.updated_at,
                 sprint_id=merged.sprint_id,
+                team=merged.team,
                 comments=merged.comments,
                 metadata=merged.metadata,
             )
@@ -503,16 +698,17 @@ class VibeTracker:
     ) -> Task:
         idem = normalize_vibe_idempotency_key(idempotency_key or f"autofixer-create-{uuid.uuid4()}")
         clean_title = title.strip()[:200] or "Untitled task"
+        team_id = self._resolve_create_team()
+        initial_col = self.resolve_column_for_stage("unlabeled", team=team_id) or self.config.todo
         params: dict[str, Any] = {
             "projectKey": self.config.project,
             "title": clean_title,
             "description": description,
             "contentFormat": "markdown",
             "type": task_type,
-            "column": self.config.todo,
+            "column": initial_col,
             "idempotencyKey": idem,
         }
-        team_id = self._resolve_create_team()
         if team_id:
             params["teamId"] = team_id
         if self.config.assignee:

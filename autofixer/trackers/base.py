@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 import threading
 from typing import Any, Protocol
 
-from ..core.models import SprintInfo, Task, TrackerConfig
+from ..core.models import PIPELINE_STAGE_LABELS, SprintInfo, Task, TrackerConfig
 
 
 class TrackerError(RuntimeError):
@@ -146,9 +146,10 @@ class InMemoryTracker:
 
     def list_pending(self) -> list[Task]:
         with self._lock:
+            queue_cols = {self.config.todo, "Не размечено", "В очереди"}
             result = []
             for task in self._tasks.values():
-                if task.status != self.config.todo:
+                if task.status not in queue_cols:
                     continue
                 if self.config.assignee and task.assignee != self.config.assignee:
                     continue
@@ -161,6 +162,29 @@ class InMemoryTracker:
                 backlog = [t for t in result if t.sprint_id != sid]
                 return in_sprint + backlog
             return result
+
+    def list_project_labels(self) -> tuple[str, ...]:
+        return ()
+
+    def resolve_column_for_stage(self, stage: str, *, team: str = "") -> str:
+        mapping = {
+            "unlabeled": self.config.todo,
+            "deferred": PIPELINE_STAGE_LABELS["deferred"],
+            "ready": PIPELINE_STAGE_LABELS["ready"],
+            "in_progress": self.config.progress,
+            "in_review": PIPELINE_STAGE_LABELS["in_review"],
+            "fixing": PIPELINE_STAGE_LABELS["fixing"],
+            "ready_to_merge": self.config.review,
+            "done": self.config.done,
+            "needs_attention": self.config.rework,
+        }
+        return mapping.get(stage, PIPELINE_STAGE_LABELS.get(stage, stage))
+
+    def set_stage(self, task: Task, stage: str, *, idempotency_key: str) -> Task:
+        col = self.resolve_column_for_stage(stage, team=task.team)
+        if not col or col == task.status:
+            return task
+        return self.transition(task, col, idempotency_key=idempotency_key)
 
     def get_task(self, key: str) -> Task:
         with self._lock:
@@ -200,6 +224,10 @@ class InMemoryTracker:
         self,
         task: Task,
         *,
+        title: str | None = None,
+        task_type: str | None = None,
+        labels: tuple[str, ...] | list[str] | None = None,
+        priority: str | None = None,
         description: str | None = None,
         column: str | None = None,
         idempotency_key: str,
@@ -214,6 +242,9 @@ class InMemoryTracker:
                 raise ConflictError(f"version mismatch for {task.key}")
             updated = replace(
                 current,
+                title=title if title is not None else current.title,
+                task_type=task_type if task_type is not None else current.task_type,
+                labels=tuple(labels) if labels is not None else current.labels,
                 description=description if description is not None else current.description,
                 status=column if column else current.status,
                 version=current.version + 1,

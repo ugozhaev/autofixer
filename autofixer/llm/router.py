@@ -7,8 +7,8 @@ from typing import Any, Callable
 
 from ..core.budgets import BudgetManager
 from ..core.models import BudgetPolicy, ModelPolicy
-from .executor import AgenticContext, ContainerLLMProvider, NetworkConfig
-from .providers import LLMProvider, ProviderResult, RejectedReply
+from .executor import AgenticContext, ContainerLLMProvider, NetworkConfig, SessionPausedError
+from .providers import LLMProvider, ProviderResult, RejectedReply, SessionPausedInterrupt
 
 
 @dataclass(frozen=True)
@@ -289,10 +289,39 @@ class ModelRouter:
             )
         provider = self.provider_factory(tier)
         t0 = time.monotonic()
-        if agentic is not None and isinstance(provider, ContainerLLMProvider):
-            result = provider.structured(prompt, schema, agentic=agentic)
-        else:
-            result = provider.structured(prompt, schema)
+        try:
+            if agentic is not None and isinstance(provider, ContainerLLMProvider):
+                result = provider.structured(prompt, schema, agentic=agentic)
+            else:
+                result = provider.structured(prompt, schema)
+        except (SessionPausedError, SessionPausedInterrupt) as exc:
+            duration_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            in_tok = int(exc.input_tokens)
+            out_tok = int(exc.output_tokens)
+            cost = tier.estimate_cost(in_tok, out_tok)
+            if self.budgets is not None and (in_tok + out_tok) > 0:
+                self.budgets.record_usage(
+                    project_id,
+                    run_id,
+                    in_tok + out_tok,
+                    cost,
+                    model=tier.model,
+                    provider=tier.provider,
+                    tier=tier.name,
+                    stage=stage,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    duration_ms=duration_ms,
+                )
+            if isinstance(exc, SessionPausedInterrupt):
+                raise SessionPausedError(
+                    conversation_id=exc.conversation_id,
+                    metadata={**exc.metadata, "cost_usd": cost},
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                ) from exc
+            exc.metadata["cost_usd"] = cost
+            raise
         duration_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
         cost = tier.estimate_cost(result.input_tokens, result.output_tokens)
         if self.budgets is not None:

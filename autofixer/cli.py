@@ -39,13 +39,13 @@ from .trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_trans
 from .trackers.poller import MultiBoardPoller
 from .trackers.vibe import VibeTracker
 from .triage.classifier import TaskClassifier
-from .triage.formalizer import TicketFormalizer
 from .vcs.hosting.bitbucket import BitbucketHostingProvider
 from .vcs.hosting.forgejo import ForgejoHostingProvider
 from .vcs.hosting.github import GitHubHostingProvider
 from .workflows.engine import WorkflowEngine, WorkflowOutcome
 from .workflows.supervisor import SupervisorEngine
 from .workflows.self_repair import SelfRepairGuard
+from .workflows.stages import cleanup_session_runtime_dirs
 from .workflows.sprints import build_sprint_summary, refill_active_sprint
 
 
@@ -119,9 +119,9 @@ def make_intake_handler(
     *,
     router: ModelRouter | None = None,
 ):
-    """Build a ControlService intake_handler that formalizes and creates board tickets."""
+    """Build a ControlService intake_handler that stores raw messages as tickets without rewriting."""
+    del router
     by_id = {p.id: p for p in profiles}
-    formalizer = TicketFormalizer(router=router)
 
     def _handle(
         source: str,
@@ -133,21 +133,23 @@ def make_intake_handler(
         task_type: str = "",
         idempotency_key: str = "",
     ) -> dict[str, Any]:
-        if contains_secrets(text):
-            raise ValueError("intake text contains a secret")
+        raw = (text or "").strip()
+        if not raw:
+            raise ValueError("intake text cannot be empty")
         profile = by_id.get(project_id)
         if profile is None:
             raise ValueError(f"unknown project_id for ticket creation: {project_id!r}")
         tracker = trackers_by_board.get(profile.tracker.board_id)
         if tracker is None:
             raise ValueError(f"tracker not configured for board: {profile.tracker.board_id!r}")
-        draft = formalizer.from_message(profile, text, run_id=str(uuid4()))
-        merged_labels = tuple(dict.fromkeys([*profile.tracker.labels, *labels, *draft.labels]))
-        eff_type = task_type or _WORK_TYPE_TO_TASK_TYPE.get(draft.work_type, "Bug")
-        description = f"Source: `{source}` (`{actor}`)\n\n{draft.description}"
+        first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+        raw_title = (first_line[:140] or "Новое обращение").strip()
+        merged_labels = tuple(dict.fromkeys([*profile.tracker.labels, *labels]))
+        eff_type = task_type or "Task"
+        description = f"Source: `{source}` (`{actor}`)\n\n{raw}"
         if isinstance(tracker, VibeTracker):
             created = tracker.create_task(
-                title=draft.title,
+                title=raw_title,
                 description=description,
                 labels=merged_labels,
                 task_type=eff_type,
@@ -155,7 +157,7 @@ def make_intake_handler(
             )
         else:
             created = tracker.create_task(
-                title=draft.title,
+                title=raw_title,
                 description=description,
                 labels=merged_labels,
                 task_type=eff_type,
@@ -164,9 +166,9 @@ def make_intake_handler(
             "ticket_key": created.key,
             "project_id": profile.id,
             "ticket_url": created.url,
-            "title": draft.title,
+            "title": raw_title,
             "task_type": eff_type,
-            "board_status": profile.tracker.todo,
+            "board_status": created.status or profile.tracker.todo,
         }
 
     return _handle
@@ -191,6 +193,31 @@ def _build_optional_router(models_path: Path | None, budgets: BudgetManager) -> 
     return ModelRouter(catalog, provider_factory, budgets=budgets)
 
 
+def _gc_stale_session_dirs(sessions_root: Path, store: StateStore, *, orphan_ttl_s: float = 7200.0) -> None:
+    """Remove runtime workspace/gemini subdirs for terminal or orphaned session directories."""
+    if not sessions_root.is_dir():
+        return
+    now = time.time()
+    try:
+        entries = list(sessions_root.iterdir())
+    except OSError:
+        return
+    for item in entries:
+        if not item.is_dir():
+            continue
+        sess = store.get_live_session(item.name)
+        if sess is not None:
+            if str(sess.get("status") or "") in ("completed", "closed", "failed"):
+                cleanup_session_runtime_dirs(item)
+            continue
+        try:
+            age = now - item.stat().st_mtime
+        except OSError:
+            continue
+        if age >= orphan_ttl_s:
+            cleanup_session_runtime_dirs(item)
+
+
 def _apply_outcome_to_board(
     adapter: TrackerAdapter,
     profile: ProjectProfile,
@@ -199,66 +226,86 @@ def _apply_outcome_to_board(
     *,
     store: StateStore | None = None,
 ) -> None:
-    """Post outcome summary and transition card to review, rework, or done column."""
+    """Post outcome summary and transition card to the matching pipeline column."""
+    if outcome.status == "paused":
+        return
+    effective_task = outcome.final_task or claimed
     if outcome.status == "awaiting_approval":
         comment = (
             f"Awaiting approval ({outcome.approval_id}): {outcome.summary}"
             if outcome.approval_id
             else f"Awaiting approval: {outcome.summary}"
         )
-        c_idem = f"autofixer-{claimed.key}-{claimed.version}-approval-comment"
+        c_idem = f"autofixer-{effective_task.key}-{effective_task.version}-approval-comment"
         if store is not None:
             safe_post_comment(
                 store,
                 adapter,
                 project_id=profile.id,
                 board_id=profile.tracker.board_id,
-                task_key=claimed.key,
+                task_key=effective_task.key,
                 body=comment,
                 idempotency_key=c_idem,
             )
         else:
-            adapter.post_comment(claimed.key, comment, idempotency_key=c_idem)
+            adapter.post_comment(effective_task.key, comment, idempotency_key=c_idem)
         return
 
-    c_idem = f"autofixer-{claimed.key}-{claimed.version}-comment"
-    t_idem = f"autofixer-{claimed.key}-{claimed.version}-finish"
-    if outcome.status in ("already_done", "obsolete", "merged") and profile.tracker.done:
-        target_col = profile.tracker.done
+    if outcome.status in ("deferred", "feature"):
+        stage = "deferred"
+    elif outcome.status in ("already_done", "obsolete", "merged", "done"):
+        stage = "done"
     elif outcome.success:
+        stage = "ready_to_merge"
+    else:
+        stage = "needs_attention"
+
+    if hasattr(adapter, "resolve_column_for_stage"):
+        target_col = adapter.resolve_column_for_stage(stage, team=getattr(effective_task, "team", ""))
+    elif stage == "done":
+        target_col = profile.tracker.done
+    elif stage == "ready_to_merge":
         target_col = profile.tracker.review
+    elif stage == "deferred":
+        target_col = "Отложено"
     else:
         target_col = profile.tracker.rework
+
+    c_idem = f"autofixer-{effective_task.key}-{effective_task.version}-comment"
+    t_idem = f"autofixer-{effective_task.key}-{effective_task.version}-finish"
     if store is not None:
         safe_post_comment(
             store,
             adapter,
             project_id=profile.id,
             board_id=profile.tracker.board_id,
-            task_key=claimed.key,
+            task_key=effective_task.key,
             body=outcome.summary,
             idempotency_key=c_idem,
         )
-        moved = safe_transition(
-            store,
-            adapter,
-            project_id=profile.id,
-            board_id=profile.tracker.board_id,
-            task=claimed,
-            task_key=claimed.key,
-            target_column=target_col,
-            idempotency_key=t_idem,
-        )
+        moved = False
+        if target_col and target_col != getattr(effective_task, "status", ""):
+            moved = safe_transition(
+                store,
+                adapter,
+                project_id=profile.id,
+                board_id=profile.tracker.board_id,
+                task=effective_task,
+                task_key=effective_task.key,
+                target_column=target_col,
+                idempotency_key=t_idem,
+            )
         if moved and hasattr(store, "sync_task_board_state"):
             store.sync_task_board_state(
                 profile.id,
-                claimed.key,
+                effective_task.key,
                 board_status=target_col,
-                sprint_id=str(getattr(claimed, "sprint_id", "") or ""),
+                sprint_id=str(getattr(effective_task, "sprint_id", "") or ""),
             )
     else:
-        adapter.post_comment(claimed.key, outcome.summary, idempotency_key=c_idem)
-        adapter.transition(claimed, target_col, idempotency_key=t_idem)
+        adapter.post_comment(effective_task.key, outcome.summary, idempotency_key=c_idem)
+        if target_col and target_col != getattr(effective_task, "status", ""):
+            adapter.transition(effective_task, target_col, idempotency_key=t_idem)
 
 
 def _run_poll_cycle(
@@ -434,6 +481,68 @@ def _run_poll_cycle(
     router = ModelRouter(catalog, provider_factory, budgets=budgets)
     classifier = TaskClassifier(router)
     guard = SelfRepairGuard()
+    _gc_stale_session_dirs(state_dir / "sessions", store)
+
+    # Prioritize operator-requested resumes of paused interactive sessions ahead of new TO DO claims.
+    for sess in store.list_live_sessions(status="resume_requested", limit=10):
+        s_prof = next((p for p in profiles if p.id == sess.get("project_id")), None)
+        if s_prof is None or budgets.is_paused(s_prof.id):
+            continue
+        s_bid = s_prof.tracker.board_id
+        s_adapter = poller.adapters.get(s_bid)
+        if s_adapter is None:
+            continue
+        s_key = str(sess.get("task_key") or "")
+        if not s_key:
+            continue
+        lease = poller.lease_factory() if poller.lease_factory else None
+        lease_key = f"{s_bid}:{s_key}"
+        token = str(uuid4())
+        try:
+            if lease is not None:
+                lease.acquire(lease_key, token)
+            resumed_task = s_adapter.get_task(s_key)
+        except Exception:
+            if lease is not None:
+                lease.close()
+            continue
+        try:
+            receipt_store = ReceiptStore(state_dir / "receipts" / f"{s_prof.id}.json")
+            engine = WorkflowEngine(
+                router=router,
+                runner=_build_runner(s_prof),
+                store=store,
+                journal=journal,
+                budgets=budgets,
+                hosting_factory=_hosting_factory,
+                self_repair_guard=guard,
+                sessions_dir=state_dir / "sessions",
+            )
+
+            def _check_resume_owned() -> bool:
+                return lease.owned(lease_key) if lease is not None else True
+
+            outcome = engine.resume_session(
+                s_prof,
+                resumed_task,
+                sess,
+                receipt_store=receipt_store,
+                can_publish=_check_resume_owned,
+            )
+            _apply_outcome_to_board(s_adapter, s_prof, resumed_task, outcome, store=store)
+            summary["processed"].append(
+                {
+                    "project_id": s_prof.id,
+                    "task_key": s_key,
+                    "status": outcome.status,
+                    "branch": outcome.branch,
+                    "resumed": True,
+                }
+            )
+            return summary
+        finally:
+            if lease is not None:
+                lease.close()
 
     waiting_deps = store.list_dependencies(status="waiting")
     blocked_by_board: dict[str, set[str]] = {}
@@ -467,23 +576,34 @@ def _run_poll_cycle(
             blocker_pairs=dep_pairs_by_board.get(bid),
         )
         for candidate in ordered_tasks:
+            if any(store.has_active_live_session(p.id, candidate.key) for p in board_profiles):
+                continue
             if candidate.task_type in board_profiles[0].backlog.skip_task_types:
                 continue
-            skip_flag_key = f"classifier_skip:{bid}:{candidate.key}"
-            cached_skip = store.get_flag(skip_flag_key) or ""
-            if cached_skip.startswith(f"{candidate.version}:"):
-                continue
-
-            decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
-            if decision.skip or not decision.project_id:
-                store.set_flag(skip_flag_key, f"{candidate.version}:{(decision.rationale or 'skipped')[:160]}")
-                continue
-            matched_profile = next((p for p in board_profiles if p.id == decision.project_id), None)
-            if matched_profile is None:
-                continue
-            profile = matched_profile
-            work_type = decision.work_type
-            complexity = decision.complexity
+            work_type = "bug"
+            complexity = "low"
+            if len(board_profiles) == 1:
+                profile = board_profiles[0]
+            else:
+                bound_pid = store.get_bound_project_for_task(candidate.key) if hasattr(store, "get_bound_project_for_task") else ""
+                bound_prof = next((p for p in board_profiles if p.id == bound_pid), None) if bound_pid else None
+                if bound_prof is not None:
+                    profile = bound_prof
+                else:
+                    skip_flag_key = f"classifier_skip:{bid}:{candidate.key}"
+                    cached_skip = store.get_flag(skip_flag_key) or ""
+                    if cached_skip.startswith(f"{candidate.version}:"):
+                        continue
+                    decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
+                    if decision.skip or not decision.project_id:
+                        store.set_flag(skip_flag_key, f"{candidate.version}:{(decision.rationale or 'skipped')[:160]}")
+                        continue
+                    matched_profile = next((p for p in board_profiles if p.id == decision.project_id), None)
+                    if matched_profile is None:
+                        continue
+                    profile = matched_profile
+                    work_type = decision.work_type
+                    complexity = decision.complexity
 
             if budgets.is_paused(profile.id):
                 continue

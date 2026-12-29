@@ -44,3 +44,4 @@ services:
       - ../autofixer/llm/author_entry.py:/opt/author_entry.py:ro
       - ../autofixer/llm/providers.py:/opt/providers.py:ro
       - ../autofixer/core/json_utils.py:/opt/json_utils.py:ro
+      - ../autofixer/core/security.py:/opt/security.py:ro

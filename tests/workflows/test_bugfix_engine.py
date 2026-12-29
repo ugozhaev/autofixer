@@ -596,6 +596,84 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_single_pass_triage_defers_feature_preserving_raw_text_and_tracks_live_stages(self):
+        from autofixer.trackers.base import InMemoryTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_repo = root / "app"
+            _init_repo(app_repo, {"src/mod.py": "X = 1\n"})
+            prof = ProjectProfile(
+                id="demo",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": RepoConfig(alias="app", path=app_repo)},
+                models=ModelPolicy(worker="worker", reviewer="rev", fast="fast", max_attempts=3),
+            )
+            catalog = ModelCatalog(
+                network=NetworkConfig(),
+                tiers={
+                    "fast": TierSpec("fast", "fake", "m-fast"),
+                    "worker": TierSpec("worker", "fake", "m-worker"),
+                    "rev": TierSpec("rev", "fake", "m-rev"),
+                },
+            )
+            tracker = InMemoryTracker(prof.tracker)
+            raw_task = Task(
+                board_id="b1",
+                key="DEMO-1",
+                version=1,
+                title="нужна выгрузка в pdf",
+                description="Пользователь просит добавить экспорт отчёта в PDF",
+                status="Не размечено",
+            )
+            tracker.seed(raw_task)
+
+            class _DeferRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                    return (
+                        ProviderResult(
+                            reply={
+                                "text": (
+                                    "TICKET_TITLE: Добавить экспорт отчёта в PDF\n"
+                                    "TICKET_TYPE: Feature\n"
+                                    "TICKET_PRIORITY: Medium\n"
+                                    "TICKET_ACTION: defer\n"
+                                    "TICKET_SUMMARY: Это новая продуктовая фича, требуется дизайн шаблона PDF."
+                                )
+                            },
+                            metadata={},
+                            input_tokens=15,
+                            output_tokens=15,
+                        ),
+                        0.01,
+                    )
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                engine = WorkflowEngine(
+                    router=_DeferRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out = engine.execute(prof, raw_task, tracker=tracker)
+                self.assertEqual(out.status, "deferred")
+                self.assertFalse(out.pr_urls)
+                updated = tracker.get_task("DEMO-1")
+                self.assertEqual(updated.title, "Добавить экспорт отчёта в PDF")
+                self.assertEqual(updated.task_type, "Feature")
+                self.assertEqual(updated.status, "Отложено")
+                self.assertIn("Это новая продуктовая фича", updated.description)
+                self.assertIn("Пользователь просит добавить экспорт отчёта в PDF", updated.description)
+                self.assertEqual(store.get_run(out.run_id)["status"], "deferred")
+                # Deferred column is skipped by list_pending
+                self.assertEqual(tracker.list_pending(), [])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

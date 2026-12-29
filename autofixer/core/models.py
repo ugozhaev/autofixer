@@ -10,6 +10,20 @@ AutoMergeMode = Literal["off", "all"]
 RunnerKind = Literal["docker"]
 ProjectMode = Literal["standard", "self_repair"]
 
+PIPELINE_STAGES: tuple[tuple[str, str], ...] = (
+    ("unlabeled", "Не размечено"),
+    ("deferred", "Отложено"),
+    ("ready", "В очереди"),
+    ("in_progress", "В работе"),
+    ("in_review", "На ревью"),
+    ("fixing", "На исправлении"),
+    ("ready_to_merge", "На мердже"),
+    ("done", "Готово"),
+    ("needs_attention", "Требует внимания"),
+)
+PIPELINE_STAGE_LABELS: dict[str, str] = dict(PIPELINE_STAGES)
+QUEUE_COLUMN_NAMES: frozenset[str] = frozenset({"Не размечено", "В очереди", "TO DO"})
+
 
 @dataclass(frozen=True)
 class AutonomyPolicy:
@@ -180,6 +194,7 @@ class Task:
     created_at: str = ""
     updated_at: str = ""
     sprint_id: str = ""
+    team: str = ""
     comments: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 

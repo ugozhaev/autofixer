@@ -465,3 +465,39 @@ The Control API, MCP adapter, Web UI / Telegram Mini App, Herdr mod, and Telegra
 #### Scenario: Operator resets project override to inherit global defaults
 - **WHEN** an authenticated `control` request posts `{"reset": true}` to `/api/v1/projects/{project_id}/models`
 - **THEN** the per-project override is cleared and the project immediately inherits the global override or `models.toml [defaults]`.
+
+### Requirement: Live executor session Control API and task metadata exposure
+The Service API and HTTP Control API SHALL expose live session inspection, redacted step streaming, non-destructive pause, direct operator messaging, container terminal attach descriptors, workflow resume, and session close under `/api/v1/runs/{run_id}/session*` with scoped auth (`read` / `control` + `Idempotency-Key`) and OpenAPI 3.1 entries. `GET /api/v1/tasks` and `GET /api/v1/tasks/{project_id}/{task_key}` SHALL include a compact `live_session` summary when active or paused.
+
+#### Scenario: Task detail surfaces live session metadata for active and paused runs
+- **WHEN** a client requests `GET /api/v1/tasks/{project_id}/{task_key}` while the task has a `running`, `pausing`, `paused`, `chatting`, or `resume_requested` live session
+- **THEN** the response includes `live_session` containing `run_id`, `status`, `provider`, `model`, `stage`, `conversation_id`, `interactive_supported`, `updated_at`, and `events_count`, without exposing host credential paths or raw secrets.
+
+#### Scenario: Read-only token can inspect session events but cannot pause, message, or resume
+- **WHEN** a client authenticated with a `read`-scoped token calls `GET /api/v1/runs/{run_id}/session` or `GET /api/v1/runs/{run_id}/session/events`
+- **THEN** the API returns HTTP `200` with sanitized session metadata and ordered step events
+- **AND** when the same `read`-scoped token calls `POST /api/v1/runs/{run_id}/session/pause`, `/message`, `/resume`, `/close`, or `/attach-command`, the API returns HTTP `403`.
+
+#### Scenario: Pause request during a non-pausable stage returns conflict with stage details
+- **WHEN** an operator sends `POST /api/v1/runs/{run_id}/session/pause` for a run whose session is already `closed`/`completed`, uses a non-interactive provider (`interactive_supported = false`), or is not in a pausable edit session
+- **THEN** the API returns HTTP `409` with a clear error message and performs no container mutation.
+
+#### Scenario: Attach command endpoint returns an isolated container resume invocation
+- **WHEN** a desktop client with `control` scope requests `POST /api/v1/runs/{run_id}/session/attach-command` for a `paused` `agy` session
+- **THEN** the API returns a structured argv/env descriptor for running interactive `agy --no-server --resume <conversation_id>` inside the isolated `autofixer-author` container over the session's mounted `workspace/` and `gemini/` directories, without exposing host shell injection or bypassing container isolation.
+
+### Requirement: Task-level live session and pause controls in Web UI and Herdr Desktop Mod
+Both the built-in Web UI (including Telegram Mini App) and the Herdr Desktop Mod SHALL provide task-level **«Сессия»** (inspect/enter live executor session) and **«Пауза»** (stop execution while keeping session alive) controls in the task detail bar whenever a task has a live or paused executor session, plus an inline full-panel Live Session view with live step streaming, direct chat composer, and resume/close actions.
+
+#### Scenario: Entering a running task session from Web UI shows live stream and pause button
+- **WHEN** an operator opens a running task in the Web UI and clicks **«Сессия»**
+- **THEN** the Web UI opens an inline full-panel Live Session view showing the live stream of redacted executor steps/tool calls/responses and a **«Пауза»** button
+- **AND** clicking **«Пауза»** pauses execution without terminating the session, transitions the session badge to `На паузе`, and enables the direct chat composer along with **«Продолжить задачу»**, **«Проверить и опубликовать»**, and **«Закрыть сессию»** controls.
+
+#### Scenario: Operator chats with paused executor directly in Web UI and hands back to Autofixer
+- **WHEN** an operator sends a message from the Web UI Live Session composer while the session is `paused`
+- **THEN** the Web UI posts to `POST /api/v1/runs/{run_id}/session/message`, renders the operator message and streaming executor steps/reply in the same thread, and keeps the session `paused` for follow-up turns until the operator clicks **«Продолжить задачу»** or **«Проверить и опубликовать»**.
+
+#### Scenario: Herdr Desktop Mod supports inline Live Session view and optional native agy terminal attach
+- **WHEN** an operator opens a running or paused task in the Herdr Desktop Mod and clicks **«Сессия»** or **«Пауза»**
+- **THEN** the Herdr mod invokes the same `/api/v1/runs/{run_id}/session*` Control API endpoints, renders the inline Live Session view (live steps, pause, chat, resume, close), and when the session is `paused` also offers a **«Терминал (agy)»** button that launches the container-isolated `agy --no-server --resume <conversation_id>` TUI via `hc run` inside the panel.

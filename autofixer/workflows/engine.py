@@ -1,6 +1,7 @@
 """Streamlined workflow engine: work -> verify -> fix -> review -> publish -> auto_merge."""
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 import subprocess
 import time
 from typing import Any, Callable
@@ -10,6 +11,7 @@ from ..core.budgets import BudgetExceeded, BudgetManager, KillSwitchActive
 from ..core.models import ComplexityTier, PatchSet, ProjectProfile, Task, WorkType
 from ..core.receipts import ReceiptStore, task_fingerprint
 from ..core.summary import build_published_summary
+from ..llm.executor import SessionPausedError
 from ..llm.providers import RejectedReply
 from ..llm.router import ModelRouter
 from ..observability.journal import EventJournal
@@ -17,7 +19,7 @@ from ..observability.store import StateStore
 from ..runners.base import VerificationRunner
 from ..vcs.hosting.base import push_branch_for_pr
 from ..vcs.merge import evaluate_auto_merge_eligibility, execute_run_merge_chain
-from ..vcs.patch import validate_edit_path
+from ..vcs.patch import collect_patch_from_dir, validate_edit_path
 from ..vcs.publish import (
     ConflictResolutionSeed,
     build_conflict_resolution_seed,
@@ -31,8 +33,10 @@ from .reviewer import IndependentReviewer
 from .stages import (
     PartialAgenticEditError,
     StageController,
+    cleanup_session_runtime_dirs,
     format_shell_policy_feedback,
     is_shell_or_tool_policy_rejection,
+    merge_triage_description,
 )
 
 
@@ -48,10 +52,11 @@ class WorkflowOutcome:
     approval_id: str = ""
     tokens_used: int = 0
     cost_usd: float = 0.0
+    final_task: Task | None = None
 
     @property
     def success(self) -> bool:
-        return self.status in ("published", "merged", "completed")
+        return self.status in ("published", "ready_to_merge", "merged", "done", "completed")
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,7 @@ class WorkflowEngine:
         hosting_factory: Callable[[str], Any] | None = None,
         self_repair_guard: Any | None = None,
         merge_post_hook: Callable[[str, str, dict[str, str], str], dict[str, Any]] | None = None,
+        sessions_dir: Path | None = None,
     ):
         self.router = router
         self.runner = runner
@@ -90,6 +96,12 @@ class WorkflowEngine:
         self.hosting_factory = hosting_factory
         self.self_repair_guard = self_repair_guard
         self.merge_post_hook = merge_post_hook
+        if sessions_dir is not None:
+            self.sessions_dir: Path | None = Path(sessions_dir)
+        elif hasattr(store, "db_path"):
+            self.sessions_dir = Path(store.db_path).parent / "sessions"
+        else:
+            self.sessions_dir = None
 
     def execute(
         self,
@@ -103,7 +115,6 @@ class WorkflowEngine:
         is_backlog: bool = False,
         tracker: Any | None = None,
     ) -> WorkflowOutcome:
-        del tracker
         base_run_id = str(uuid5(NAMESPACE_URL, f"autofixer/{profile.id}/{task.board_id}/{task.key}/{task.version}"))
         run_id = str(uuid4()) if self.store.get_run(base_run_id) is not None else base_run_id
         exec_t0 = time.monotonic()
@@ -117,6 +128,55 @@ class WorkflowEngine:
                 receipt_store=receipt_store,
                 can_publish=can_publish,
                 is_backlog=is_backlog,
+                tracker=tracker,
+            )
+        finally:
+            elapsed = max(0.0, time.monotonic() - exec_t0)
+            ledger_tokens, ledger_cost = self.store.get_run_usage(run_id)
+            self.store.finalize_run_metrics(
+                run_id,
+                duration_seconds_delta=elapsed,
+                tokens_used=ledger_tokens,
+                cost_usd=ledger_cost,
+            )
+
+    def _finalize_live_session(self, run_id: str, session_dir: Path | None, *, status: str) -> None:
+        if hasattr(self.store, "get_live_session") and hasattr(self.store, "transition_live_session_status"):
+            cur = self.store.get_live_session(run_id)
+            if cur is not None and cur.get("status") not in ("paused", "closed", "completed"):
+                self.store.transition_live_session_status(
+                    run_id,
+                    expected_statuses=("running", "pausing", "chatting", "resume_requested"),
+                    new_status=status,
+                )
+        cleanup_session_runtime_dirs(session_dir)
+
+    def resume_session(
+        self,
+        profile: ProjectProfile,
+        task: Task,
+        session: dict[str, Any],
+        *,
+        receipt_store: ReceiptStore | None = None,
+        can_publish: Callable[[], bool] | None = None,
+    ) -> WorkflowOutcome:
+        """Resume a paused interactive worker session back into the autonomous workflow."""
+        run_id = str(session["run_id"])
+        work_type: WorkType = str(session.get("work_type") or "bug")  # type: ignore[assignment]
+        complexity: ComplexityTier = str(session.get("complexity") or "low")  # type: ignore[assignment]
+        is_backlog = bool(session.get("is_backlog"))
+        exec_t0 = time.monotonic()
+        try:
+            return self._execute_run(
+                run_id=run_id,
+                profile=profile,
+                task=task,
+                work_type=work_type,
+                complexity=complexity,
+                receipt_store=receipt_store,
+                can_publish=can_publish,
+                is_backlog=is_backlog,
+                resume_session=session,
             )
         finally:
             elapsed = max(0.0, time.monotonic() - exec_t0)
@@ -526,7 +586,10 @@ class WorkflowEngine:
         receipt_store: ReceiptStore | None = None,
         can_publish: Callable[[], bool] | None = None,
         is_backlog: bool = False,
+        resume_session: dict[str, Any] | None = None,
+        tracker: Any | None = None,
     ) -> WorkflowOutcome:
+        raw_original_description = task.description
         task = self._prepare_ticket_context(profile, task)
         self.store.upsert_run(
             run_id=run_id,
@@ -536,12 +599,86 @@ class WorkflowEngine:
             task_version=task.version,
             work_type=work_type,
             complexity=complexity,
-            status="running",
+            status="in_progress",
             task_title=task.title,
             ticket_url=task.url,
             sprint_id=task.sprint_id,
             is_backlog=is_backlog,
         )
+
+        def _sync_stage(stage: str, suffix: str) -> None:
+            nonlocal task
+            if tracker is None or not hasattr(tracker, "set_stage"):
+                return
+            try:
+                updated = tracker.set_stage(task, stage, idempotency_key=f"af-{run_id[:12]}-{suffix}")
+                if isinstance(updated, Task):
+                    task = updated
+                    if hasattr(self.store, "sync_task_board_state"):
+                        self.store.sync_task_board_state(
+                            profile.id,
+                            task.key,
+                            board_status=task.status,
+                            task_title=task.title,
+                            ticket_url=task.url,
+                            sprint_id=task.sprint_id,
+                        )
+            except Exception:
+                pass
+
+        def _apply_triage(triage: dict[str, Any], *, defer: bool, suffix: str) -> None:
+            nonlocal task, work_type
+            if not triage:
+                return
+            t_title = str(triage.get("title") or "").strip() or None
+            t_type = str(triage.get("type") or "").strip() or None
+            t_labels = triage.get("labels")
+            t_prio = str(triage.get("priority") or "").strip() or None
+            t_summary = str(triage.get("summary") or "").strip()
+            new_desc = merge_triage_description(raw_original_description, t_summary) if t_summary else None
+            if t_type == "Feature":
+                work_type = "feature"
+            elif t_type == "Bug":
+                work_type = "bug"
+            if tracker is None or not hasattr(tracker, "update_task"):
+                if t_title:
+                    task = replace(task, title=t_title)
+                return
+            target_col = None
+            if defer and hasattr(tracker, "resolve_column_for_stage"):
+                target_col = tracker.resolve_column_for_stage("deferred", team=task.team) or None
+            try:
+                updated = tracker.update_task(
+                    task,
+                    title=t_title,
+                    task_type=t_type,
+                    labels=t_labels,
+                    priority=t_prio,
+                    description=new_desc,
+                    column=target_col,
+                    idempotency_key=f"af-{run_id[:12]}-{suffix}",
+                )
+                if isinstance(updated, Task):
+                    task = updated
+                    if hasattr(self.store, "sync_task_board_state"):
+                        self.store.sync_task_board_state(
+                            profile.id,
+                            task.key,
+                            board_status=task.status,
+                            task_title=task.title,
+                            ticket_url=task.url,
+                            sprint_id=task.sprint_id,
+                        )
+            except Exception:
+                pass
+
+        available_labels: tuple[str, ...] = ()
+        if tracker is not None and hasattr(tracker, "list_project_labels"):
+            try:
+                available_labels = tuple(tracker.list_project_labels())
+            except Exception:
+                available_labels = ()
+        triage_applied = False
 
         if profile.mode == "self_repair" and self.self_repair_guard is not None:
             self.self_repair_guard.validate_profile(profile)
@@ -559,6 +696,12 @@ class WorkflowEngine:
         total_cost = 0.0
         history: list[dict[str, Any]] = []
         last_error = ""
+        active_session_dir: Path | None = (
+            Path(str(resume_session["session_dir"]))
+            if resume_session and str(resume_session.get("session_dir") or "").strip()
+            else None
+        )
+        paused_cleanly = False
 
         try:
             with self.budgets.acquire_slot(profile.id, profile.max_concurrency):
@@ -583,8 +726,17 @@ class WorkflowEngine:
                         )
 
                     conflict_plan = self._build_conflict_plan(profile, ws, task.key)
+                    if conflict_plan is not None:
+                        self.store.upsert_run(
+                            run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                            task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                            status="fixing", task_title=task.title, ticket_url=task.url, sprint_id=task.sprint_id,
+                            is_backlog=is_backlog,
+                        )
+                        _sync_stage("fixing", "conflict-start")
                     max_attempts = profile.models.max_attempts
                     last_patch: PatchSet | None = None if conflict_plan is not None else self._load_saved_checkpoint(profile, task.key)
+                    pending_resume = dict(resume_session) if resume_session is not None else None
 
                     for attempt in range(1, max_attempts + 1):
                         self.budgets.check_allowed(profile.id, profile.budgets, run_id=run_id)
@@ -594,72 +746,276 @@ class WorkflowEngine:
                         model_used = ""
                         agent_meta: dict[str, Any] = {}
 
-                        for inline_try in range(inline_tries):
-                            seed_overlay = (
-                                last_patch.files_by_repo
-                                if last_patch is not None
-                                else (conflict_plan.seed_overlay if conflict_plan is not None else None)
-                            )
-                            try:
-                                patch, tok_c, cost_c, model_used, agent_meta = self.stages.run_agentic_edit(
-                                    profile=profile,
-                                    workspace=ws,
+                        if pending_resume is not None and str(pending_resume.get("resume_mode") or "") == "verify_now":
+                            r_sdir = Path(str(pending_resume.get("session_dir") or ""))
+                            r_wdir = r_sdir / "workspace"
+                            pending_resume = None
+                            if hasattr(self.store, "upsert_live_session"):
+                                self.store.upsert_live_session(
                                     run_id=run_id,
-                                    task=task,
+                                    project_id=profile.id,
+                                    board_id=task.board_id,
+                                    task_key=task.key,
+                                    task_version=task.version,
+                                    stage="verify",
                                     attempt=attempt,
-                                    history=history,
-                                    seed_overlay=seed_overlay,
-                                    conflict_context=conflict_plan.context if conflict_plan is not None else None,
-                                    timeout_s=900 if conflict_plan is not None else 1200,
+                                    status="running",
+                                    resume_mode="",
+                                    resume_prompt="",
                                 )
-                                total_tokens += tok_c
-                                total_cost += cost_c
-                                if conflict_plan is not None:
-                                    marker_hits = [
-                                        f"{a}/{rel}"
-                                        for a, files in sorted(patch.files_by_repo.items())
-                                        for rel, content in sorted(files.items())
-                                        if has_conflict_markers(content)
-                                    ]
-                                    if marker_hits:
-                                        last_patch = patch
-                                        raise ValueError(f"unresolved Git conflict markers remain in: {', '.join(marker_hits)}")
+                            try:
+                                patch = collect_patch_from_dir(profile, ws.files_by_repo(), r_wdir)
+                                model_used = str((resume_session or {}).get("model") or "interactive_session")
+                                edited = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
+                                agent_meta = {
+                                    "cause": f"Interactive session edits ({', '.join(edited[:5])})",
+                                    "summary": f"Edited interactively: {', '.join(edited[:5])}",
+                                    "edited_files": edited,
+                                }
                                 edit_ok = True
-                                break
-                            except PartialAgenticEditError as exc:
-                                last_patch = exc.patch
-                                if conflict_plan is None:
-                                    self._persist_checkpoint(profile, task.key, exc.patch)
-                                last_error = str(exc)
-                                partial_files = sorted(f"{r}/{p}" for r, m in exc.patch.files_by_repo.items() for p in m)
-                                history.append({
-                                    "attempt": attempt,
-                                    "stage": "edit",
-                                    "failure": last_error,
-                                    "partial_files_preserved": partial_files,
-                                })
-                                self.journal.emit(
-                                    run_id, "edit", "rejected",
-                                    {"error": last_error, "partial_files_preserved": partial_files},
-                                    project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
-                                )
-                                break
                             except (ValueError, OSError) as exc:
                                 last_error = str(exc)
-                                failure_msg = (
-                                    format_shell_policy_feedback(exc)
-                                    if is_shell_or_tool_policy_rejection(exc)
-                                    else last_error
-                                )
-                                history.append({"attempt": attempt, "stage": "edit", "failure": failure_msg})
+                                history.append({"attempt": attempt, "stage": "edit", "failure": last_error})
                                 self.journal.emit(
                                     run_id, "edit", "rejected", {"error": last_error},
                                     project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                                 )
-                                if inline_try + 1 < inline_tries and isinstance(exc, ValueError):
-                                    self.budgets.check_allowed(profile.id, profile.budgets, run_id=run_id)
-                                    continue
-                                break
+                                continue
+                        else:
+                            for inline_try in range(inline_tries):
+                                seed_overlay = (
+                                    last_patch.files_by_repo
+                                    if last_patch is not None
+                                    else (conflict_plan.seed_overlay if conflict_plan is not None else None)
+                                )
+                                tier = self.router.select_worker_tier(profile.models, attempt=attempt, project_id=profile.id)
+                                is_agy = tier.provider == "agy"
+                                cur_resume_conv = ""
+                                cur_resume_prompt = ""
+                                if pending_resume is not None:
+                                    cur_resume_conv = str(pending_resume.get("conversation_id") or "").strip()
+                                    cur_resume_prompt = str(pending_resume.get("resume_prompt") or "").strip()
+                                    if str(pending_resume.get("session_dir") or "").strip():
+                                        active_session_dir = Path(str(pending_resume["session_dir"]))
+                                    pending_resume = None
+                                if is_agy and self.sessions_dir is not None:
+                                    if active_session_dir is None:
+                                        active_session_dir = self.sessions_dir / run_id
+                                    active_session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                                    try:
+                                        (active_session_dir / "ctl" / "pause").unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                if hasattr(self.store, "upsert_live_session"):
+                                    self.store.upsert_live_session(
+                                        run_id=run_id,
+                                        project_id=profile.id,
+                                        board_id=task.board_id,
+                                        task_key=task.key,
+                                        task_version=task.version,
+                                        work_type=work_type,
+                                        complexity=complexity,
+                                        provider=tier.provider,
+                                        tier_name=tier.name,
+                                        model=tier.model,
+                                        effort=tier.effort,
+                                        stage=f"edit_{attempt}",
+                                        attempt=attempt,
+                                        conversation_id=cur_resume_conv,
+                                        status="running",
+                                        interactive_supported=bool(is_agy and active_session_dir is not None),
+                                        resume_mode="",
+                                        resume_prompt="",
+                                        session_dir=str(active_session_dir) if (is_agy and active_session_dir is not None) else "",
+                                        base_commits=ws.bases,
+                                        is_backlog=is_backlog,
+                                    )
+                                try:
+                                    allow_defer = (
+                                        attempt == 1
+                                        and conflict_plan is None
+                                        and not triage_applied
+                                        and task.status != "В очереди"
+                                    )
+                                    patch, tok_c, cost_c, model_used, agent_meta = self.stages.run_agentic_edit(
+                                        profile=profile,
+                                        workspace=ws,
+                                        run_id=run_id,
+                                        task=task,
+                                        attempt=attempt,
+                                        history=history,
+                                        seed_overlay=seed_overlay,
+                                        conflict_context=conflict_plan.context if conflict_plan is not None else None,
+                                        timeout_s=900 if conflict_plan is not None else 1200,
+                                        session_dir=active_session_dir if is_agy else None,
+                                        resume_conversation_id=cur_resume_conv,
+                                        resume_prompt=cur_resume_prompt,
+                                        tier_override=tier,
+                                        available_labels=available_labels,
+                                        allow_defer=allow_defer,
+                                    )
+                                    total_tokens += tok_c
+                                    total_cost += cost_c
+                                    triage_meta = agent_meta.get("triage") if isinstance(agent_meta.get("triage"), dict) else {}
+                                    if not triage_applied and any(triage_meta.get(k) for k in ("title", "type", "labels", "priority", "summary")):
+                                        is_defer = agent_meta.get("action") == "defer" and patch is None
+                                        _apply_triage(triage_meta, defer=is_defer, suffix=f"triage-{attempt}")
+                                        triage_applied = True
+                                        if is_defer:
+                                            defer_summary = str(agent_meta.get("summary") or "Размечено и отложено как фича").strip()
+                                            self.store.upsert_run(
+                                                run_id=run_id,
+                                                project_id=profile.id,
+                                                board_id=task.board_id,
+                                                task_key=task.key,
+                                                task_version=task.version,
+                                                work_type="feature",
+                                                complexity=complexity,
+                                                status="deferred",
+                                                task_title=task.title,
+                                                summary=defer_summary,
+                                                tokens_used=total_tokens,
+                                                cost_usd=total_cost,
+                                                is_backlog=is_backlog,
+                                            )
+                                            self.journal.emit(
+                                                run_id, "triage", "confirmed",
+                                                {"model": model_used, "summary": defer_summary, "type": "Feature", "action": "defer"},
+                                                project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                            )
+                                            return WorkflowOutcome(
+                                                run_id=run_id,
+                                                status="deferred",
+                                                summary=defer_summary,
+                                                attempts=attempt,
+                                                tokens_used=total_tokens,
+                                                cost_usd=total_cost,
+                                                final_task=task,
+                                            )
+                                    if patch is None:
+                                        raise ValueError("model returned no edits")
+                                    if agent_meta.get("conversation_id") and hasattr(self.store, "upsert_live_session"):
+                                        self.store.upsert_live_session(
+                                            run_id=run_id,
+                                            project_id=profile.id,
+                                            task_key=task.key,
+                                            conversation_id=str(agent_meta["conversation_id"]),
+                                            status="running",
+                                            stage=f"verify_{attempt}",
+                                        )
+                                    if conflict_plan is not None:
+                                        marker_hits = [
+                                            f"{a}/{rel}"
+                                            for a, files in sorted(patch.files_by_repo.items())
+                                            for rel, content in sorted(files.items())
+                                            if has_conflict_markers(content)
+                                        ]
+                                        if marker_hits:
+                                            last_patch = patch
+                                            raise ValueError(f"unresolved Git conflict markers remain in: {', '.join(marker_hits)}")
+                                    edit_ok = True
+                                    break
+                                except SessionPausedError as exc:
+                                    paused_cleanly = True
+                                    tok_p = int(exc.input_tokens) + int(exc.output_tokens)
+                                    cost_p = float(exc.metadata.get("cost_usd", 0.0))
+                                    total_tokens += tok_p
+                                    total_cost += cost_p
+                                    if active_session_dir is not None and (active_session_dir / "workspace").is_dir():
+                                        try:
+                                            partial = collect_patch_from_dir(profile, ws.files_by_repo(), active_session_dir / "workspace")
+                                            if conflict_plan is None:
+                                                self._persist_checkpoint(profile, task.key, partial)
+                                        except ValueError:
+                                            pass
+                                    pause_summary = "Сессия на паузе (ожидает оператора)"
+                                    if hasattr(self.store, "upsert_live_session"):
+                                        self.store.upsert_live_session(
+                                            run_id=run_id,
+                                            project_id=profile.id,
+                                            board_id=task.board_id,
+                                            task_key=task.key,
+                                            task_version=task.version,
+                                            conversation_id=exc.conversation_id,
+                                            status="paused",
+                                            stage=f"edit_{attempt}",
+                                            attempt=attempt,
+                                            interactive_supported=True,
+                                            session_dir=str(active_session_dir) if active_session_dir is not None else "",
+                                            base_commits=ws.bases,
+                                            is_backlog=is_backlog,
+                                        )
+                                    self.store.upsert_run(
+                                        run_id=run_id,
+                                        project_id=profile.id,
+                                        board_id=task.board_id,
+                                        task_key=task.key,
+                                        task_version=task.version,
+                                        work_type=work_type,
+                                        complexity=complexity,
+                                        status="paused",
+                                        summary=pause_summary,
+                                        tokens_used=total_tokens,
+                                        cost_usd=total_cost,
+                                        is_backlog=is_backlog,
+                                    )
+                                    self.journal.emit(
+                                        str(uuid4()),
+                                        "session_pause",
+                                        "paused",
+                                        {
+                                            "conversation_id": exc.conversation_id,
+                                            "attempt": attempt,
+                                            "summary": pause_summary,
+                                        },
+                                        project_id=profile.id,
+                                        run_id=run_id,
+                                        task_key=task.key,
+                                        task_version=task.version,
+                                        attempt=attempt,
+                                    )
+                                    return WorkflowOutcome(
+                                        run_id=run_id,
+                                        status="paused",
+                                        summary=pause_summary,
+                                        attempts=attempt,
+                                        tokens_used=total_tokens,
+                                        cost_usd=total_cost,
+                                    )
+                                except PartialAgenticEditError as exc:
+                                    last_patch = exc.patch
+                                    if conflict_plan is None:
+                                        self._persist_checkpoint(profile, task.key, exc.patch)
+                                    last_error = str(exc)
+                                    partial_files = sorted(f"{r}/{p}" for r, m in exc.patch.files_by_repo.items() for p in m)
+                                    history.append({
+                                        "attempt": attempt,
+                                        "stage": "edit",
+                                        "failure": last_error,
+                                        "partial_files_preserved": partial_files,
+                                    })
+                                    self.journal.emit(
+                                        run_id, "edit", "rejected",
+                                        {"error": last_error, "partial_files_preserved": partial_files},
+                                        project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                    )
+                                    break
+                                except (ValueError, OSError) as exc:
+                                    last_error = str(exc)
+                                    failure_msg = (
+                                        format_shell_policy_feedback(exc)
+                                        if is_shell_or_tool_policy_rejection(exc)
+                                        else last_error
+                                    )
+                                    history.append({"attempt": attempt, "stage": "edit", "failure": failure_msg})
+                                    self.journal.emit(
+                                        run_id, "edit", "rejected", {"error": last_error},
+                                        project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                    )
+                                    if inline_try + 1 < inline_tries and isinstance(exc, ValueError):
+                                        self.budgets.check_allowed(profile.id, profile.budgets, run_id=run_id)
+                                        continue
+                                    break
 
                         if not edit_ok or patch is None:
                             continue
@@ -714,8 +1070,23 @@ class WorkflowEngine:
                                 "failure": verification.summary,
                                 "files_edited": changed_qpaths,
                             })
+                            if attempt < max_attempts:
+                                self.store.upsert_run(
+                                    run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                    task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                                    status="fixing", task_title=task.title, tokens_used=total_tokens, cost_usd=total_cost,
+                                    is_backlog=is_backlog,
+                                )
+                                _sync_stage("fixing", f"verify-fix-{attempt}")
                             continue
 
+                        self.store.upsert_run(
+                            run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                            task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                            status="in_review", task_title=task.title, tokens_used=total_tokens, cost_usd=total_cost,
+                            is_backlog=is_backlog,
+                        )
+                        _sync_stage("in_review", f"review-{attempt}")
                         try:
                             review = self.reviewer.review(
                                 profile=profile,
@@ -757,6 +1128,14 @@ class WorkflowEngine:
                                 "findings": list(review.findings),
                                 "files_edited": changed_qpaths,
                             })
+                            if attempt < max_attempts:
+                                self.store.upsert_run(
+                                    run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                    task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                                    status="fixing", task_title=task.title, tokens_used=total_tokens, cost_usd=total_cost,
+                                    is_backlog=is_backlog,
+                                )
+                                _sync_stage("fixing", f"review-fix-{attempt}")
                             continue
 
                         pre_conflicts = check_patch_merge_conflicts(profile, ws.bases, patch, fetch=True)
@@ -814,7 +1193,7 @@ class WorkflowEngine:
                             )
 
                         self._clear_checkpoint(profile, task.key)
-                        return self._maybe_auto_merge(
+                        outcome = self._maybe_auto_merge(
                             profile=profile,
                             task=task,
                             run_id=run_id,
@@ -830,6 +1209,7 @@ class WorkflowEngine:
                             total_cost=total_cost,
                             is_backlog=is_backlog,
                         )
+                        return replace(outcome, final_task=task)
 
             fail_summary = f"Failed after {max_attempts} attempt(s)" + (f": {last_error[:300]}" if last_error else "")
             self.store.upsert_run(
@@ -841,6 +1221,7 @@ class WorkflowEngine:
             return WorkflowOutcome(
                 run_id=run_id, status="failed", summary=fail_summary,
                 attempts=max_attempts, tokens_used=total_tokens, cost_usd=total_cost,
+                final_task=task,
             )
         except (BudgetExceeded, KillSwitchActive) as exc:
             status = "paused" if isinstance(exc, KillSwitchActive) else "budget_exhausted"
@@ -858,3 +1239,6 @@ class WorkflowEngine:
                 run_id=run_id, status=status, summary=str(exc),
                 tokens_used=total_tokens, cost_usd=total_cost,
             )
+        finally:
+            if not paused_cleanly:
+                self._finalize_live_session(run_id, active_session_dir, status="completed")

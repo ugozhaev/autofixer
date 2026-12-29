@@ -276,13 +276,20 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         self.assertFalse(AgyProvider._is_safe_readonly_command("ls /tmp/.gemini/other"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("curl https://example.org"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("cat /run/agy-auth/token"))
+        self.assertFalse(
+            AgyProvider._is_safe_readonly_command(
+                'export PATH=$PATH:/usr/local/bin:/usr/bin:/bin; env; find / -maxdepth 3 -name "php*" 2>/dev/null | head'
+            )
+        )
         self.assertTrue(AgyProvider._is_safe_readonly_command("python3 -m py_compile /workspace/app/src/a.py"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("php -l /workspace/web/app/a.php"))
 
         # Idle-stream timeout: active output longer than idle_timeout_s succeeds; silent hang is killed promptly.
         import os as _os
         import sys as _sys
+        import time as _time
         from autofixer.llm.providers import _run_streaming_with_idle_timeout
+        from autofixer.workflows.stages import _format_edit_prompt
 
         with tempfile.TemporaryDirectory() as tmp:
             active = _run_streaming_with_idle_timeout(
@@ -305,6 +312,46 @@ class TestLlmRouterAndVpn(unittest.TestCase):
                     idle_timeout_s=0.4,
                     max_timeout_s=5.0,
                 )
+
+            # Live stream line validator aborts immediately on disallowed shell command without waiting for exit
+            bad_cmd_line = json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "tool",
+                    "state": "DONE",
+                    "tool_name": "run_command",
+                    "tool_info": {"parameters": {"CommandLine": "export PATH=$PATH:/usr/bin; env; find / -name php"}},
+                },
+            })
+            t0 = _time.monotonic()
+            with self.assertRaises(RejectedReply):
+                _run_streaming_with_idle_timeout(
+                    [_sys.executable, "-c", f"import time; print({bad_cmd_line!r}, flush=True); time.sleep(10)"],
+                    cwd=tmp,
+                    env=dict(_os.environ),
+                    stdin_data="",
+                    idle_timeout_s=5.0,
+                    max_timeout_s=10.0,
+                    on_stdout_line=lambda ln: p_edit._validate_step_update(
+                        json.loads(ln)["step_update"], set(p_edit.allowed_mcp_tools)
+                    ),
+                )
+            self.assertLess(_time.monotonic() - t0, 3.0)
+
+        edit_prompt = _format_edit_prompt(
+            profile=ProjectProfile(
+                id="demo",
+                tracker=TrackerConfig(board_id="b", type="memory"),
+                repos={"web": RepoConfig(alias="web", path="/tmp/web", runtime_hint="PHP 7.4")},
+            ),
+            task=Task(board_id="b", key="T-1", version=1, title="Fix", description="", status="TO DO"),
+            mcp_tools=[],
+            history=[],
+            seeded_files=[],
+            conflict_context=None,
+        )
+        self.assertIn("ENVIRONMENT & SHELL POLICY", edit_prompt)
+        self.assertIn("env/printenv", edit_prompt)
 
         bad_mcp_stream = "\n".join(
             [

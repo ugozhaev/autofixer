@@ -26,6 +26,27 @@ class AgenticContext:
     mode: Literal["edit", "review"]
     mcp_servers: tuple[McpServerConfig, ...] = ()
     timeout_s: int = 300
+    session_dir: Path | None = None
+    resume_conversation_id: str = ""
+
+
+class SessionPausedError(Exception):
+    """Raised when an isolated author container cleanly pauses an interactive session."""
+
+    def __init__(
+        self,
+        *,
+        conversation_id: str,
+        metadata: dict[str, Any],
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        message: str = "session paused by operator",
+    ):
+        super().__init__(message)
+        self.conversation_id = conversation_id
+        self.metadata = metadata
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 class VpnPreflightError(OSError):
@@ -293,6 +314,8 @@ class AuthorExecutor:
         agentic_mode = ""
         workspace_in_container = ""
         inner_timeout = 360
+        session_ctl_in_container = ""
+        resume_conv_id = ""
 
         with tempfile.TemporaryDirectory(prefix="autofixer-mcp-") as mcp_tmp:
             if agentic is not None and provider in ("agy", "dsh"):
@@ -304,6 +327,18 @@ class AuthorExecutor:
                 ro_flag = "ro" if agentic.mode == "review" else "rw"
                 mounts.extend(["-v", f"{agentic.workspace_dir.resolve()}:/workspace:{ro_flag}"])
                 if provider == "agy":
+                    if agentic.session_dir is not None:
+                        sdir = agentic.session_dir.resolve()
+                        gemini_dir = sdir / "gemini"
+                        ctl_dir = sdir / "ctl"
+                        gemini_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        ctl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        mounts.extend([
+                            "-v", f"{gemini_dir}:/tmp/.gemini:rw",
+                            "-v", f"{ctl_dir}:/run/session-ctl:rw",
+                        ])
+                        session_ctl_in_container = "/run/session-ctl"
+                        resume_conv_id = str(agentic.resume_conversation_id or "").strip()
                     cfg_file, allowed_mcp_tools, extra_no_proxy = self._build_mcp_config_file(
                         agentic.mcp_servers, Path(mcp_tmp)
                     )
@@ -330,6 +365,8 @@ class AuthorExecutor:
                     "workspace_dir": workspace_in_container,
                     "allowed_mcp_tools": allowed_mcp_tools,
                     "timeout_s": inner_timeout,
+                    "session_ctl_dir": session_ctl_in_container,
+                    "resume_conversation_id": resume_conv_id,
                 },
                 allow_nan=False,
             )
@@ -350,6 +387,13 @@ class AuthorExecutor:
                     tail = redact_text((exc.stderr or "").strip())[-500:]
                     raise OSError(f"author container failed (rc={exc.returncode}): {tail}") from exc
         parsed = loads_strict(raw)
+        if parsed.get("paused"):
+            raise SessionPausedError(
+                conversation_id=str(parsed.get("conversation_id") or ""),
+                metadata=parsed.get("metadata") if isinstance(parsed.get("metadata"), dict) else {},
+                input_tokens=int(parsed.get("input_tokens", 0)),
+                output_tokens=int(parsed.get("output_tokens", 0)),
+            )
         if "rejected" in parsed:
             reason = redact_text(str(parsed.get("reason") or "unusable model result"))
             raise RejectedReply(parsed["rejected"], reason)
@@ -359,6 +403,107 @@ class AuthorExecutor:
             input_tokens=int(parsed.get("input_tokens", 0)),
             output_tokens=int(parsed.get("output_tokens", 0)),
         )
+
+    def build_interactive_attach_command(
+        self,
+        *,
+        session_dir: Path,
+        conversation_id: str,
+        model: str,
+        effort: str = "high",
+        mcp_servers: tuple[McpServerConfig, ...] = (),
+        auth_file: Path | None = None,
+    ) -> dict[str, Any]:
+        """Build an isolated container command for interactive `agy --resume` TUI attach."""
+        sdir = session_dir.resolve()
+        ws_dir = sdir / "workspace"
+        gemini_dir = sdir / "gemini"
+        if not ws_dir.is_dir() or not gemini_dir.is_dir():
+            raise ValueError("session workspace or gemini state directory missing")
+        if not conversation_id.strip():
+            raise ValueError("conversation_id required for interactive attach")
+        mounts = self._provider_mounts("agy", auth_file)
+        mounts.extend([
+            "-w", "/workspace",
+            "-v", f"{ws_dir}:/workspace:rw",
+            "-v", f"{gemini_dir}:/tmp/.gemini:rw",
+        ])
+        allowed_mcp = [
+            f"mcp({srv.name}/{tname})"
+            for srv in mcp_servers
+            for tname in srv.allowed_tools
+        ]
+        settings_payload = {
+            "agentMode": "accept-edits",
+            "allowNonWorkspaceAccess": False,
+            "enableTerminalSandbox": True,
+            "permissions": {
+                "allow": [
+                    "read_file(/workspace)",
+                    "read_file(/tmp/.gemini/antigravity-cli)",
+                    "write_file(/workspace)",
+                    "command(*)",
+                    *allowed_mcp,
+                ],
+                "deny": [
+                    "command(curl)",
+                    "command(wget)",
+                    "command(ssh)",
+                    "command(nc)",
+                    "command(env)",
+                    "command(printenv)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "read_file(/run)",
+                    "write_file(/run)",
+                    "read_file(/tmp/.gemini/config)",
+                    "write_file(/tmp/.gemini/config)",
+                    "read_file(/tmp/.gemini/antigravity)",
+                    "write_file(/tmp/.gemini/antigravity)",
+                    "write_file(/tmp/.gemini)",
+                ],
+            },
+        }
+        compose_file = "docker/vpn.compose.yaml" if self.network.mode == "vpn_sidecar" else "docker/author.compose.yaml"
+        service = "autofixer-author-vpn" if self.network.mode == "vpn_sidecar" else "autofixer-author"
+        env_out: dict[str, str] = {"HUSKY": "0", "COMPOSE_IGNORE_ORPHANS": "1"}
+        if self.network.mode == "proxy" and self.network.proxy_url:
+            env_out["AUTOFIXER_HTTP_PROXY"] = self.network.proxy_url
+            env_out["AUTOFIXER_HTTPS_PROXY"] = self.network.proxy_url
+            env_out["AUTOFIXER_ALL_PROXY"] = self.network.proxy_url
+            env_out["AUTOFIXER_NO_PROXY"] = self.network.no_proxy
+        inner_cmd = [
+            "agy",
+            "--no-server",
+            "--resume",
+            conversation_id.strip(),
+            "--model",
+            model,
+        ]
+        if effort and "orchestrator" not in model.lower():
+            inner_cmd.extend(["--effort", effort])
+        inner_cmd.extend(["--settings", json.dumps(settings_payload, separators=(",", ":"))])
+        argv = [
+            "docker",
+            "compose",
+            "-f",
+            compose_file,
+            "run",
+            "--rm",
+            "--no-deps",
+            "-it",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            *mounts,
+            service,
+            *inner_cmd,
+        ]
+        return {
+            "argv": argv,
+            "cwd": str(self.compose_root),
+            "env": env_out,
+            "conversation_id": conversation_id.strip(),
+        }
 
 
 class ContainerLLMProvider:

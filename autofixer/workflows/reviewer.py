@@ -90,7 +90,9 @@ class IndependentReviewer:
                 "You are an independent senior code reviewer.",
                 (
                     "The patched multi-repo snapshot is mounted read-only at /workspace/<repo_alias>. "
-                    "Inspect callers, neighboring repos, runtime compatibility, and edge cases around the diff."
+                    "Inspect callers, neighboring repos, runtime compatibility, and edge cases around the diff. "
+                    "ENVIRONMENT & SHELL POLICY: Stay inside /workspace; target runtimes (php/node/composer/etc.) are NOT installed here — "
+                    "do NOT search outside /workspace or run env/printenv/curl/wget/ssh or read /run, /etc, /proc, /sys, /root."
                     if use_agentic
                     else "Check correctness, security, runtime compatibility, and cross-repository contracts."
                 ),
