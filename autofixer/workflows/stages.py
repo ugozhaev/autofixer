@@ -215,13 +215,13 @@ def _format_edit_prompt(
             "TICKET_LABELS: <comma-separated labels or none>\n"
             "TICKET_PRIORITY: Low|Medium|High|Highest\n"
             "TICKET_ACTION: fix|defer\n"
-            "TICKET_SUMMARY: <1-3 concise sentences of technical context (original text will be preserved automatically)>\n"
+            "TICKET_SUMMARY: <1-2 short sentences (under 250 chars) in plain words (original text will be preserved automatically)>\n"
             f"Rule: If this is a bug, regression, crash, or small fix -> set TICKET_ACTION: fix and implement the fix directly in /workspace right now. "
             f"If this is a new product feature (TICKET_TYPE: Feature) -> set TICKET_ACTION: defer and leave /workspace untouched.{lbl_hint}"
         )
     lines.append(
         language_instruction(profile.autonomy.report_language)
-        + "Reply in plain text (no JSON needed): briefly state the root cause and what you changed."
+        + "Reply in plain text (no JSON, no markdown tables/headers): 1 sentence for what was wrong + 1-2 short sentences for what you fixed."
     )
     lines.append("")
     lines.append(f"## Task: {task.key} — {task.title}")
@@ -472,10 +472,7 @@ class StageController:
             patch = collect_patch_from_dir(profile, baseline, work_dir)
             edited = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
             cause = str(reply.get("cause") or triage.get("summary") or "").strip()
-            if not cause:
-                first_line = next((ln.strip(" -#*>") for ln in body_text.splitlines() if ln.strip()), "")
-                cause = first_line[:300] if first_line else f"Updated {', '.join(edited[:5])}"
-            summary = body_text or f"Edited {', '.join(edited[:5])}"
+            summary = body_text or cause or f"Изменены файлы: {', '.join(edited[:5])}"
             return (
                 patch,
                 res.total_tokens,

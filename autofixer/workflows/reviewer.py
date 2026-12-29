@@ -106,7 +106,7 @@ class IndependentReviewer:
                 "Reply REJECT ONLY for concrete bugs, regressions, broken contracts, runtime syntax incompatibility, or real security defects. "
                 "Do NOT reject for style preferences, theoretical edge cases, or unrelated refactors.",
                 language_instruction(profile.autonomy.report_language)
-                + "FORMAT: First line MUST be exactly APPROVE or REJECT. Below it, write a concise plain-text summary (and bullet findings if REJECT). No JSON needed.",
+                + "FORMAT: First line MUST be exactly APPROVE or REJECT. Below it, write at most 1-3 short plain sentences (if REJECT, 1-4 brief bullet points). No JSON, no essays.",
                 "",
                 f"## Task: {task.key} — {task.title}",
                 str(task.description or ""),
@@ -143,7 +143,7 @@ class IndependentReviewer:
                 "The worker updated the patch for this same ticket. Re-review the updated diff mounted at /workspace/<repo_alias>. "
                 "Verify whether your previous findings are resolved and no new regressions were introduced.\n"
                 + language_instruction(profile.autonomy.report_language)
-                + "FORMAT: First line MUST be exactly APPROVE or REJECT. Below it, write a concise plain-text summary (and bullet findings if REJECT).\n\n"
+                + "FORMAT: First line MUST be exactly APPROVE or REJECT. Below it, max 1-3 short plain sentences.\n\n"
                 f"## Offline verification: passed={verification.passed} — {verification.summary}\n"
                 f"## Updated unified diff\n{patch.unified_diff}"
             )

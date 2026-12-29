@@ -4,29 +4,41 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_WS_RE = re.compile(r"\s+")
+_WS_RE = re.compile(r"[ \t]+")
+_BLANK_LINES_RE = re.compile(r"\n{3,}")
+_MD_NOISE_RE = re.compile(r"^\s*#{1,6}\s+", re.MULTILINE)
 
 _STATUS_LABELS: dict[str, str] = {
+    "unlabeled": "Не размечено",
+    "queued": "Не размечено",
+    "approved": "Не размечено",
+    "paused": "Не размечено",
+    "deferred": "Отложено",
+    "feature": "Отложено",
+    "ready": "В очереди",
+    "bug": "В очереди",
+    "in_progress": "В работе",
     "running": "В работе",
-    "pr_conflict": "В работе",
-    "queued": "В очереди",
-    "approved": "В очереди",
-    "paused": "В очереди",
-    "published": "На мердж",
-    "awaiting_approval": "На мердж",
-    "in_review": "На мердж",
+    "in_review": "На ревью",
+    "fixing": "На исправлении",
+    "pr_conflict": "На исправлении",
+    "ready_to_merge": "На мердже",
+    "published": "На мердже",
+    "awaiting_approval": "На мердже",
+    "done": "Готово",
     "merged": "Готово",
     "already_done": "Готово",
     "closed_externally": "Готово",
     "skipped_type": "Готово",
     "obsolete": "Готово",
-    "failed": "Ошибка",
-    "blocked": "Ошибка",
-    "rejected": "Ошибка",
-    "needs_info": "Ошибка",
-    "needs_human": "Ошибка",
-    "not_reproducible": "Ошибка",
-    "budget_exhausted": "Ошибка",
+    "needs_attention": "Требует внимания",
+    "failed": "Требует внимания",
+    "blocked": "Требует внимания",
+    "rejected": "Требует внимания",
+    "needs_info": "Требует внимания",
+    "needs_human": "Требует внимания",
+    "not_reproducible": "Требует внимания",
+    "budget_exhausted": "Требует внимания",
 }
 
 _LANG_NAMES: dict[str, str] = {
@@ -40,23 +52,49 @@ _LANG_NAMES: dict[str, str] = {
 
 
 def language_instruction(report_language: str = "") -> str:
-    """Return a concise prompt instruction controlling human-facing output language."""
+    """Return a concise prompt instruction controlling human-facing output language and brevity."""
     code = (report_language or "").strip().lower()
     if code:
         lang = _LANG_NAMES.get(code, report_language.strip())
         return (
-            f"Write all human-facing explanation text strictly in {lang} "
-            "using plain, concise language understandable without reading the diff. "
+            f"Write strictly in {lang}. Be very brief: max 2-4 short sentences (under 400 chars total), "
+            "plain human words, no walls of text, no long lists of internal class/method names. "
         )
     return (
-        "Write all human-facing explanation text in the same language as the task ticket, "
-        "using plain, concise language understandable without reading the diff. "
+        "Write in the same language as the task ticket. Be very brief: max 2-4 short sentences (under 400 chars total), "
+        "plain human words, no walls of text, no long lists of internal class/method names. "
     )
 
 
 def _clean_text(text: Any) -> str:
     raw = str(text or "").strip()
-    return _WS_RE.sub(" ", raw) if raw else ""
+    return re.sub(r"\s+", " ", raw) if raw else ""
+
+
+def _clean_brief(text: Any, *, max_chars: int = 500) -> str:
+    """Clean markdown noise while keeping short line breaks, capped to a concise human-readable length."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    raw = _MD_NOISE_RE.sub("", raw)
+    raw = raw.replace("**", "")
+    lines = [_WS_RE.sub(" ", ln).strip() for ln in raw.splitlines()]
+    cleaned = _BLANK_LINES_RE.sub("\n\n", "\n".join(ln for ln in lines if ln)).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or cleaned[:max_chars]) + "…"
+
+
+def format_short_error(error: Any, *, max_chars: int = 240) -> str:
+    """Extract a clean 1-line human-readable reason from raw exceptions/tracebacks."""
+    raw = str(error or "").strip()
+    if not raw:
+        return ""
+    if "Traceback (most recent call last):" in raw:
+        tail_lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith(("File ", "~", "^"))]
+        raw = tail_lines[-1] if tail_lines else raw.splitlines()[-1].strip()
+    return _clean_text(raw)[:max_chars]
 
 
 def build_published_summary(
@@ -70,26 +108,33 @@ def build_published_summary(
     file_count: int = 0,
     pr_urls: dict[str, str] | None = None,
 ) -> str:
-    """Build a readable human summary stored on published runs and board comments."""
+    """Build a short, readable human summary stored on published runs and board comments (no duplication)."""
+    del task_title
     lines: list[str] = []
-    title = _clean_text(task_title)
-    if title:
-        lines.append(f"Задача: {title}")
-    cause_clean = _clean_text(cause)
+    cause_clean = _clean_brief(cause, max_chars=260)
+    fix_clean = _clean_brief(fix_summary or review_summary, max_chars=520)
+
+    # Avoid duplicating cause when fix_summary already starts with or contains it.
+    if cause_clean and fix_clean:
+        c_norm = _clean_text(cause_clean).rstrip("….").lower()[:80]
+        f_norm = _clean_text(fix_clean).lower()
+        if c_norm and c_norm in f_norm:
+            cause_clean = ""
+
     if cause_clean:
         lines.append(f"Причина: {cause_clean}")
-    fix_clean = _clean_text(fix_summary or review_summary)
     if fix_clean:
-        lines.append(f"Что исправлено: {fix_clean}")
+        lines.append(fix_clean if not cause_clean else f"Исправлено: {fix_clean}")
+
     scope_bits: list[str] = []
-    if branch:
-        scope_bits.append(f"ветка {branch}")
-    if repo_count:
-        scope_bits.append(f"репо: {repo_count}")
     if file_count:
         scope_bits.append(f"файлов: {file_count}")
-    scope_txt = f" ({', '.join(scope_bits)})" if scope_bits else ""
-    lines.append(f"Проверка: офлайн-тесты и ревью пройдены{scope_txt}.")
+    if repo_count > 1:
+        scope_bits.append(f"репо: {repo_count}")
+    if branch:
+        scope_bits.append(branch)
+    if scope_bits:
+        lines.append(f"Проверено ({', '.join(scope_bits)}).")
     if pr_urls:
         lines.append("PR:")
         for alias, url in sorted(pr_urls.items()):
@@ -135,23 +180,81 @@ def format_approval_summary(approval: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _compact_structured_summary(raw_summary: str) -> str:
+    """Compact old or new structured summaries (deduplicate Задача/Причина/Что исправлено, keep PR links)."""
+    prefix = ""
+    body = raw_summary.strip()
+    if body.startswith("[Автосмерджено]"):
+        prefix = "[Автосмерджено] "
+        body = body[len("[Автосмерджено]") :].strip()
+
+    pr_lines: list[str] = []
+    text_lines: list[str] = []
+    cause_text = ""
+    in_pr = False
+    for ln in body.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s == "PR:":
+            in_pr = True
+            continue
+        if in_pr and s.startswith("- "):
+            pr_lines.append(s)
+            continue
+        if s.startswith("PR (") or s.startswith("PR:"):
+            pr_lines.append(f"- {s[3:].strip()}" if s.startswith("PR:") else f"- {s}")
+            continue
+        in_pr = False
+        if s.startswith("Задача:"):
+            continue
+        if s.startswith("Причина:"):
+            cause_text = s[len("Причина:") :].strip()
+            continue
+        if s.startswith(("Что исправлено:", "Исправлено:")):
+            fix_body = s.split(":", 1)[1].strip()
+            if cause_text and _clean_text(cause_text).lower()[:60] in _clean_text(fix_body).lower():
+                cause_text = ""
+            text_lines.append(fix_body)
+            continue
+        if s.startswith(("Проверка:", "Проверено")):
+            text_lines.append(s)
+            continue
+        text_lines.append(s)
+
+    out: list[str] = []
+    if cause_text:
+        out.append(f"Причина: {_clean_brief(cause_text, max_chars=220)}")
+    main_text = "\n".join(ln for ln in text_lines if not ln.startswith(("Проверка:", "Проверено")))
+    if main_text:
+        out.append(_clean_brief(main_text, max_chars=460))
+    check_line = next((ln for ln in text_lines if ln.startswith(("Проверка:", "Проверено"))), "")
+    if check_line:
+        out.append(check_line)
+    if pr_lines:
+        out.append("PR:")
+        out.extend(pr_lines[:6])
+    joined = "\n".join(out).strip() or _clean_brief(body, max_chars=460)
+    return f"{prefix}{joined}".strip()
+
+
 def format_run_summary(run: dict[str, Any]) -> str:
-    """Render a run row into a clean plain-language Russian summary."""
+    """Render a run row into a clean, concise plain-language Russian summary."""
     status = str(run.get("status") or "")
     raw_summary = str(run.get("summary") or "").strip()
     branch = str(run.get("branch") or "").strip()
 
-    if raw_summary.startswith(("Задача:", "Причина:", "Что исправлено:", "[Автосмерджено]")):
-        return raw_summary
+    if raw_summary.startswith(("Задача:", "Причина:", "Исправлено:", "Что исправлено:", "Проверено", "PR (", "[Автосмерджено]")):
+        return _compact_structured_summary(raw_summary)
 
     label = _STATUS_LABELS.get(status, status or "статус неизвестен")
-    cleaned = _clean_text(raw_summary)
-    if status == "published":
+    cleaned = format_short_error(raw_summary, max_chars=280) if "Traceback" in raw_summary else _clean_brief(raw_summary, max_chars=320)
+    if status in ("published", "ready_to_merge"):
         parts = [f"{label}: {branch}" if branch else label]
         if cleaned and not cleaned.startswith("Published "):
             parts.append(cleaned)
         else:
-            parts.append("Офлайн-проверки и ревью пройдены.")
+            parts.append("Проверки и ревью пройдены.")
         return "\n".join(parts)
 
     return f"{label}. {cleaned}" if cleaned else label

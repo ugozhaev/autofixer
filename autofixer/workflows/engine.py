@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from ..core.budgets import BudgetExceeded, BudgetManager, KillSwitchActive
 from ..core.models import ComplexityTier, PatchSet, ProjectProfile, Task, WorkType
 from ..core.receipts import ReceiptStore, task_fingerprint
-from ..core.summary import build_published_summary
+from ..core.summary import build_published_summary, format_short_error
 from ..llm.executor import SessionPausedError
 from ..llm.providers import RejectedReply
 from ..llm.router import ModelRouter
@@ -1406,7 +1406,8 @@ class WorkflowEngine:
                             terminal_done = True
                         return replace(outcome, final_task=task)
 
-            fail_summary = f"Failed after {max_attempts} attempt(s)" + (f": {last_error[:300]}" if last_error else "")
+            short_err = format_short_error(last_error)
+            fail_summary = f"Не удалось решить за {max_attempts} поп." + (f": {short_err}" if short_err else "")
             self.store.upsert_run(
                 run_id=run_id, project_id=profile.id, board_id=task.board_id,
                 task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
