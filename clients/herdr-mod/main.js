@@ -182,6 +182,9 @@ export default class AutofixerPanel extends View {
     this.detailLoading = false;
     this.error = null;
     this._bgRefreshFails = 0;
+    this._lastRefreshSig = "";
+    this._lastNotifyAt = 0;
+    this.visibleTasksLimit = 25;
     this.loading = false;
     this._copiedKey = "";
     this._mergeState = {};
@@ -401,8 +404,11 @@ export default class AutofixerPanel extends View {
   }
 
   async refresh(cx, { background = false } = {}) {
-    this.loading = true;
-    cx.notify();
+    if (!background) {
+      this.loading = true;
+      cx.notify();
+    }
+    let shouldNotify = !background;
     try {
       const reqs = [
         this.api("/api/v1/status"),
@@ -432,22 +438,56 @@ export default class AutofixerPanel extends View {
           this.projectDetail = await this.api(`/api/v1/projects/${encodeURIComponent(this.selectedProjectId)}`);
         } catch (_) {}
       }
+      const hadError = Boolean(this.error);
       this._bgRefreshFails = 0;
       this.error = null;
+      const sig = JSON.stringify([
+        status?.budgets?.global_paused,
+        status?.budgets?.active_global,
+        status?.budgets?.global_daily_cost_usd,
+        status?.panel_messages_count,
+        status?.services,
+        this.statusCounts,
+        this.archivedDoneCount,
+        this.tasks.slice(0, this.visibleTasksLimit || 25).map((x) => [
+          x.project_id,
+          x.task_key,
+          x.effective_status,
+          x.status,
+          x.updated_at,
+          x.total_cost_usd,
+          x.live_session?.status || "",
+          x.queue_position,
+          x.held,
+        ]),
+        this.taskDetail?.latest_run?.updated_at || "",
+        this.projectDetail?.project?.paused ?? "",
+      ]);
+      const now = Date.now();
+      if (hadError || sig !== this._lastRefreshSig || now - (this._lastNotifyAt || 0) >= 60000) {
+        this._lastRefreshSig = sig;
+        this._lastNotifyAt = now;
+        shouldNotify = true;
+      }
     } catch (err) {
       if (background && this.status !== null) {
         this._bgRefreshFails = (this._bgRefreshFails || 0) + 1;
-        if (this._bgRefreshFails >= 2) this.error = String(err);
+        if (this._bgRefreshFails >= 2) {
+          this.error = String(err);
+          shouldNotify = true;
+        }
       } else {
         this.error = String(err);
+        shouldNotify = true;
       }
     } finally {
       this.loading = false;
-      cx.notify();
+      if (shouldNotify) cx.notify();
     }
   }
 
   reloadTasks(cx) {
+    this.visibleTasksLimit = 25;
     this._actionTask = cx.spawn(async (taskCx) => {
       this.loading = true;
       taskCx.notify();
@@ -2592,6 +2632,9 @@ export default class AutofixerPanel extends View {
   }
 
   renderTasksFeed(t) {
+    const limit = Math.max(10, Number(this.visibleTasksLimit || 25));
+    const visibleTasks = this.tasks.slice(0, limit);
+    const remaining = Math.max(0, this.tasks.length - visibleTasks.length);
     return v_flex()
       .w_full()
       .min_w(0)
@@ -2610,7 +2653,7 @@ export default class AutofixerPanel extends View {
         )
       )
       .children(
-        this.tasks.map((task) => {
+        visibleTasks.map((task) => {
           const effStatus = task.effective_status || task.status;
           const isHeld = Boolean(task.held) || effStatus === "held";
           const col = this.statusColor(t, effStatus, task.status_group);
@@ -2755,33 +2798,29 @@ export default class AutofixerPanel extends View {
                   el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(totalCost))
                 )
             )
-            .when(Boolean(task.task_title), (el) =>
-              el.child(
-                div()
-                  .w_full()
-                  .min_w(0)
-                  .pl(13)
-                  .truncate()
-                  .text_size(11.5)
-                  .text_color(isHeld ? t.muted : t.foreground)
-                  .tooltip(task.task_title)
-                  .child(task.task_title)
-              )
-            )
-            .child(div().w_full().min_w(0).pl(13).truncate().text_size(10).text_color(t.dim).tooltip(metaLine).child(metaLine))
-            .when(Boolean(preview && preview !== "В работе"), (el) =>
-              el.child(
-                div()
-                  .w_full()
-                  .min_w(0)
-                  .pl(13)
-                  .truncate()
-                  .text_size(10.5)
-                  .text_color(task.pending_approval ? t.accent || t.working : t.muted)
-                  .tooltip(preview)
-                  .child(preview)
-              )
-            )
+            .when(Boolean(task.task_title), (el) => {
+              const titleEl = div()
+                .w_full()
+                .min_w(0)
+                .pl(13)
+                .truncate()
+                .text_size(11.5)
+                .text_color(isHeld ? t.muted : t.foreground)
+                .child(task.task_title);
+              return el.child(task.task_title.length > 48 ? titleEl.tooltip(task.task_title) : titleEl);
+            })
+            .child(div().w_full().min_w(0).pl(13).truncate().text_size(10).text_color(t.dim).child(metaLine))
+            .when(Boolean(preview && preview !== "В работе"), (el) => {
+              const prevEl = div()
+                .w_full()
+                .min_w(0)
+                .pl(13)
+                .truncate()
+                .text_size(10.5)
+                .text_color(task.pending_approval ? t.accent || t.working : t.muted)
+                .child(preview);
+              return el.child(preview.length > 56 ? prevEl.tooltip(preview) : prevEl);
+            })
             .when(canQueueCtrl, (el) =>
               el.child(
                 h_flex()
@@ -2845,6 +2884,26 @@ export default class AutofixerPanel extends View {
               )
             );
         })
+      )
+      .when(remaining > 0, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .justify_center()
+            .pt(2)
+            .child(
+              this.renderBtn(
+                t,
+                "af-tasks-more",
+                `Показать ещё (+${Math.min(25, remaining)}, осталось ${remaining})`,
+                (_ev, clickCx) => {
+                  this.visibleTasksLimit = limit + 25;
+                  clickCx.notify();
+                },
+                { compact: true }
+              )
+            )
+        )
       );
   }
 
@@ -5293,7 +5352,7 @@ export default class AutofixerPanel extends View {
             )
           )
           .children(
-            events.slice(-120).map((ev, idx) => {
+            events.slice(-60).map((ev, idx) => {
               const kind = String(ev.kind || "");
               const ts = String(ev.ts || "").slice(11, 19);
               if (kind === "operator_message" || kind === "agent_message" || kind === "agent_progress" || kind === "turn_done") {
