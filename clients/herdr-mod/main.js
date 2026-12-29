@@ -2329,8 +2329,19 @@ export default class AutofixerPanel extends View {
               (_ev, clickCx) => {
                 this.intakeOpen = !this.intakeOpen;
                 this.error = null;
-                if (this.intakeOpen && this.intakeInput) {
-                  this.intakeInput.focus();
+                if (this.intakeOpen) {
+                  if (this.liveSessionView) {
+                    this._liveSessionLoop = (this._liveSessionLoop || 0) + 1;
+                    this.liveSessionView = null;
+                  }
+                  if (this.intakeInput) {
+                    this.intakeInput.focus();
+                    if (!checking()) {
+                      clickCx.timer.after(60, () => {
+                        if (this.intakeOpen && this.intakeInput) this.intakeInput.focus();
+                      });
+                    }
+                  }
                 }
                 clickCx.notify();
               },
@@ -4775,15 +4786,17 @@ export default class AutofixerPanel extends View {
           .child(div().text_size(12).font_semibold().child("Новый тикет или идея"))
       )
       .child(
-        div()
+        Textarea.new(this.intakeInput)
           .w_full()
-          .min_w(0)
-          .p(6)
+          .min_h(72)
+          .px(8)
+          .py(6)
           .rounded(6)
           .bg(t.raised)
           .border_1()
           .border_color(t.border)
-          .child(Textarea(this.intakeInput))
+          .text_size(11.5)
+          .text_color(t.foreground)
       )
       .child(
         h_flex()
@@ -5355,15 +5368,17 @@ export default class AutofixerPanel extends View {
       .when(canChat, (el) =>
         el
           .child(
-            div()
+            Textarea.new(this.liveSessionInput)
               .w_full()
-              .min_w(0)
-              .p(6)
+              .min_h(56)
+              .px(8)
+              .py(6)
               .rounded(6)
               .bg(t.raised)
               .border_1()
               .border_color(t.border)
-              .child(Textarea(this.liveSessionInput))
+              .text_size(11.5)
+              .text_color(t.foreground)
           )
           .child(
             h_flex()

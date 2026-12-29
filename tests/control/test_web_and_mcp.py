@@ -306,6 +306,10 @@ class TestWebAndMcp(unittest.TestCase):
             self.assertIn(needle, herdr_js)
         self.assertIn("/session/attach-command", herdr_js)
         self.assertIn("Терминал (agy)", herdr_js)
+        # gpui-base Input and Textarea are `{ new(state) }` factories, not direct functions.
+        self.assertNotRegex(herdr_js, r"\b(?:Textarea|Input)\s*\(")
+        self.assertIn("Textarea.new(this.intakeInput)", herdr_js)
+        self.assertIn("Textarea.new(this.liveSessionInput)", herdr_js)
 
 
 if __name__ == "__main__":
