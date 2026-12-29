@@ -125,6 +125,28 @@ class TestServiceHealthMonitor(unittest.TestCase):
             self.assertEqual(len(calls), 2)  # GitHub + Docker
             self.assertEqual([s["name"] for s in mon.services_for_project("proj-c")], ["GitHub", "Docker"])
 
+    def test_transient_timeout_retries_once_without_flapping_to_unreachable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profs = self._profiles(Path(tmp))
+            attempts: dict[str, int] = {}
+
+            def flaky_probe(d: ServiceDescriptor):
+                attempts[d.subtype] = attempts.get(d.subtype, 0) + 1
+                if d.subtype == "mcp" and attempts[d.subtype] == 1:
+                    return "unreachable", "timed out"
+                if d.subtype == "vibe":
+                    return "auth_error", "HTTP 401"
+                return "ok", "HTTP 200"
+
+            mon = ServiceHealthMonitor(profs, probe_fn=flaky_probe, transient_retries=1, retry_delay_s=0.0)
+            snap = mon.refresh()
+            by_name = {s["name"]: s for s in snap["services"]}
+            self.assertEqual(by_name["helper-mcp"]["status"], "ok")
+            self.assertEqual(attempts["mcp"], 2)
+            # Auth errors must not be retried as transient glitches
+            self.assertEqual(by_name["Vibe"]["status"], "auth_error")
+            self.assertEqual(attempts["vibe"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

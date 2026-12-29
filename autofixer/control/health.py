@@ -310,11 +310,19 @@ class ServiceHealthMonitor:
         proxy_url: str = "",
         clickhouse_endpoint: str = "",
         home: Path | None = None,
-        timeout_s: float = 4.0,
+        timeout_s: float = 8.0,
+        transient_retries: int = 1,
+        retry_delay_s: float | None = None,
         probe_fn: Callable[[ServiceDescriptor], tuple[HealthState, str]] | None = None,
     ):
         self._home = home or Path.home()
         self._timeout_s = timeout_s
+        self._transient_retries = max(0, int(transient_retries))
+        self._retry_delay_s = (
+            max(0.0, float(retry_delay_s))
+            if retry_delay_s is not None
+            else (0.0 if probe_fn is not None else 1.0)
+        )
         self._probe_fn = probe_fn
         self._descriptors = discover_services(
             profiles,
@@ -338,15 +346,24 @@ class ServiceHealthMonitor:
         self._last_checked_at = ""
 
     def _probe_single(self, d: ServiceDescriptor) -> ServiceStatus:
-        t0 = time.monotonic()
-        try:
-            if self._probe_fn is not None:
-                state, detail = self._probe_fn(d)
-            else:
-                state, detail = self._default_probe(d)
-        except Exception as exc:
-            state, detail = "error", redact_text(str(exc))[:120]
-        ms = int((time.monotonic() - t0) * 1000)
+        attempts = 1 + self._transient_retries
+        state: HealthState = "unknown"
+        detail = ""
+        ms = 0
+        for attempt in range(attempts):
+            t0 = time.monotonic()
+            try:
+                if self._probe_fn is not None:
+                    state, detail = self._probe_fn(d)
+                else:
+                    state, detail = self._default_probe(d)
+            except Exception as exc:
+                state, detail = "error", redact_text(str(exc))[:120]
+            ms = int((time.monotonic() - t0) * 1000)
+            if state not in ("unreachable", "error") or attempt + 1 >= attempts:
+                break
+            if self._retry_delay_s > 0:
+                time.sleep(self._retry_delay_s)
         return ServiceStatus(
             id=d.id,
             name=d.name,

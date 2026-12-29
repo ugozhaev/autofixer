@@ -181,6 +181,7 @@ export default class AutofixerPanel extends View {
 
     this.detailLoading = false;
     this.error = null;
+    this._bgRefreshFails = 0;
     this.loading = false;
     this._copiedKey = "";
     this._mergeState = {};
@@ -333,7 +334,7 @@ export default class AutofixerPanel extends View {
     if (checking()) return;
     this._loopTask = cx.spawn(async (taskCx) => {
       while (true) {
-        await this.refresh(taskCx);
+        await this.refresh(taskCx, { background: true });
         await taskCx.sleep(10000);
       }
     });
@@ -399,7 +400,7 @@ export default class AutofixerPanel extends View {
     return `/api/v1/stats?${params.join("&")}`;
   }
 
-  async refresh(cx) {
+  async refresh(cx, { background = false } = {}) {
     this.loading = true;
     cx.notify();
     try {
@@ -431,9 +432,15 @@ export default class AutofixerPanel extends View {
           this.projectDetail = await this.api(`/api/v1/projects/${encodeURIComponent(this.selectedProjectId)}`);
         } catch (_) {}
       }
+      this._bgRefreshFails = 0;
       this.error = null;
     } catch (err) {
-      this.error = String(err);
+      if (background && this.status !== null) {
+        this._bgRefreshFails = (this._bgRefreshFails || 0) + 1;
+        if (this._bgRefreshFails >= 2) this.error = String(err);
+      } else {
+        this.error = String(err);
+      }
     } finally {
       this.loading = false;
       cx.notify();
