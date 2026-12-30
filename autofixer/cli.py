@@ -609,8 +609,10 @@ def _run_poll_cycle(
                     if cached_skip.startswith(f"{candidate.version}:"):
                         continue
                     decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
-                    if decision.skip or not decision.project_id:
+                    if decision.skip:
                         store.set_flag(skip_flag_key, f"{candidate.version}:{(decision.rationale or 'skipped')[:160]}")
+                        continue
+                    if not decision.project_id:
                         continue
                     matched_profile = next((p for p in board_profiles if p.id == decision.project_id), None)
                     if matched_profile is None:

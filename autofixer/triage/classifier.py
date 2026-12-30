@@ -142,6 +142,14 @@ class TaskClassifier:
                 )
             chosen_project = raw_project
             if chosen_project not in valid_ids:
+                alias_owners: dict[str, set[str]] = {}
+                for p in candidate_profiles:
+                    for alias in p.repos:
+                        alias_owners.setdefault(alias.lower(), set()).add(p.id)
+                owners = alias_owners.get(raw_project.lower(), set())
+                if len(owners) == 1:
+                    chosen_project = next(iter(owners))
+            if chosen_project not in valid_ids:
                 raw_low = kv.get("_raw", "").lower()
                 chosen_project = next((p.id for p in candidate_profiles if p.id.lower() in raw_low), "")
             raw_wt = (kv.get("type") or kv.get("work_type") or "bug").strip().lower()

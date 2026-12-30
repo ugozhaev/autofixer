@@ -126,27 +126,44 @@ class ConcurrencyLimitReached(RuntimeError):
     pass
 
 
-def is_task_stale(task: Task, stale_after_days: int, *, now: datetime | None = None) -> bool:
-    """Return True when task.created_at is older than stale_after_days."""
-    raw = task.created_at.strip()
+def parse_task_created_ts(created_at: str) -> float | None:
+    """Parse an ISO-8601 created_at string into a UTC POSIX timestamp, or None when absent/invalid."""
+    raw = (created_at or "").strip()
     if not raw:
-        return False
+        return None
     norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
         dt = datetime.fromisoformat(norm)
     except ValueError:
-        return False
+        return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def is_task_stale(task: Task, stale_after_days: int, *, now: datetime | None = None) -> bool:
+    """Return True when task.created_at is older than stale_after_days."""
+    ts = parse_task_created_ts(task.created_at)
+    if ts is None:
+        return False
     ref = now or datetime.now(timezone.utc)
-    return (ref - dt) > timedelta(days=stale_after_days)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return (ref.timestamp() - ts) > timedelta(days=stale_after_days).total_seconds()
 
 
 def order_tasks_fresh_first(tasks: list[Task], stale_after_days: int, *, now: datetime | None = None) -> list[Task]:
-    """Return fresh tasks ahead of aged backlog tasks while preserving relative order inside each bucket."""
-    fresh = [t for t in tasks if not is_task_stale(t, stale_after_days, now=now)]
-    aged = [t for t in tasks if is_task_stale(t, stale_after_days, now=now)]
-    return fresh + aged
+    """Return fresh tasks ahead of aged backlog tasks, ordered newest-first by default inside each bucket."""
+    def _sort_newest(bucket: list[tuple[int, Task]]) -> list[Task]:
+        def _key(item: tuple[int, Task]) -> tuple[int, float, int]:
+            idx, task = item
+            ts = parse_task_created_ts(task.created_at)
+            return (0, -ts, idx) if ts is not None else (1, 0.0, idx)
+        return [task for _, task in sorted(bucket, key=_key)]
+
+    fresh = [(i, t) for i, t in enumerate(tasks) if not is_task_stale(t, stale_after_days, now=now)]
+    aged = [(i, t) for i, t in enumerate(tasks) if is_task_stale(t, stale_after_days, now=now)]
+    return _sort_newest(fresh) + _sort_newest(aged)
 
 
 def enforce_dependency_order(keys: list[str], blocker_pairs: list[tuple[str, str]]) -> list[str]:

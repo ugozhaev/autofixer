@@ -9,7 +9,7 @@ import threading
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
-from ..core.budgets import BudgetManager, enforce_dependency_order, is_task_stale
+from ..core.budgets import BudgetManager, enforce_dependency_order, is_task_stale, parse_task_created_ts
 from ..core.models import BudgetPolicy, ProjectProfile, Task
 from ..core.receipts import ReceiptStore
 from ..core.security import contains_secrets, redact_text
@@ -345,7 +345,7 @@ class ControlService:
         """Return (ordered_runnable_keys, {task_key: 1-based position}) for a board."""
         snap = self.store.list_board_queue_items(board_id=board_id)
         stale_days = self._board_stale_days(board_id)
-        entries: list[tuple[int, int, int, str]] = []
+        entries: list[tuple[int, int, tuple[int, float], int, str]] = []
         seen: set[str] = set()
         for idx, row in enumerate(snap):
             tk = str(row["task_key"])
@@ -356,6 +356,7 @@ class ControlService:
             if bool(ctrl.get("held")):
                 continue
             prio = int(ctrl.get("priority") or 0)
+            created_str = str(row.get("created_at") or "")
             t_stub = Task(
                 board_id=board_id,
                 key=tk,
@@ -363,10 +364,12 @@ class ControlService:
                 title="",
                 description="",
                 status=str(row.get("status") or ""),
-                created_at=str(row.get("created_at") or ""),
+                created_at=created_str,
             )
             stale_rank = 1 if is_task_stale(t_stub, stale_days) else 0
-            entries.append((-prio, stale_rank, int(row.get("board_position", idx)), tk))
+            ts = parse_task_created_ts(created_str)
+            created_rank = (0, -ts) if ts is not None else (1, 0.0)
+            entries.append((-prio, stale_rank, created_rank, int(row.get("board_position", idx)), tk))
         for extra_idx, tk in enumerate(extra_queued_keys or []):
             if tk in seen:
                 continue
@@ -375,14 +378,14 @@ class ControlService:
             if bool(ctrl.get("held")):
                 continue
             prio = int(ctrl.get("priority") or 0)
-            entries.append((-prio, 0, len(snap) + extra_idx, tk))
-        entries.sort(key=lambda x: (x[0], x[1], x[2]))
+            entries.append((-prio, 0, (1, 0.0), len(snap) + extra_idx, tk))
+        entries.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
         dep_pairs = [
             (str(d["blocker_key"]), str(d["blocked_key"]))
             for d in self.store.list_dependencies(status="waiting")
             if str(d.get("board_id") or "") == board_id and ":" not in str(d.get("blocker_key") or "")
         ]
-        ordered = enforce_dependency_order([x[3] for x in entries], dep_pairs)
+        ordered = enforce_dependency_order([x[4] for x in entries], dep_pairs)
         return ordered, {tk: pos + 1 for pos, tk in enumerate(ordered)}
 
     @staticmethod

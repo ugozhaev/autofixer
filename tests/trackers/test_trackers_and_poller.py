@@ -148,7 +148,7 @@ class TestTrackersAndPoller(unittest.TestCase):
         tasks = vibe.list_pending()
         self.assertEqual(len(tasks), 1)
         list_calls = [args for tool, args in calls if tool == "list_tasks"]
-        self.assertEqual(list_calls[0], {"projectKey": "DEMO", "column": "TO DO", "sort": "createdAsc", "limit": 100, "assigneeId": "me"})
+        self.assertEqual(list_calls[0], {"projectKey": "DEMO", "column": "TO DO", "sort": "createdDesc", "limit": 100, "assigneeId": "me"})
 
         created = vibe.create_task(title="New bug", description="Details", idempotency_key="idem-assignee-1")
         self.assertEqual(created.key, "DEMO-2")
@@ -219,6 +219,24 @@ class TestTrackersAndPoller(unittest.TestCase):
         pending = vibe.list_pending()
         self.assertEqual([t.key for t in pending], ["DEMO-B1", "DEMO-U1"])
         self.assertEqual(vibe.list_project_labels(), ("vk", "js"))
+
+        # Single-team Vibe response returns top-level columns + selectedTeam without byTeam
+        def single_team_transport(tool, args):
+            if tool == "get_project" and args.get("section") == "columns":
+                return {
+                    "selectedTeam": {"id": "t-dev", "name": "Разработка"},
+                    "columns": [{"name": c} for c in ("TO DO", "IN PROGRESS", "НА ДОРАБОТКЕ", "CODE REVIEW", "DONE")],
+                }
+            return {}
+
+        vibe_single = VibeTracker(
+            TrackerConfig(board_id="v1", type="vibe", project="SINGLE", assignee="me"),
+            transport=single_team_transport,
+            discover_columns=True,
+        )
+        self.assertEqual(vibe_single.resolve_column_for_stage("deferred", team="Разработка"), "")
+        self.assertEqual(vibe_single.resolve_column_for_stage("in_review", team="Разработка"), "CODE REVIEW")
+        self.assertEqual(vibe_single.resolve_column_for_stage("needs_attention", team="Разработка"), "НА ДОРАБОТКЕ")
 
     def test_trackers_hydrate_created_at_and_comments_on_get_task_only(self):
         vibe_calls = []

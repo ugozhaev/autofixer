@@ -301,6 +301,18 @@ class VibeTracker:
             for key in (team_info.get("name"), team_info.get("id")):
                 if key:
                     self._columns_by_team[str(key).strip()] = cols
+        top_cols = {
+            str(c.get("name", "")).strip()
+            for c in (data.get("columns") or [])
+            if isinstance(c, dict) and str(c.get("name", "")).strip()
+        }
+        if top_cols:
+            self._all_columns.update(top_cols)
+            sel = data.get("selectedTeam") or {}
+            if isinstance(sel, dict):
+                for key in (sel.get("name"), sel.get("id")):
+                    if key:
+                        self._columns_by_team[str(key).strip()] = top_cols
 
     def list_project_labels(self) -> tuple[str, ...]:
         if self._project_labels is not None:
@@ -405,7 +417,7 @@ class VibeTracker:
     def list_pending(self) -> list[Task]:
         base_params: dict[str, Any] = {
             "projectKey": self.config.project,
-            "sort": "createdAsc",
+            "sort": "createdDesc",
             "limit": 100,
         }
         if self.config.assignee:
@@ -417,13 +429,13 @@ class VibeTracker:
         if self.config.task_types:
             base_params["type"] = list(self.config.task_types)
 
-        self._load_project_columns()
-        if self._all_columns:
+        avail_cols = self._team_columns()
+        if avail_cols:
             # Poll queue columns in priority order: В очереди first, then Не размечено / configured todo / TO DO. Never poll Отложено.
             queue_cols = [
                 c
                 for c in dict.fromkeys(["В очереди", "Не размечено", self.config.todo, "TO DO"])
-                if c and c in self._all_columns
+                if c and c in avail_cols
             ]
         else:
             queue_cols = [self.config.todo]

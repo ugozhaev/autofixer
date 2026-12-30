@@ -73,14 +73,14 @@ class TestSprintManagement(unittest.TestCase):
                 self.assertEqual(paused_res["reason"], "project_paused")
                 budgets.resume("svc")
 
-                # Dry-run previews 3 fresh tasks without mutating board
+                # Dry-run previews 3 fresh tasks newest-first without mutating board
                 dry = refill_active_sprint(profile, board, budgets, dry_run=True)
-                self.assertEqual(dry["moved"], ["T-NEW1", "T-NEW2", "T-NEW3"])
+                self.assertEqual(dry["moved"], ["T-NEW3", "T-NEW2", "T-NEW1"])
                 self.assertEqual(len(board.list_active_sprint_tasks()), 1)
 
-                # Apply moves exact 3 fresh tasks and skips Epic + Old
+                # Apply moves exact 3 fresh tasks newest-first and skips Epic + Old
                 applied = refill_active_sprint(profile, board, budgets, dry_run=False)
-                self.assertEqual(applied["moved"], ["T-NEW1", "T-NEW2", "T-NEW3"])
+                self.assertEqual(applied["moved"], ["T-NEW3", "T-NEW2", "T-NEW1"])
                 self.assertEqual(len(board.list_active_sprint_tasks()), 4)
 
                 # Second call is a no-op once min_active_tasks satisfied

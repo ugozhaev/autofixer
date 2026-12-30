@@ -38,7 +38,7 @@ class TestTriageAndFormalizer(unittest.TestCase):
         p_bill = ProjectProfile(
             id="billing",
             tracker=TrackerConfig(board_id="shared", type="memory"),
-            repos={"api": RepoConfig("api", Path("/tmp/a"))},
+            repos={"api": RepoConfig("api", Path("/tmp/a")), "billing_web": RepoConfig("billing_web", Path("/tmp/aw"))},
             models=ModelPolicy(worker="worker", reviewer="rev", fast="fast"),
         )
         p_auth = ProjectProfile(
@@ -60,6 +60,10 @@ class TestTriageAndFormalizer(unittest.TestCase):
         self.assertEqual(dec_ok.project_id, "billing")
         self.assertFalse(dec_ok.needs_confirmation)
         self.assertFalse(dec_ok.skip)
+
+        dec_alias = TaskClassifier(make_router(0.90, "billing_web")).classify(task, [p_bill, p_auth], run_id="r1b")
+        self.assertEqual(dec_alias.project_id, "billing")
+        self.assertFalse(dec_alias.skip)
 
         dec_amb = TaskClassifier(make_router(0.45, "billing")).classify(task, [p_bill, p_auth], run_id="r2")
         self.assertTrue(dec_amb.needs_confirmation)

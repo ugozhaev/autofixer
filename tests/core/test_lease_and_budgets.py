@@ -165,12 +165,14 @@ class TestLeaseAndBudgets(unittest.TestCase):
                 mgr = BudgetManager(store)
                 now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
                 old_t = Task(board_id="b", key="OLD-1", version=1, title="Old", description="D", status="TO DO", created_at="2026-10-01T00:00:00Z")
-                fresh_t = Task(board_id="b", key="NEW-1", version=1, title="New", description="D", status="TO DO", created_at="2026-12-26T00:00:00Z")
+                old_newer = Task(board_id="b", key="OLD-2", version=1, title="OldNewer", description="D", status="TO DO", created_at="2026-11-15T00:00:00Z")
+                fresh_older = Task(board_id="b", key="NEW-1", version=1, title="New1", description="D", status="TO DO", created_at="2026-12-25T00:00:00Z")
+                fresh_t = Task(board_id="b", key="NEW-2", version=1, title="New2", description="D", status="TO DO", created_at="2026-12-26T00:00:00Z")
                 self.assertTrue(is_task_stale(old_t, 14, now=now))
                 self.assertFalse(is_task_stale(fresh_t, 14, now=now))
 
-                ordered = order_tasks_fresh_first([old_t, fresh_t], 14, now=now)
-                self.assertEqual([t.key for t in ordered], ["NEW-1", "OLD-1"])
+                ordered = order_tasks_fresh_first([old_t, fresh_older, old_newer, fresh_t], 14, now=now)
+                self.assertEqual([t.key for t in ordered], ["NEW-2", "NEW-1", "OLD-2", "OLD-1"])
 
                 bpol = BacklogPolicy(stale_after_days=14, skip_task_types=("Epic",))
                 self.assertEqual(bpol.stale_after_days, 14)
