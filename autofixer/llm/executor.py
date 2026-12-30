@@ -28,6 +28,7 @@ class AgenticContext:
     timeout_s: int = 300
     session_dir: Path | None = None
     resume_conversation_id: str = ""
+    run_id: str = ""
 
 
 class SessionPausedError(Exception):
@@ -118,9 +119,17 @@ class AuthorExecutor:
         self._probe_fn = probe_fn
         self._run_fn = run_fn
 
-    def build_compose_command(self, mounts: list[str] | None = None) -> tuple[list[str], dict[str, str]]:
+    def build_compose_command(
+        self,
+        mounts: list[str] | None = None,
+        *,
+        run_id: str = "",
+    ) -> tuple[list[str], dict[str, str]]:
         env = dict(os.environ)
         extra_args: list[str] = list(mounts or [])
+        clean_run_id = str(run_id or "").strip()
+        if clean_run_id:
+            extra_args.extend(["--label", f"autofixer.run_id={clean_run_id}"])
         if self.network.mode == "vpn_sidecar":
             compose_file = "docker/vpn.compose.yaml"
             service = "autofixer-author-vpn"
@@ -345,7 +354,10 @@ class AuthorExecutor:
                     if cfg_file is not None:
                         mounts.extend(["-v", f"{cfg_file.resolve()}:/run/mcp-config.json:ro"])
 
-            cmd, env = self.build_compose_command(mounts)
+            cmd, env = self.build_compose_command(
+                mounts,
+                run_id=agentic.run_id if agentic is not None else "",
+            )
             if extra_no_proxy and "AUTOFIXER_NO_PROXY" in env:
                 existing_np = [x.strip() for x in env["AUTOFIXER_NO_PROXY"].split(",") if x.strip()]
                 for h in extra_no_proxy:

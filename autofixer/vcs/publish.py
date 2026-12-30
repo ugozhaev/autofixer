@@ -571,6 +571,9 @@ def publish_multi_repo(
         if fail_after_repo == alias:
             raise RuntimeError(f"simulated crash after publishing {alias}")
 
+    if receipt_store is not None:
+        receipt_store.write(dict(base_receipt, status="published", published_refs=dict(published_refs)))
+
     return PublishResult(
         branch=branch,
         commits=prepared_commits,
@@ -622,4 +625,69 @@ def resume_publication(
         )
         return None
 
+    receipt_store.write(dict(data, status="published", published_refs=dict(published_refs)))
     return PublishResult(branch=branch, commits=prepared_commits, bases=bases, file_hashes=file_hashes)
+
+
+def recover_interrupted_publications(
+    profiles: list[ProjectProfile],
+    state_dir: Path,
+    *,
+    lease_factory: Callable[[], Any] | None = None,
+    journal: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Scan project receipts for interrupted two-phase publications and finish or quarantine them."""
+    from uuid import uuid4
+
+    from ..core.lease import LeaseError
+
+    results: list[dict[str, Any]] = []
+    receipts_dir = Path(state_dir) / "receipts"
+    for profile in profiles:
+        rs = ReceiptStore(receipts_dir / f"{profile.id}.json")
+        try:
+            data = rs.read()
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed reading receipt for %s: %s", profile.id, exc)
+            continue
+        if not data or data.get("status") != "publishing":
+            continue
+        task_key = str(data.get("key") or "").strip()
+        if not task_key:
+            continue
+        lease_key = f"{profile.tracker.board_id}:{task_key}"
+        lease = lease_factory() if lease_factory is not None else None
+        token = str(uuid4())
+        try:
+            if lease is not None:
+                try:
+                    lease.acquire(lease_key, token)
+                except LeaseError:
+                    continue
+
+            def _still_owned() -> bool:
+                return lease.owned(lease_key) if lease is not None else True
+
+            resumed = resume_publication(profile, rs, can_publish=_still_owned)
+            entry = {
+                "project_id": profile.id,
+                "task_key": task_key,
+                "branch": str(data.get("branch") or ""),
+                "status": "recovered" if resumed is not None else "quarantined",
+            }
+            results.append(entry)
+            if journal is not None:
+                journal.emit(
+                    str(uuid4()),
+                    "publish_recovery",
+                    "confirmed" if resumed is not None else "failed",
+                    entry,
+                    project_id=profile.id,
+                    run_id=str(data.get("run_id") or ""),
+                    task_key=task_key,
+                    task_version=int(data.get("version") or 0),
+                )
+        finally:
+            if lease is not None:
+                lease.close()
+    return results

@@ -24,8 +24,10 @@ def _make_git_repo(path: Path, files: dict[str, str]) -> str:
 class TestDockerRunner(unittest.TestCase):
     def test_docker_candidate_command_enforces_network_none_and_strips_proxies(self):
         runner = DockerCandidateRunner()
-        cmd, env = runner.build_command(Path("/tmp/work"), "python:3.13-bookworm")
+        cmd, env = runner.build_command(Path("/tmp/work"), "python:3.13-bookworm", run_id="run-cand-42")
         self.assertIn("docker/candidate.compose.yaml", cmd)
+        self.assertIn("--label", cmd)
+        self.assertIn("autofixer.run_id=run-cand-42", cmd)
         compose_text = (Path(__file__).resolve().parents[2] / "docker/candidate.compose.yaml").read_text(encoding="utf-8")
         self.assertIn("network_mode: none", compose_text)
         self.assertIn("PYTHONDONTWRITEBYTECODE", compose_text)

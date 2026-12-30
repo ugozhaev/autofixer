@@ -16,13 +16,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from ..core.budgets import check_disk_space
 from ..core.models import ProjectProfile, TrackerConfig
 from ..core.security import redact_text
 from ..trackers.base import TrackerError
 from ..trackers.vibe import resolve_vibe_authorization
 from ..vcs.hosting.base import lookup_netrc_credentials
 
-ServiceKind = Literal["tracker", "hosting", "mcp", "runner", "monitor", "network", "observability"]
+ServiceKind = Literal["tracker", "hosting", "mcp", "runner", "monitor", "network", "observability", "storage"]
 HealthState = Literal["ok", "auth_error", "unreachable", "error", "unknown"]
 
 _KIND_ORDER: dict[str, int] = {
@@ -33,6 +34,7 @@ _KIND_ORDER: dict[str, int] = {
     "runner": 4,
     "network": 5,
     "observability": 6,
+    "storage": 7,
 }
 
 
@@ -163,6 +165,7 @@ def discover_services(
     *,
     proxy_url: str = "",
     clickhouse_endpoint: str = "",
+    state_dir: Path | None = None,
 ) -> list[ServiceDescriptor]:
     """Discover deduplicated external services across loaded project profiles and runtime config."""
     by_id: dict[str, ServiceDescriptor] = {}
@@ -267,6 +270,16 @@ def discover_services(
                 endpoint=clickhouse_endpoint.strip().rstrip("/"),
             )
         )
+    if state_dir is not None:
+        _register(
+            ServiceDescriptor(
+                id="storage:disk",
+                name="Disk",
+                kind="storage",
+                subtype="disk",
+                endpoint=str(Path(state_dir).expanduser()),
+            )
+        )
 
     # Disambiguate duplicate (kind, name) pairs by host label
     name_counts: dict[tuple[str, str], int] = {}
@@ -309,6 +322,7 @@ class ServiceHealthMonitor:
         *,
         proxy_url: str = "",
         clickhouse_endpoint: str = "",
+        state_dir: Path | None = None,
         home: Path | None = None,
         timeout_s: float = 8.0,
         transient_retries: int = 1,
@@ -328,6 +342,7 @@ class ServiceHealthMonitor:
             profiles,
             proxy_url=proxy_url,
             clickhouse_endpoint=clickhouse_endpoint,
+            state_dir=state_dir,
         )
         self._lock = threading.Lock()
         self._statuses: dict[str, ServiceStatus] = {
@@ -564,6 +579,10 @@ class ServiceHealthMonitor:
                     headers["Authorization"] = f"Bearer {tok}"
             code, err = _http_request(d.endpoint, headers=headers, timeout_s=self._timeout_s)
             return _classify_http(code, err)
+
+        if d.kind == "storage" and d.subtype == "disk":
+            res = check_disk_space(Path(d.endpoint) if d.endpoint else self._home)
+            return ("ok" if res["ok"] else "error"), str(res.get("detail") or "")
 
         return "unknown", "no probe"
 

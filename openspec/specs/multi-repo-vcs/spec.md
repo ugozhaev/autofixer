@@ -25,11 +25,15 @@ All plans, patch sets, and review artifacts SHALL address files using `<repo_ali
 - **THEN** the entire candidate patch is rejected and no commit or branch is created in either repository
 
 ### Requirement: Two-phase local branch publication and crash recovery
-The system SHALL publish validated changes locally via Git plumbing (`commit-tree`, `update-ref`) without `checkout`, `reset`, or default `push`. Across multiple repositories, publication SHALL run in two phases: first create commits and persist prepared commit/base SHAs to the durable receipt, then re-verify ownership and lease, and finally update `refs/heads/repair/<key>-v<version>` identically in every affected repository.
+The system SHALL publish validated changes locally via Git plumbing (`commit-tree`, `update-ref`) without `checkout`, `reset`, or default `push`. Multi-repo publication SHALL write prepared SHAs to a durable `"publishing"` receipt, re-verify lease ownership, update `refs/heads/repair/<key>-v<version>` in every affected repo, and mark the receipt `"published"`. Worker startup and supervisor sweeps SHALL automatically recover any `"publishing"` receipt whose lease is free before claiming new work.
 
 #### Scenario: Partial publication failure recovers cleanly on resume
 - **WHEN** the process crashes after updating `repair/proj-42-v3` in repository `api` but before updating `repair/proj-42-v3` in repository `web`
-- **THEN** on restart, recovery reads the durable receipt, verifies the already-published commit in `api` and the prepared commit in `web` against their recorded hashes and ownership, and finishes updating `web` (or quarantines the task with the exact per-repo state if ownership or base changed)
+- **THEN** on restart, recovery reads the durable receipt, verifies the already-published commit in `api` and the prepared commit in `web` against their recorded hashes and ownership, finishes updating `web`, and marks the receipt `status = "published"` (or quarantines the task with the exact per-repo state if ownership or base changed)
+
+#### Scenario: Completed publication finalizes receipt status
+- **WHEN** two-phase local branch publication updates all affected repositories without error
+- **THEN** the project receipt is updated to `status = "published"` so subsequent startup scans do not treat it as an interrupted publication
 
 ### Requirement: Optional PR/MR delivery and rework loop
 When explicitly enabled by a project profile's delivery policy, the system SHALL push the published `repair/*` branch(es) to the configured remote host (Bitbucket, GitHub, or Forgejo/Gitea) and open draft Pull/Merge Requests with cross-links between all affected repositories and optional merge-order hints. The system SHALL NEVER auto-merge PRs/MRs.

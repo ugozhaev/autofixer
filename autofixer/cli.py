@@ -14,7 +14,7 @@ from uuid import uuid4
 from .control.health import ServiceHealthMonitor
 from .control.http import ControlHttpServer
 from .control.service import AuthContext, ControlService, TokenScope
-from .core.budgets import BudgetManager, GlobalLimits, is_task_stale, order_tasks_with_queue_controls
+from .core.budgets import BudgetManager, GlobalLimits, check_disk_space, is_task_stale, order_tasks_with_queue_controls
 from .core.lease import LocalLease
 from .core.models import ProjectProfile
 from .core.profiles import load_profile, load_profiles_dir, profile_json_schema
@@ -42,6 +42,7 @@ from .triage.classifier import TaskClassifier
 from .vcs.hosting.bitbucket import BitbucketHostingProvider
 from .vcs.hosting.forgejo import ForgejoHostingProvider
 from .vcs.hosting.github import GitHubHostingProvider
+from .vcs.publish import recover_interrupted_publications
 from .workflows.engine import WorkflowEngine, WorkflowOutcome
 from .workflows.supervisor import SupervisorEngine
 from .workflows.self_repair import SelfRepairGuard
@@ -482,6 +483,19 @@ def _run_poll_cycle(
     classifier = TaskClassifier(router)
     guard = SelfRepairGuard()
     _gc_stale_session_dirs(state_dir / "sessions", store)
+    pub_recoveries = recover_interrupted_publications(
+        profiles,
+        state_dir,
+        lease_factory=poller.lease_factory,
+        journal=journal,
+    )
+    if pub_recoveries:
+        summary["publication_recoveries"] = pub_recoveries
+
+    disk_status = check_disk_space(state_dir)
+    if not disk_status["ok"]:
+        summary["disk_low"] = disk_status
+        return summary
 
     # Prioritize operator-requested resumes of paused interactive sessions ahead of new TO DO claims.
     for sess in store.list_live_sessions(status="resume_requested", limit=10):
@@ -1222,10 +1236,13 @@ def main(argv: list[str] | None = None) -> int:
         ServiceHealthMonitor(
             profiles,
             proxy_url=proxy_url,
+            state_dir=sdir,
         )
         if profiles
         else None
     )
+
+    lease_probe_ctl = LocalLease(sdir / "leases")
 
     service = ControlService(
         store=store,
@@ -1255,6 +1272,7 @@ def main(argv: list[str] | None = None) -> int:
         if deploy_cfg.enabled
         else None,
         runtime_deploy_status_handler=_runtime_deploy_status,
+        is_lease_held_fn=lambda bid, tk: lease_probe_ctl.is_held(f"{bid}:{tk}"),
     )
 
     try:
@@ -1559,6 +1577,8 @@ def main(argv: list[str] | None = None) -> int:
                 notify_approval_fn=notify_approval_fn,
                 notify_merge_fn=notify_merge_fn,
                 is_run_active_fn=_is_run_active,
+                state_dir=sdir,
+                lease_factory=lambda: LocalLease(sdir / "leases"),
                 runtime_deploy_hook=(
                     lambda sr_pid, sr_key: _runtime_deploy_call(
                         dry_run=False,

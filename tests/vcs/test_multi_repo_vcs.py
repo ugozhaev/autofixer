@@ -134,11 +134,60 @@ class TestMultiRepoVcs(unittest.TestCase):
             self.assertTrue(api_ref)
             self.assertEqual(web_ref, "")
 
-            # Recovery finishes web cleanly
+            # Recovery finishes web cleanly and marks receipt published
             resumed = resume_publication(profile, receipt_store, can_publish=lambda: True)
             self.assertIsNotNone(resumed)
             web_ref_after = git_run(profile.repos["web"].path, "for-each-ref", "--format=%(objectname)", "refs/heads/repair/shop-42-v3").decode().strip()
             self.assertEqual(web_ref_after, resumed.commits["web"])
+            self.assertEqual(receipt_store.read()["status"], "published")
+            self.assertIsNone(resume_publication(profile, receipt_store, can_publish=lambda: True))
+
+            # Clean publication also finalizes receipt status to published
+            receipt_clean = ReceiptStore(root / "state/shop_clean.json")
+            with open_multi_repo_workspace(profile, "SHOP-43", 1) as ws_clean:
+                patch_clean = apply_edits(
+                    profile,
+                    ws_clean.files_by_repo(),
+                    [FileEdit("api", "src/handler.py", "return x + 1", "return x + 3")],
+                )
+                publish_multi_repo(profile, ws_clean.bases, patch_clean, "SHOP-43", 1, receipt_store=receipt_clean)
+            self.assertEqual(receipt_clean.read()["status"], "published")
+
+            # Startup helper recovers interrupted receipts automatically and skips locked tasks
+            from autofixer.core.lease import LocalLease
+            from autofixer.vcs.publish import recover_interrupted_publications
+
+            state_dir = root / "state_recover"
+            rs_rec = ReceiptStore(state_dir / "receipts" / f"{profile.id}.json")
+            with open_multi_repo_workspace(profile, "SHOP-44", 1) as ws_rec:
+                patch_rec = apply_edits(
+                    profile,
+                    ws_rec.files_by_repo(),
+                    [
+                        FileEdit("api", "src/handler.py", "return x + 1", "return x + 4"),
+                        FileEdit("web", "src/client.ts", "VERSION = 1", "VERSION = 4"),
+                    ],
+                )
+                with self.assertRaises(RuntimeError):
+                    publish_multi_repo(
+                        profile,
+                        ws_rec.bases,
+                        patch_rec,
+                        "SHOP-44",
+                        1,
+                        receipt_store=rs_rec,
+                        fail_after_repo="api",
+                    )
+            rec_out = recover_interrupted_publications(
+                [profile],
+                state_dir,
+                lease_factory=lambda: LocalLease(state_dir / "leases"),
+            )
+            self.assertEqual(len(rec_out), 1)
+            self.assertEqual(rec_out[0]["status"], "recovered")
+            self.assertEqual(rs_rec.read()["status"], "published")
+            web_ref_44 = git_run(profile.repos["web"].path, "for-each-ref", "--format=%(objectname)", "refs/heads/repair/shop-44-v1").decode().strip()
+            self.assertTrue(web_ref_44)
 
             # Now test base drift quarantine
             receipt_store2 = ReceiptStore(root / "state/shop2.json")

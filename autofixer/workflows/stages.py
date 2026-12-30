@@ -365,6 +365,7 @@ class StageController:
                     timeout_s=timeout_s,
                     session_dir=session_dir if tier.provider == "agy" else None,
                     resume_conversation_id=use_resume_id if tier.provider == "agy" else "",
+                    run_id=run_id,
                 )
                 return self.router.invoke(
                     project_id=profile.id,

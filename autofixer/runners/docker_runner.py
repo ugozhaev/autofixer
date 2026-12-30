@@ -62,6 +62,7 @@ class DockerCandidateRunner:
         *,
         command: list[str] | None = None,
         extra_env: dict[str, str] | None = None,
+        run_id: str = "",
     ) -> tuple[list[str], dict[str, str]]:
         # Never forward proxy or VPN environment variables to the candidate container.
         env = {
@@ -73,6 +74,10 @@ class DockerCandidateRunner:
         env_args: list[str] = []
         for k, v in (extra_env or {}).items():
             env_args.extend(["-e", f"{k}={v}"])
+        label_args: list[str] = []
+        clean_run_id = str(run_id or "").strip()
+        if clean_run_id:
+            label_args.extend(["--label", f"autofixer.run_id={clean_run_id}"])
         inner = command if command is not None else [
             "python3",
             "-B",
@@ -89,6 +94,7 @@ class DockerCandidateRunner:
             "--rm",
             "--no-deps",
             "-T",
+            *label_args,
             *env_args,
             "-v",
             f"{workspace_dir.resolve()}:/work:ro",
@@ -104,11 +110,12 @@ class DockerCandidateRunner:
         steps: list[dict[str, Any]],
         *,
         extra_env: dict[str, str] | None = None,
+        run_id: str = "",
     ) -> list[dict[str, Any]]:
         if not steps:
             return []
         if self._exec_fn is not None:
-            cmd, env = self.build_command(workdir, image, extra_env=extra_env)
+            cmd, env = self.build_command(workdir, image, extra_env=extra_env, run_id=run_id)
             payload = json.dumps({"steps": steps})
             raw = self._exec_fn(cmd, payload, env)
             parsed = json.loads(raw)
@@ -121,6 +128,7 @@ class DockerCandidateRunner:
                 image,
                 command=["sh", "-c", 'cd "$1" && exec sh -c "$2"', "autofixer", step["cwd"], step["cmd"]],
                 extra_env=extra_env,
+                run_id=run_id,
             )
             proc = subprocess.run(
                 cmd,
@@ -144,6 +152,8 @@ class DockerCandidateRunner:
         profile: ProjectProfile,
         bases: dict[str, str],
         patch: PatchSet,
+        *,
+        run_id: str = "",
     ) -> VerificationResult:
         details: dict[str, Any] = {}
         repro_checked = False
@@ -173,6 +183,7 @@ class DockerCandidateRunner:
                         repo_cfg.candidate_image,
                         [{"name": f"{alias}.repro_before", "cmd": repro_cmd, "cwd": f"/work/{alias}", "timeout": self.timeout_s}],
                         extra_env=repro_env,
+                        run_id=run_id,
                     )[0]
                     details[res["name"]] = res
                     if res["passed"]:
@@ -199,7 +210,7 @@ class DockerCandidateRunner:
                     step_env["AUTOFIXER_CHANGED_FILES"] = " ".join(changed_list)
                 if repro_files:
                     step_env["AUTOFIXER_REPRO_FILES"] = " ".join(sorted(repro_files.keys()))
-                for res in self._run_steps(root, repo_cfg.candidate_image, steps, extra_env=step_env or None):
+                for res in self._run_steps(root, repo_cfg.candidate_image, steps, extra_env=step_env or None, run_id=run_id):
                     details[res["name"]] = res
                     if res["name"].endswith(".repro_after") and not res["passed"]:
                         repro_passed_after = False
@@ -212,6 +223,7 @@ class DockerCandidateRunner:
                     root,
                     profile.cross_repo.candidate_image,
                     [{"name": "cross_repo", "cmd": profile.cross_repo.integration_command, "cwd": "/work", "timeout": self.timeout_s}],
+                    run_id=run_id,
                 )[0]
                 details["cross_repo"] = res
                 cross_ok = bool(res["passed"])

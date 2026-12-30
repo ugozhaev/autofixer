@@ -1,6 +1,7 @@
 """Streamlined workflow engine: work -> verify -> fix -> review -> publish -> auto_merge."""
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+import inspect
 from pathlib import Path
 import subprocess
 import time
@@ -1185,7 +1186,10 @@ class WorkflowEngine:
                         if profile.mode == "self_repair" and self.self_repair_guard is not None:
                             self.self_repair_guard.validate_patch(profile, patch)
 
-                        verification = self.runner.verify(profile, ws.bases, patch)
+                        if "run_id" in inspect.signature(self.runner.verify).parameters:
+                            verification = self.runner.verify(profile, ws.bases, patch, run_id=run_id)  # type: ignore[call-arg]
+                        else:
+                            verification = self.runner.verify(profile, ws.bases, patch)
                         self.journal.emit(
                             run_id, "verify", "confirmed" if verification.passed else "rejected",
                             {"summary": verification.summary, "model": model_used},

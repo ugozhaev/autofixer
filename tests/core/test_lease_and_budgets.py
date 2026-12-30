@@ -16,7 +16,9 @@ from autofixer.core.budgets import (
 )
 from autofixer.core.lease import LeaseError, LocalLease, Superseded
 from autofixer.core.models import BacklogPolicy, BudgetPolicy, Task
+from autofixer.core.receipts import save_json
 from autofixer.observability.store import StateStore
+from unittest.mock import patch
 
 
 class TestLeaseAndBudgets(unittest.TestCase):
@@ -50,6 +52,59 @@ class TestLeaseAndBudgets(unittest.TestCase):
             finally:
                 l1.close()
                 l2.close()
+
+    def test_local_lease_tolerates_corrupted_meta_and_save_json_cleans_tmp_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lease_dir = root / "leases"
+            lease = LocalLease(lease_dir)
+            t1 = str(uuid4())
+            try:
+                e1 = lease.acquire("board1:TASK-8", t1)
+                self.assertEqual(e1, 1)
+                self.assertTrue(lease.has_any_held())
+                meta_path = lease_dir / "board1__TASK-8.lease.json"
+                # Simulate truncated/corrupted metadata file (e.g. ENOSPC / power cut)
+                meta_path.write_text("{truncated", encoding="utf-8")
+                self.assertFalse(lease.owned("board1:TASK-8"))
+                lease.close()
+                self.assertFalse(lease.has_any_held())
+
+                # Re-acquiring with previous fails closed as Superseded, while fresh acquire recovers cleanly
+                with self.assertRaises(Superseded):
+                    lease.acquire("board1:TASK-8", t1, previous=1)
+                e_fresh = lease.acquire("board1:TASK-8", str(uuid4()))
+                self.assertEqual(e_fresh, 1)
+                self.assertTrue(lease.owned("board1:TASK-8"))
+            finally:
+                lease.close()
+
+            # save_json must unlink its temp file if os.replace / write fails
+            target = root / "out" / "receipt.json"
+            with patch("autofixer.core.receipts.os.replace", side_effect=OSError("No space left on device")):
+                with self.assertRaises(OSError):
+                    save_json(target, {"status": "publishing"})
+            leftovers = list((root / "out").iterdir())
+            self.assertEqual(leftovers, [])
+
+            # StateStore configures SQLite busy_timeout
+            store = StateStore(root / "state.db")
+            try:
+                busy_ms = int(store._conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+                self.assertGreaterEqual(busy_ms, 30000)
+            finally:
+                store.close()
+
+            # check_disk_space passes under normal threshold and fails closed under unreachable threshold
+            from autofixer.core.budgets import check_disk_space
+
+            ok_disk = check_disk_space(root, min_state_mb=1, min_temp_mb=1)
+            self.assertTrue(ok_disk["ok"])
+            self.assertGreaterEqual(len(ok_disk["checks"]), 1)
+
+            low_disk = check_disk_space(root, min_state_mb=10**9, min_temp_mb=1)
+            self.assertFalse(low_disk["ok"])
+            self.assertIn("LOW", low_disk["detail"])
 
     def test_budgets_concurrency_and_kill_switch(self):
         with tempfile.TemporaryDirectory() as tmp:

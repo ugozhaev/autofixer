@@ -33,13 +33,22 @@ def save_json(path: Path | None, payload: dict[str, Any]) -> None:
     if path is None:
         return
     _ensure_parent_dir(path)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
-        json.dump(payload, tmp, ensure_ascii=False, sort_keys=True, indent=2)
-        tmp.write("\n")
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_name = tmp.name
-    os.replace(tmp_name, path)
+    tmp_name = ""
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+            tmp_name = tmp.name
+            json.dump(payload, tmp, ensure_ascii=False, sort_keys=True, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
     parent = os.open(path.parent, os.O_DIRECTORY)
     try:
         os.fsync(parent)

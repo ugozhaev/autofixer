@@ -177,6 +177,7 @@ class ControlService:
         runtime_deploy_handler: Callable[[bool, str], dict[str, Any]] | None = None,
         runtime_deploy_status_handler: Callable[[], dict[str, Any]] | None = None,
         session_turn_runner: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+        is_lease_held_fn: Callable[[str, str], bool] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -198,6 +199,7 @@ class ControlService:
         self.runtime_deploy_handler = runtime_deploy_handler
         self.runtime_deploy_status_handler = runtime_deploy_status_handler
         self.session_turn_runner = session_turn_runner
+        self.is_lease_held_fn = is_lease_held_fn
 
     @staticmethod
     def _require_scope(auth: AuthContext, required: TokenScope) -> None:
@@ -3696,6 +3698,7 @@ class ControlService:
                                 timeout_s=900,
                                 session_dir=Path(sdir),
                                 resume_conversation_id=conv_id,
+                                run_id=run_id,
                             ),
                             stage="session_chat",
                         )
@@ -3826,11 +3829,39 @@ class ControlService:
 
         def _do() -> dict[str, Any]:
             sess = self._require_live_session(run_id)
+            run_row = self.store.get_run(run_id)
             updated = self.store.transition_live_session_status(
                 run_id,
                 expected_statuses=("paused", "failed", "resume_requested"),
                 new_status="closed",
             )
+            if updated is None and str(sess.get("status") or "") in ("running", "pausing", "chatting"):
+                run_terminal = run_row is not None and str(run_row.get("status") or "").lower() in (
+                    "failed",
+                    "completed",
+                    "merged",
+                    "already_done",
+                    "obsolete",
+                    "done",
+                    "budget_exhausted",
+                    "error",
+                    "timed_out",
+                )
+                lease_dead = False
+                if self.is_lease_held_fn is not None:
+                    bid = str(sess.get("board_id") or "").strip()
+                    tk = str(sess.get("task_key") or "").strip()
+                    if bid and tk:
+                        try:
+                            lease_dead = not self.is_lease_held_fn(bid, tk)
+                        except Exception:
+                            lease_dead = False
+                if run_terminal or lease_dead:
+                    updated = self.store.transition_live_session_status(
+                        run_id,
+                        expected_statuses=("running", "pausing", "chatting"),
+                        new_status="closed",
+                    )
             if updated is None:
                 raise ConflictError(
                     f"session cannot be closed while active (status={sess.get('status')!r}); pause it first"
@@ -3839,8 +3870,7 @@ class ControlService:
             if sdir:
                 self._append_session_ctl_event(sdir, "closed", author=auth.actor)
                 cleanup_session_runtime_dirs(sdir)
-            run_row = self.store.get_run(run_id)
-            if run_row is not None and str(run_row.get("status") or "") in ("running", "paused"):
+            if run_row is not None and str(run_row.get("status") or "") in ("running", "in_progress", "in_review", "fixing", "paused"):
                 self.store.upsert_run(
                     run_id=run_id,
                     project_id=str(run_row["project_id"]),

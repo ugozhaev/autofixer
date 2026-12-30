@@ -119,6 +119,23 @@ class TestServiceHealthMonitor(unittest.TestCase):
             self.assertIn("Forgejo", summary_names)
             self.assertNotIn("Bitbucket", summary_names)
 
+            # Disk health check is registered when state_dir is provided and surfaces in summary when degraded
+            from unittest.mock import patch
+
+            disk_mon = ServiceHealthMonitor(profs, state_dir=Path(tmp))
+            with patch(
+                "autofixer.control.health.check_disk_space",
+                return_value={"ok": False, "checks": [], "detail": "state LOW (100 MB < 1024 MB)"},
+            ):
+                disk_mon._probe_fn = lambda d: (
+                    disk_mon._default_probe(d) if d.subtype == "disk" else ("ok", "ok")
+                )
+                dsnap = disk_mon.refresh()
+                d_by_id = {s["id"]: s for s in dsnap["services"]}
+                self.assertIn("storage:disk", d_by_id)
+                self.assertEqual(d_by_id["storage:disk"]["status"], "error")
+                self.assertIn("storage:disk", {s["id"] for s in disk_mon.summary_services()})
+
             # Project-scoped refresh probes only proj-c services
             calls.clear()
             mon.refresh(project_id="proj-c")

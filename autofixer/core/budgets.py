@@ -4,11 +4,106 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import os
+from pathlib import Path
+import shutil
+import tempfile
 import threading
 from typing import Any, Iterator
 
 from ..observability.store import StateStore
 from .models import BacklogPolicy, BudgetPolicy, Task
+
+DEFAULT_MIN_FREE_DISK_MB = 1024
+DEFAULT_MIN_FREE_TMP_MB = 512
+
+
+def _parse_min_mb_env(var_name: str, default: int) -> int:
+    raw = os.environ.get(var_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(0, val)
+
+
+def check_disk_space(
+    state_dir: Path,
+    *,
+    temp_dir: Path | None = None,
+    min_state_mb: int | None = None,
+    min_temp_mb: int | None = None,
+) -> dict[str, Any]:
+    """Verify free disk space on state_dir and temp_dir against minimum MB thresholds."""
+    eff_state_min = (
+        max(0, int(min_state_mb))
+        if min_state_mb is not None
+        else _parse_min_mb_env("AUTOFIXER_MIN_FREE_DISK_MB", DEFAULT_MIN_FREE_DISK_MB)
+    )
+    eff_tmp_min = (
+        max(0, int(min_temp_mb))
+        if min_temp_mb is not None
+        else _parse_min_mb_env("AUTOFIXER_MIN_FREE_TMP_MB", min(DEFAULT_MIN_FREE_TMP_MB, eff_state_min))
+    )
+
+    def _existing_anchor(p: Path) -> Path:
+        cur = Path(p).expanduser()
+        while not cur.exists() and cur.parent != cur:
+            cur = cur.parent
+        return cur
+
+    targets: list[tuple[str, Path, int]] = [("state", _existing_anchor(state_dir), eff_state_min)]
+    tmp_anchor = _existing_anchor(temp_dir if temp_dir is not None else Path(tempfile.gettempdir()))
+    try:
+        same_fs = os.stat(targets[0][1]).st_dev == os.stat(tmp_anchor).st_dev
+    except OSError:
+        same_fs = False
+    if not same_fs:
+        targets.append(("tmp", tmp_anchor, eff_tmp_min))
+
+    checks: list[dict[str, Any]] = []
+    all_ok = True
+    parts: list[str] = []
+    for name, anchor, min_mb in targets:
+        try:
+            usage = shutil.disk_usage(anchor)
+            free_mb = int(usage.free // (1024 * 1024))
+            total_mb = int(usage.total // (1024 * 1024))
+            ok = free_mb >= min_mb
+            checks.append(
+                {
+                    "name": name,
+                    "path": str(anchor),
+                    "free_mb": free_mb,
+                    "total_mb": total_mb,
+                    "min_mb": min_mb,
+                    "ok": ok,
+                }
+            )
+            free_gb = usage.free / (1024 ** 3)
+            if ok:
+                parts.append(f"{name} {free_gb:.1f} GB free")
+            else:
+                all_ok = False
+                parts.append(f"{name} LOW ({free_mb} MB < {min_mb} MB)")
+        except OSError as exc:
+            all_ok = False
+            checks.append(
+                {
+                    "name": name,
+                    "path": str(anchor),
+                    "free_mb": 0,
+                    "total_mb": 0,
+                    "min_mb": min_mb,
+                    "ok": False,
+                    "error": str(exc)[:120],
+                }
+            )
+            parts.append(f"{name} check failed: {exc}")
+
+    return {"ok": all_ok, "checks": checks, "detail": ", ".join(parts)}
 
 PROJECT_LIMIT_BOUNDS: dict[str, tuple[type[int] | type[float], float, float]] = {
     "daily_cost_usd": (float, 0.01, 10_000.0),

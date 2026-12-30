@@ -167,6 +167,7 @@ class IndependentReviewer:
                                 timeout_s=600,
                                 session_dir=session_dir if (session_dir is not None and tier.provider == "agy") else None,
                                 resume_conversation_id=cid if tier.provider == "agy" else "",
+                                run_id=run_id,
                             )
                             return self.router.invoke(
                                 project_id=profile.id,

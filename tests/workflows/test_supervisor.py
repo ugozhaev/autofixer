@@ -210,6 +210,176 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_crash_recovery_requeues_bounded_recovers_live_sessions_and_cleans_containers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(
+                    TrackerConfig(board_id="b1", type="memory", project="APP", todo="TO DO", progress="IN PROGRESS", rework="REWORK", done="DONE")
+                )
+                tracker.seed(Task(board_id="b1", key="APP-50", version=1, title="Crashed bug", description="", status="IN PROGRESS"))
+                tracker.seed(Task(board_id="b1", key="APP-51", version=1, title="Manually done", description="", status="DONE"))
+                profile = ProjectProfile(
+                    id="app",
+                    tracker=tracker.config,
+                    repos={"svc": RepoConfig("svc", root / "repo")},
+                )
+                ws_dir = root / "tasks" / "app__APP-50" / "workspace"
+                ws_dir.mkdir(parents=True)
+                (ws_dir / "partial.py").write_text("# saved\n", encoding="utf-8")
+
+                old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+                alerts: list[str] = []
+                cleaned_containers: list[str] = []
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[profile],
+                    trackers_by_board={"b1": tracker},
+                    notify_fn=alerts.append,
+                    is_run_active_fn=lambda r: False,
+                    cleanup_containers_fn=lambda rid: (cleaned_containers.append(rid) or [f"cid-{rid}"]),
+                    max_crash_requeues=2,
+                )
+
+                # Crash 1 & Crash 2 -> auto-requeue to TO DO, live_session -> failed, workspace preserved
+                for idx in (1, 2):
+                    rid = f"run-crash-{idx}"
+                    tracker._tasks["APP-50"] = Task(board_id="b1", key="APP-50", version=1, title="Crashed bug", description="", status="IN PROGRESS")
+                    store.upsert_run(run_id=rid, project_id="app", board_id="b1", task_key="APP-50", task_version=1, status="in_progress")
+                    store.upsert_live_session(
+                        run_id=rid, project_id="app", board_id="b1", task_key="APP-50", task_version=1,
+                        status="running", session_dir=str(ws_dir.parent),
+                    )
+                    store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (old_ts, rid))
+                    store._conn.execute("UPDATE live_sessions SET updated_at = ? WHERE run_id = ?", (old_ts, rid))
+                    store._conn.commit()
+
+                    rep = sup.sweep(apply=True, stale_run_minutes=45)
+                    self.assertEqual(store.get_run(rid)["status"], "failed")
+                    self.assertEqual(store.get_live_session(rid)["status"], "failed")
+                    self.assertFalse(store.has_active_live_session("app", "APP-50"))
+                    self.assertEqual(tracker.get_task("APP-50").status, tracker.resolve_column_for_stage("ready"))
+                    self.assertTrue(any(t.key == "APP-50" for t in tracker.list_pending()))
+                    self.assertTrue((ws_dir / "partial.py").is_file())
+                    self.assertIn(rid, cleaned_containers)
+                    self.assertEqual(rep["stale_runs"][0]["board_action"], "requeued")
+                    self.assertEqual(alerts, [])
+
+                # Crash 3 (exceeds max_crash_requeues=2) -> escalate to REWORK + deduplicated alert
+                tracker._tasks["APP-50"] = Task(board_id="b1", key="APP-50", version=1, title="Crashed bug", description="", status="IN PROGRESS")
+                store.upsert_run(run_id="run-crash-3", project_id="app", board_id="b1", task_key="APP-50", task_version=1, status="in_progress")
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'run-crash-3'", (old_ts,))
+                store._conn.commit()
+                rep3 = sup.sweep(apply=True, stale_run_minutes=45)
+                self.assertEqual(rep3["stale_runs"][0]["board_action"], "escalated")
+                self.assertEqual(tracker.get_task("APP-50").status, "REWORK")
+                self.assertEqual(len(alerts), 1)
+
+                # Manually moved DONE card must NOT be overwritten
+                store.upsert_run(run_id="run-done-51", project_id="app", board_id="b1", task_key="APP-51", task_version=1, status="in_progress")
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'run-done-51'", (old_ts,))
+                store._conn.commit()
+                sup.sweep(apply=True, stale_run_minutes=45)
+                self.assertEqual(tracker.get_task("APP-51").status, "DONE")
+
+                # Independent orphaned live_sessions: stale chatting -> paused; paused & resume_requested untouched
+                for rid, st in (("s-chat", "chatting"), ("s-paused", "paused"), ("s-res", "resume_requested")):
+                    store.upsert_live_session(
+                        run_id=rid, project_id="app", board_id="b1", task_key=f"APP-{rid}", task_version=1, status=st,
+                    )
+                    store._conn.execute("UPDATE live_sessions SET updated_at = ? WHERE run_id = ?", (old_ts, rid))
+                store._conn.commit()
+
+                sup.sweep(apply=True, stale_run_minutes=45)
+                self.assertEqual(store.get_live_session("s-chat")["status"], "paused")
+                self.assertEqual(store.get_live_session("s-paused")["status"], "paused")
+                self.assertEqual(store.get_live_session("s-res")["status"], "resume_requested")
+            finally:
+                store.close()
+
+    def test_low_disk_cleanup_orphan_tmp_pruning_and_publication_recovery(self):
+        import os
+        import sqlite3
+        from unittest.mock import patch
+
+        from autofixer.core.lease import LocalLease
+        from autofixer.core.receipts import ReceiptStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            repo = root / "app"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+
+            # Create an expired orphan temp dir and a fresh temp dir
+            old_tmp = tmp_dir / "autofixer-orphan-old"
+            old_tmp.mkdir()
+            old_mtime = (datetime.now(timezone.utc) - timedelta(hours=4)).timestamp()
+            os.utime(old_tmp, (old_mtime, old_mtime))
+            fresh_tmp = tmp_dir / "autofixer-fresh"
+            fresh_tmp.mkdir()
+
+            store = StateStore(state_dir / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP"))
+                profile = ProjectProfile(
+                    id="app",
+                    tracker=tracker.config,
+                    repos={"svc": RepoConfig("svc", repo, base="main")},
+                )
+
+                # Seed an interrupted two-phase publication receipt
+                rs = ReceiptStore(state_dir / "receipts" / "app.json")
+                with open_multi_repo_workspace(profile, "APP-70", 1) as ws:
+                    p70 = apply_edits(profile, ws.files_by_repo(), [FileEdit("svc", "src/a.py", "X = 1", "X = 7")])
+                    with self.assertRaises(RuntimeError):
+                        publish_multi_repo(profile, ws.bases, p70, "APP-70", 1, receipt_store=rs, fail_after_repo="svc")
+
+                alerts: list[str] = []
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[profile],
+                    trackers_by_board={"b1": tracker},
+                    notify_fn=alerts.append,
+                    state_dir=state_dir,
+                    lease_factory=lambda: LocalLease(state_dir / "leases"),
+                    temp_dir=tmp_dir,
+                    disk_check_fn=lambda: {"ok": False, "checks": [], "detail": "state LOW (100 MB < 1024 MB)"},
+                )
+
+                rep = sup.sweep(apply=True)
+                self.assertEqual(len(rep["publication_recoveries"]), 1)
+                self.assertEqual(rep["publication_recoveries"][0]["status"], "recovered")
+                self.assertEqual(rs.read()["status"], "published")
+                self.assertFalse(old_tmp.exists())
+                self.assertTrue(fresh_tmp.exists())
+                self.assertEqual(len(alerts), 1)
+                self.assertIn("Мало места", alerts[0])
+
+                # Even if SQLite fails with OperationalError on disk full, alert still fires without crashing
+                with patch.object(store, "get_flag", side_effect=sqlite3.OperationalError("database or disk is full")):
+                    sup.sweep(apply=True)
+                self.assertEqual(len(alerts), 2)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

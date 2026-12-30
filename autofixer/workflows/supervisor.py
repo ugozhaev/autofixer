@@ -1,10 +1,16 @@
 """Compact autonomous background supervisor: outbox replay, stale run recovery, PR merge/conflict sync, runtime sync, and alerts."""
 from datetime import datetime, timedelta, timezone
 import hashlib
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
 from typing import Any, Callable
 from uuid import uuid4
 
-from ..core.budgets import BudgetManager
+from ..core.budgets import BudgetManager, check_disk_space
 from ..core.models import ProjectProfile
 from ..core.security import redact_text
 from ..core.summary import format_approval_summary, format_run_summary
@@ -12,10 +18,55 @@ from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
 from ..trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
-from ..vcs.publish import check_merge_conflicts
+from ..vcs.publish import check_merge_conflicts, recover_interrupted_publications
+from ..vcs.workspace import git_run
 from .stages import cleanup_task_workspace_dir
 
 DONE_STATUSES = frozenset({"done", "closed", "resolved", "готово", "закрыта", "закрыт", "выполнено"})
+_ACTIVE_BOARD_STATUSES = frozenset(
+    {
+        "в работе",
+        "на ревью",
+        "на исправлении",
+        "in progress",
+        "in_progress",
+        "in review",
+        "in_review",
+        "fixing",
+    }
+)
+_ORPHAN_TMP_PREFIXES = ("autofixer-",)
+
+
+def _default_cleanup_dead_containers(run_id: str) -> list[str]:
+    """Best-effort removal of lingering Docker containers labeled with a confirmed-dead run_id."""
+    rid = str(run_id or "").strip()
+    if not rid:
+        return []
+    try:
+        proc = subprocess.run(
+            ["docker", "ps", "-q", "--filter", f"label=autofixer.run_id={rid}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    cids = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not cids:
+        return []
+    try:
+        subprocess.run(
+            ["docker", "rm", "-f", *cids],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return cids
 
 
 def _parse_iso(raw: str) -> datetime | None:
@@ -48,6 +99,12 @@ class SupervisorEngine:
         is_run_active_fn: Callable[[dict[str, Any]], bool] | None = None,
         runtime_deploy_hook: Callable[[str, str], dict[str, Any]] | None = None,
         auto_runtime_deploy_hook: Callable[[], dict[str, Any]] | None = None,
+        state_dir: Path | None = None,
+        lease_factory: Callable[[], Any] | None = None,
+        cleanup_containers_fn: Callable[[str], list[str]] | None = None,
+        max_crash_requeues: int = 2,
+        temp_dir: Path | None = None,
+        disk_check_fn: Callable[[], dict[str, Any]] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -60,6 +117,14 @@ class SupervisorEngine:
         self.is_run_active_fn = is_run_active_fn
         self.runtime_deploy_hook = runtime_deploy_hook
         self.auto_runtime_deploy_hook = auto_runtime_deploy_hook
+        self.state_dir = Path(state_dir) if state_dir is not None else None
+        self.lease_factory = lease_factory
+        self.cleanup_containers_fn = (
+            cleanup_containers_fn if cleanup_containers_fn is not None else _default_cleanup_dead_containers
+        )
+        self.max_crash_requeues = max(0, int(max_crash_requeues))
+        self.temp_dir = Path(temp_dir) if temp_dir is not None else None
+        self.disk_check_fn = disk_check_fn
 
     def _notify_once(
         self,
@@ -83,6 +148,249 @@ class SupervisorEngine:
             self.store.set_flag(flag_key, "1")
         return True
 
+    def _safe_notify_once(self, flag_key: str, message: str, *, apply: bool) -> bool:
+        """Send a deduplicated alert, falling back to direct notification if SQLite is unwritable (e.g. ENOSPC)."""
+        try:
+            return self._notify_once(flag_key, message, apply=apply)
+        except sqlite3.OperationalError:
+            if apply and self.notify_fn is not None:
+                self.notify_fn(redact_text(message))
+            return True
+
+    def _check_disk(self) -> dict[str, Any] | None:
+        if self.disk_check_fn is not None:
+            return self.disk_check_fn()
+        if self.state_dir is not None:
+            return check_disk_space(self.state_dir, temp_dir=self.temp_dir)
+        return None
+
+    def _has_any_active_worker(self) -> bool:
+        if self.lease_factory is not None:
+            lease = self.lease_factory()
+            try:
+                if hasattr(lease, "has_any_held") and lease.has_any_held():
+                    return True
+            except OSError:
+                return True
+            finally:
+                try:
+                    lease.close()
+                except Exception:
+                    pass
+        try:
+            for r in self.store.list_runs(limit=100):
+                if r.get("status") in ("running", "in_progress", "in_review", "fixing"):
+                    if self.is_run_active_fn is None or self.is_run_active_fn(r):
+                        return True
+        except sqlite3.OperationalError:
+            return True
+        return False
+
+    def _cleanup_workspaces_and_orphans(
+        self,
+        now: datetime,
+        *,
+        aggressive_disk: bool = False,
+        prune_git_worktrees: bool = True,
+    ) -> dict[str, int]:
+        removed_tasks = 0
+        removed_tmps = 0
+        pruned_repos = 0
+
+        if hasattr(self.store, "list_task_contexts"):
+            cutoff_ts = now.timestamp() - 14 * 86400
+            failed_cutoff_ts = now.timestamp() - 86400
+            try:
+                contexts = self.store.list_task_contexts()
+            except sqlite3.OperationalError:
+                contexts = []
+            for tctx in contexts:
+                t_pid = str(tctx.get("project_id") or "")
+                t_key = str(tctx.get("task_key") or "")
+                if not t_pid or not t_key:
+                    continue
+                try:
+                    latest_runs = self.store.list_runs_for_task(t_pid, t_key, limit=1)
+                except sqlite3.OperationalError:
+                    latest_runs = []
+                latest_st = str(latest_runs[0].get("status") or "").lower() if latest_runs else ""
+                is_active = latest_st in ("running", "in_progress", "in_review", "fixing", "paused")
+                if is_active:
+                    continue
+                is_done = latest_st in DONE_STATUSES or latest_st in ("done", "merged", "already_done", "obsolete", "closed_externally")
+                is_old = False
+                is_old_failed = False
+                upd_iso = str(tctx.get("updated_at") or "")
+                if upd_iso:
+                    upd_dt = _parse_iso(upd_iso)
+                    if upd_dt is not None:
+                        is_old = upd_dt.timestamp() < cutoff_ts
+                        is_old_failed = aggressive_disk and latest_st in ("failed", "budget_exhausted", "skipped_type") and upd_dt.timestamp() < failed_cutoff_ts
+                if is_done or is_old or is_old_failed:
+                    stored_dir = str(tctx.get("task_dir") or "")
+                    try:
+                        deleted_dir = self.store.delete_task_context(t_pid, t_key)
+                        stored_dir = deleted_dir or stored_dir
+                    except sqlite3.OperationalError:
+                        pass
+                    if stored_dir:
+                        cleanup_task_workspace_dir(stored_dir)
+                        removed_tasks += 1
+
+        # Remove expired orphan /tmp/autofixer-* dirs ONLY when zero active workers hold a lease.
+        tmp_root = self.temp_dir if self.temp_dir is not None else Path(tempfile.gettempdir())
+        if tmp_root.is_dir() and not self._has_any_active_worker():
+            ttl_s = 600.0 if aggressive_disk else 7200.0
+            now_epoch = time.time()
+            try:
+                entries = list(tmp_root.iterdir())
+            except OSError:
+                entries = []
+            for entry in entries:
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                if not any(entry.name.startswith(pref) for pref in _ORPHAN_TMP_PREFIXES):
+                    continue
+                try:
+                    age = now_epoch - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if age >= ttl_s:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed_tmps += 1
+
+        # Prune stale git worktree metadata (always safe: git only prunes missing directories).
+        if prune_git_worktrees:
+            seen_repos: set[Path] = set()
+            for prof in self.profiles.values():
+                for repo_cfg in prof.repos.values():
+                    rpath = repo_cfg.path.resolve()
+                    if rpath in seen_repos or not (rpath / ".git").exists():
+                        continue
+                    seen_repos.add(rpath)
+                    try:
+                        git_run(rpath, "worktree", "prune", timeout=15)
+                        pruned_repos += 1
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
+        return {
+            "removed_tasks": removed_tasks,
+            "removed_tmps": removed_tmps,
+            "pruned_repos": pruned_repos,
+        }
+
+    def _recover_crashed_board_card(
+        self,
+        *,
+        prof: ProjectProfile,
+        tracker: TrackerAdapter,
+        run: dict[str, Any],
+        stale_reason: str,
+        apply: bool,
+    ) -> dict[str, Any]:
+        pid = str(run["project_id"])
+        tk = str(run["task_key"])
+        ver = int(run.get("task_version") or 0)
+        try:
+            current_task = tracker.get_task(tk)
+        except Exception:
+            return {}
+
+        active_cols = set(_ACTIVE_BOARD_STATUSES)
+        if prof.tracker.progress:
+            active_cols.add(prof.tracker.progress.strip().lower())
+        if hasattr(tracker, "resolve_column_for_stage"):
+            for stage_key in ("in_progress", "in_review", "fixing"):
+                col = tracker.resolve_column_for_stage(stage_key, team=getattr(current_task, "team", ""))
+                if col:
+                    active_cols.add(col.strip().lower())
+
+        cur_status = str(getattr(current_task, "status", "") or "").strip().lower()
+        if cur_status not in active_cols:
+            return {"board_action": "untouched", "board_status": current_task.status}
+
+        crash_flag = f"supervisor:crash_requeue:{pid}:{tk}:{ver}"
+        try:
+            prev_count = int(self.store.get_flag(crash_flag) or "0")
+        except ValueError:
+            prev_count = 0
+
+        if prev_count < self.max_crash_requeues:
+            new_count = prev_count + 1
+            queue_col = ""
+            if hasattr(tracker, "resolve_column_for_stage"):
+                queue_col = tracker.resolve_column_for_stage("ready", team=getattr(current_task, "team", "")) or ""
+            if not queue_col:
+                queue_col = prof.tracker.todo
+            if apply and queue_col:
+                self.store.set_flag(crash_flag, str(new_count))
+                safe_post_comment(
+                    self.store,
+                    tracker,
+                    project_id=pid,
+                    board_id=prof.tracker.board_id,
+                    task_key=tk,
+                    body=(
+                        f"Воркер аварийно завершился ({redact_text(stale_reason)}). "
+                        f"Возвращаю задачу в «{queue_col}» (повтор {new_count}/{self.max_crash_requeues}), "
+                        f"локальный workspace сохранён."
+                    ),
+                    idempotency_key=f"supervisor-crash-requeue-comment-{run['run_id']}-{new_count}",
+                )
+                moved = safe_transition(
+                    self.store,
+                    tracker,
+                    project_id=pid,
+                    board_id=prof.tracker.board_id,
+                    task=current_task,
+                    task_key=tk,
+                    target_column=queue_col,
+                    idempotency_key=f"supervisor-crash-requeue-move-{run['run_id']}-{new_count}",
+                )
+                if moved and hasattr(self.store, "sync_task_board_state"):
+                    self.store.sync_task_board_state(pid, tk, board_status=queue_col)
+            return {"board_action": "requeued", "crash_requeue_count": new_count, "target_column": queue_col}
+
+        attn_col = ""
+        if hasattr(tracker, "resolve_column_for_stage"):
+            attn_col = tracker.resolve_column_for_stage("needs_attention", team=getattr(current_task, "team", "")) or ""
+        if not attn_col:
+            attn_col = prof.tracker.rework
+        if apply and attn_col:
+            safe_post_comment(
+                self.store,
+                tracker,
+                project_id=pid,
+                board_id=prof.tracker.board_id,
+                task_key=tk,
+                body=(
+                    f"Воркер повторно аварийно завершился ({redact_text(stale_reason)}) "
+                    f"после {prev_count} автоповторов. Перевожу задачу в «{attn_col}»."
+                ),
+                idempotency_key=f"supervisor-crash-escalate-comment-{run['run_id']}",
+            )
+            moved = safe_transition(
+                self.store,
+                tracker,
+                project_id=pid,
+                board_id=prof.tracker.board_id,
+                task=current_task,
+                task_key=tk,
+                target_column=attn_col,
+                idempotency_key=f"supervisor-crash-escalate-move-{run['run_id']}",
+            )
+            if moved and hasattr(self.store, "sync_task_board_state"):
+                self.store.sync_task_board_state(pid, tk, board_status=attn_col)
+            self._safe_notify_once(
+                f"supervisor:crash_escalated:{pid}:{tk}:{ver}",
+                f"[Autofixer · Повторный вылет] {pid} · {tk}\n"
+                f"Воркер упал повторно после {prev_count} автоповторов ({redact_text(stale_reason)}). "
+                f"Задача переведена в «{attn_col}».",
+                apply=True,
+            )
+        return {"board_action": "escalated", "crash_requeue_count": prev_count, "target_column": attn_col}
+
     def sweep(
         self,
         *,
@@ -92,9 +400,12 @@ class SupervisorEngine:
         now = datetime.now(timezone.utc)
         report: dict[str, Any] = {
             "apply": apply,
-            "global_paused": self.budgets.is_paused(None),
+            "global_paused": False,
+            "disk": None,
             "outbox": {},
+            "publication_recoveries": [],
             "stale_runs": [],
+            "stale_sessions": [],
             "merged_prs": [],
             "pr_conflicts": [],
             "runtime_deploy": [],
@@ -102,9 +413,39 @@ class SupervisorEngine:
             "errors": [],
         }
 
-        # 0. Replay queued outbound tracker ops once boards are reachable again.
+        # 0. Disk-space check + emergency cleanup and alert even when SQLite is unwritable.
+        disk_res = self._check_disk()
+        if disk_res is not None:
+            if apply and not disk_res.get("ok", True):
+                self._cleanup_workspaces_and_orphans(now, aggressive_disk=True, prune_git_worktrees=True)
+                disk_res = self._check_disk() or disk_res
+            report["disk"] = disk_res
+            if not disk_res.get("ok", True):
+                detail = str(disk_res.get("detail") or "low free disk space")
+                report["errors"].append(f"disk_low: {detail}")
+                alert_msg = f"[Autofixer · Мало места на диске] {detail}. Захват новых задач приостановлен."
+                day_bucket = now.strftime("%Y-%m-%d-%H")
+                if self._safe_notify_once(f"supervisor:disk_low:{day_bucket}", alert_msg, apply=apply):
+                    report["notifications"].append({"type": "disk_low", "detail": detail})
+
+        try:
+            report["global_paused"] = self.budgets.is_paused(None)
+        except sqlite3.OperationalError as exc:
+            report["errors"].append(f"sqlite_error: {redact_text(str(exc))[:180]}")
+            return report
+
+        # 0a. Replay queued outbound tracker ops once boards are reachable again.
         if apply and self.trackers_by_board:
             report["outbox"] = flush_tracker_outbox(self.store, self.trackers_by_board, journal=self.journal)
+
+        # 0a2. Recover interrupted two-phase multi-repo publications before normal sweep work.
+        if apply and self.state_dir is not None:
+            report["publication_recoveries"] = recover_interrupted_publications(
+                list(self.profiles.values()),
+                self.state_dir,
+                lease_factory=self.lease_factory,
+                journal=self.journal,
+            )
 
         # 0b. Periodic remote branch auto-sync for clean runtime checkout.
         auto_sync_result: dict[str, Any] | None = None
@@ -133,6 +474,7 @@ class SupervisorEngine:
         # 1. Recover dead/abandoned running runs using real liveness (lease lock) + latest event activity.
         cutoff_stale = now - timedelta(minutes=stale_run_minutes)
         cutoff_dead_grace = now - timedelta(minutes=2)
+        recovered_run_ids: set[str] = set()
         for run in self.store.list_runs(limit=100):
             if run.get("status") not in ("running", "in_progress", "in_review", "fixing"):
                 continue
@@ -159,14 +501,13 @@ class SupervisorEngine:
                 stale_reason = f"No activity recorded for {max(1, int((now - last_activity).total_seconds() // 60))} min"
 
             age_min = max(1, int((now - last_activity).total_seconds() // 60))
-            item = {
+            item: dict[str, Any] = {
                 "run_id": run["run_id"],
                 "project_id": run["project_id"],
                 "task_key": run["task_key"],
                 "age_min": age_min,
                 "reason": stale_reason,
             }
-            report["stale_runs"].append(item)
             if apply:
                 self.store.upsert_run(
                     run_id=run["run_id"],
@@ -182,6 +523,30 @@ class SupervisorEngine:
                     cost_usd=float(run.get("cost_usd", 0.0)),
                     is_backlog=bool(run.get("is_backlog", False)),
                 )
+                if hasattr(self.store, "transition_live_session_status"):
+                    closed_sess = self.store.transition_live_session_status(
+                        str(run["run_id"]),
+                        expected_statuses=("running", "pausing", "chatting"),
+                        new_status="failed",
+                        last_error=stale_reason,
+                    )
+                    if closed_sess is not None:
+                        item["live_session_recovered"] = "failed"
+                        recovered_run_ids.add(str(run["run_id"]))
+                removed_cids = self.cleanup_containers_fn(str(run["run_id"]))
+                if removed_cids:
+                    item["removed_containers"] = removed_cids
+                prof = self.profiles.get(str(run["project_id"]))
+                tracker = self.trackers_by_board.get(prof.tracker.board_id) if prof is not None else None
+                if prof is not None and tracker is not None:
+                    board_res = self._recover_crashed_board_card(
+                        prof=prof,
+                        tracker=tracker,
+                        run=run,
+                        stale_reason=stale_reason,
+                        apply=apply,
+                    )
+                    item.update(board_res)
                 self.journal.emit(
                     str(uuid4()),
                     "supervisor_stale",
@@ -192,6 +557,79 @@ class SupervisorEngine:
                     task_key=run["task_key"],
                     task_version=run["task_version"],
                 )
+            report["stale_runs"].append(item)
+
+        # 1b. Independently recover orphaned live_sessions (never touch paused or resume_requested).
+        if hasattr(self.store, "list_live_sessions") and hasattr(self.store, "transition_live_session_status"):
+            for sess in self.store.list_live_sessions(status=("running", "pausing", "chatting"), limit=100):
+                s_rid = str(sess.get("run_id") or "")
+                if not s_rid or s_rid in recovered_run_ids:
+                    continue
+                s_status = str(sess.get("status") or "")
+                s_updated = _parse_iso(str(sess.get("updated_at") or ""))
+                if s_updated is None:
+                    continue
+                if s_status == "chatting":
+                    if s_updated > cutoff_stale:
+                        continue
+                    s_item = {
+                        "run_id": s_rid,
+                        "project_id": sess.get("project_id", ""),
+                        "task_key": sess.get("task_key", ""),
+                        "previous_status": "chatting",
+                        "new_status": "paused",
+                        "reason": "Chat turn timed out or control server restarted",
+                    }
+                    report["stale_sessions"].append(s_item)
+                    if apply:
+                        self.store.transition_live_session_status(
+                            s_rid,
+                            expected_statuses=("chatting",),
+                            new_status="paused",
+                            last_error=s_item["reason"],
+                        )
+                    continue
+
+                # running / pausing
+                probe_row = {
+                    "run_id": s_rid,
+                    "project_id": sess.get("project_id", ""),
+                    "board_id": sess.get("board_id", ""),
+                    "task_key": sess.get("task_key", ""),
+                }
+                if self.is_run_active_fn is not None:
+                    try:
+                        if self.is_run_active_fn(probe_row):
+                            continue
+                    except Exception:
+                        pass
+                    if s_updated > cutoff_dead_grace:
+                        continue
+                    s_reason = "No active worker holds task lease (orphaned live session)"
+                else:
+                    if s_updated > cutoff_stale:
+                        continue
+                    s_reason = "Stale live session with no activity"
+
+                s_item = {
+                    "run_id": s_rid,
+                    "project_id": sess.get("project_id", ""),
+                    "task_key": sess.get("task_key", ""),
+                    "previous_status": s_status,
+                    "new_status": "failed",
+                    "reason": s_reason,
+                }
+                if apply:
+                    self.store.transition_live_session_status(
+                        s_rid,
+                        expected_statuses=("running", "pausing"),
+                        new_status="failed",
+                        last_error=s_reason,
+                    )
+                    removed_cids = self.cleanup_containers_fn(s_rid)
+                    if removed_cids:
+                        s_item["removed_containers"] = removed_cids
+                report["stale_sessions"].append(s_item)
 
         # 2. Check published PRs for manual merges or conflicts against fresh target branches, and reconcile DONE.
         seen_tasks: set[tuple[str, str]] = set()
@@ -458,24 +896,8 @@ class SupervisorEngine:
                     "pr_urls": pr_map,
                 })
 
-        # 4. Cleanup persistent ticket workspaces & sessions for completed or stale (>14d) tasks.
-        if apply and hasattr(self.store, "list_task_contexts"):
-            cutoff_ts = now.timestamp() - 14 * 86400
-            for tctx in self.store.list_task_contexts():
-                t_pid = str(tctx.get("project_id") or "")
-                t_key = str(tctx.get("task_key") or "")
-                if not t_pid or not t_key:
-                    continue
-                latest_runs = self.store.list_runs_for_task(t_pid, t_key, limit=1)
-                latest_st = str(latest_runs[0].get("status") or "").lower() if latest_runs else ""
-                is_done = latest_st in DONE_STATUSES or latest_st in ("done", "merged", "already_done", "obsolete", "closed_externally")
-                is_old = False
-                upd_iso = str(tctx.get("updated_at") or "")
-                if upd_iso:
-                    upd_dt = _parse_iso(upd_iso)
-                    if upd_dt is not None:
-                        is_old = upd_dt.timestamp() < cutoff_ts
-                if is_done or is_old:
-                    cleanup_task_workspace_dir(self.store.delete_task_context(t_pid, t_key))
+        # 4. Cleanup persistent ticket workspaces, expired /tmp orphans, and stale Git worktrees.
+        if apply:
+            report["cleanup"] = self._cleanup_workspaces_and_orphans(now, aggressive_disk=False, prune_git_worktrees=True)
 
         return report
