@@ -285,3 +285,97 @@ class InMemoryTracker:
             )
             self._tasks[key] = task
             return task
+
+
+class LocalTracker:
+    """Board-less local tracker adapter backed directly by StateStore.internal_tasks."""
+
+    def __init__(self, config: TrackerConfig, store: Any, *, project_id: str = ""):
+        self.config = config
+        self.store = store
+        self.project_id = project_id
+        self.capabilities = TrackerCapabilities(
+            optimistic_locking=False,
+            idempotency_keys=False,
+            supports_create=True,
+            supports_sprints=False,
+        )
+
+    @staticmethod
+    def _row_to_task(row: dict[str, Any]) -> Task:
+        stage = str(row.get("stage") or "unlabeled")
+        status = "DONE" if stage == "done" else str(row.get("board_status") or "TODO")
+        return Task(
+            board_id=str(row.get("board_id") or ""),
+            key=str(row.get("task_key") or ""),
+            version=int(row.get("external_version") or 1),
+            title=str(row.get("title") or ""),
+            description=str(row.get("description") or ""),
+            status=status,
+            labels=tuple(row.get("labels") or ()),
+            task_type=str(row.get("task_type") or "Bug"),
+            assignee=str(row.get("assignee") or "me"),
+            url=str(row.get("ticket_url") or ""),
+            created_at=str(row.get("created_at") or ""),
+            updated_at=str(row.get("updated_at") or ""),
+            sprint_id=str(row.get("sprint_id") or ""),
+            team=str(row.get("team") or ""),
+        )
+
+    def list_pending(self) -> list[Task]:
+        rows = self.store.list_internal_tasks(
+            board_id=self.config.board_id,
+            stages=("unlabeled", "ready"),
+        )
+        return [self._row_to_task(r) for r in rows]
+
+    def get_task(self, key: str) -> Task:
+        row = self.store.get_internal_task(self.config.board_id, key)
+        if row is None:
+            raise TrackerError(f"local task not found: {key}")
+        return self._row_to_task(row)
+
+    def claim(self, task: Task, *, idempotency_key: str) -> Task:
+        del idempotency_key
+        updated = self.store.set_internal_task_stage(
+            self.config.board_id,
+            task.key,
+            "in_progress",
+            project_id=self.project_id,
+        )
+        return self._row_to_task(updated) if updated is not None else task
+
+    def post_comment(self, key: str, content: str, *, idempotency_key: str) -> None:
+        del key, content, idempotency_key
+
+    def transition(self, task: Task, column: str, *, idempotency_key: str) -> Task:
+        del idempotency_key
+        low = (column or "").strip().lower()
+        if low in ("done", "closed", "готово", self.config.done.strip().lower()):
+            updated = self.store.set_internal_task_stage(
+                self.config.board_id,
+                task.key,
+                "done",
+                project_id=self.project_id,
+                board_status="DONE",
+            )
+            return self._row_to_task(updated) if updated is not None else replace(task, status="DONE")
+        return task
+
+    def create_task(
+        self,
+        *,
+        title: str,
+        description: str,
+        labels: tuple[str, ...] = (),
+        task_type: str = "Bug",
+    ) -> Task:
+        row = self.store.create_local_task(
+            self.project_id or self.config.project or self.config.board_id,
+            title=title,
+            description=description,
+            task_type=task_type,
+            labels=labels or self.config.labels,
+            board_id=self.config.board_id,
+        )
+        return self._row_to_task(row)

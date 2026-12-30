@@ -94,6 +94,8 @@ class VibeTracker:
         self._default_team: str | None = None
         self._project_columns_loaded: bool = False
         self._columns_by_team: dict[str, set[str]] = {}
+        self._done_column_by_team: dict[str, str] = {}
+        self._todo_column_by_team: dict[str, str] = {}
         self._all_columns: set[str] = set()
         self._project_labels: tuple[str, ...] | None = None
 
@@ -261,6 +263,8 @@ class VibeTracker:
             params["cursor"] = cursor
 
     def _resolve_create_team(self) -> str:
+        if self.config.create_team:
+            return self.config.create_team
         if self.config.team:
             return self.config.team
         if self._default_team is not None:
@@ -276,6 +280,37 @@ class VibeTracker:
         self._default_team = ""
         return ""
 
+    def _register_team_columns(self, team_info: dict[str, Any], raw_cols: list[Any]) -> None:
+        cols: set[str] = set()
+        done_col = ""
+        todo_col = ""
+        for c in raw_cols:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name", "")).strip()
+            if not name:
+                continue
+            cols.add(name)
+            cat = str(c.get("category", "")).strip().upper()
+            if cat == "DONE" and not done_col:
+                done_col = name
+            elif cat == "TODO" and not todo_col:
+                todo_col = name
+        if not cols:
+            return
+        self._all_columns.update(cols)
+        keys = [str(k).strip() for k in (team_info.get("name"), team_info.get("id")) if k]
+        for key in keys:
+            self._columns_by_team[key] = cols
+            if done_col:
+                self._done_column_by_team[key] = done_col
+            if todo_col:
+                self._todo_column_by_team[key] = todo_col
+        if done_col and "" not in self._done_column_by_team:
+            self._done_column_by_team[""] = done_col
+        if todo_col and "" not in self._todo_column_by_team:
+            self._todo_column_by_team[""] = todo_col
+
     def _load_project_columns(self) -> None:
         if self._project_columns_loaded:
             return
@@ -289,30 +324,9 @@ class VibeTracker:
         for entry in data.get("byTeam") or []:
             if not isinstance(entry, dict):
                 continue
-            team_info = entry.get("team") or {}
-            cols = {
-                str(c.get("name", "")).strip()
-                for c in (entry.get("columns") or [])
-                if isinstance(c, dict) and str(c.get("name", "")).strip()
-            }
-            if not cols:
-                continue
-            self._all_columns.update(cols)
-            for key in (team_info.get("name"), team_info.get("id")):
-                if key:
-                    self._columns_by_team[str(key).strip()] = cols
-        top_cols = {
-            str(c.get("name", "")).strip()
-            for c in (data.get("columns") or [])
-            if isinstance(c, dict) and str(c.get("name", "")).strip()
-        }
-        if top_cols:
-            self._all_columns.update(top_cols)
-            sel = data.get("selectedTeam") or {}
-            if isinstance(sel, dict):
-                for key in (sel.get("name"), sel.get("id")):
-                    if key:
-                        self._columns_by_team[str(key).strip()] = top_cols
+            self._register_team_columns(entry.get("team") or {}, entry.get("columns") or [])
+        if data.get("columns"):
+            self._register_team_columns(data.get("selectedTeam") or {}, data.get("columns") or [])
 
     def list_project_labels(self) -> tuple[str, ...]:
         if self._project_labels is not None:
@@ -342,6 +356,16 @@ class VibeTracker:
 
     def resolve_column_for_stage(self, stage: str, *, team: str = "") -> str:
         """Resolve one of the 9 canonical pipeline stages to the best matching real Vibe column."""
+        t_key = (team or self.config.team or "").strip()
+        avail = self._team_columns(team)
+        if stage == "done":
+            cat_done = self._done_column_by_team.get(t_key) or self._done_column_by_team.get("")
+            if cat_done:
+                return cat_done
+        elif stage == "unlabeled":
+            cat_todo = self._todo_column_by_team.get(t_key) or self._todo_column_by_team.get("")
+            if cat_todo:
+                return cat_todo
         candidates_map: dict[str, list[str]] = {
             "unlabeled": ["Не размечено", self.config.todo, "TO DO"],
             "deferred": ["Отложено"],
@@ -354,7 +378,6 @@ class VibeTracker:
             "needs_attention": ["Требует внимания", self.config.rework, "НА ДОРАБОТКЕ", "Отложено"],
         }
         candidates = [c for c in candidates_map.get(stage, [stage]) if c]
-        avail = self._team_columns(team)
         if avail:
             for cand in candidates:
                 if cand in avail:
@@ -415,8 +438,10 @@ class VibeTracker:
         return ""
 
     def list_pending(self) -> list[Task]:
+        """Poll all TODO-category tasks across accessible teams (universal across any column names)."""
         base_params: dict[str, Any] = {
             "projectKey": self.config.project,
+            "columnCategory": ["TODO"],
             "sort": "createdDesc",
             "limit": 100,
         }
@@ -429,44 +454,17 @@ class VibeTracker:
         if self.config.task_types:
             base_params["type"] = list(self.config.task_types)
 
-        avail_cols = self._team_columns()
-        if avail_cols:
-            # Poll queue columns in priority order: В очереди first, then Не размечено / configured todo / TO DO. Never poll Отложено.
-            queue_cols = [
-                c
-                for c in dict.fromkeys(["В очереди", "Не размечено", self.config.todo, "TO DO"])
-                if c and c in avail_cols
-            ]
-        else:
-            queue_cols = [self.config.todo]
+        if not self.use_active_sprint:
+            return self._list_tasks_page(base_params)
 
-        def _fetch_for_col(col: str) -> list[Task]:
-            params = dict(base_params, column=col)
-            if not self.use_active_sprint:
-                return self._list_tasks_page(params)
-            active_tasks: list[Task] = []
-            try:
-                active_tasks = self._list_tasks_page(dict(params, sprintId="active"))
-            except TrackerError:
-                active_tasks = []
-            all_tasks = self._list_tasks_page(params)
-            seen_k = {t.key for t in active_tasks}
-            return active_tasks + [t for t in all_tasks if t.key not in seen_k]
-
-        combined: list[Task] = []
-        seen_keys: set[str] = set()
-        for col in queue_cols:
-            try:
-                batch = _fetch_for_col(col)
-            except TrackerError:
-                if col == self.config.todo and not combined:
-                    raise
-                continue
-            for t in batch:
-                if t.key not in seen_keys:
-                    seen_keys.add(t.key)
-                    combined.append(t)
-        return combined
+        active_tasks: list[Task] = []
+        try:
+            active_tasks = self._list_tasks_page(dict(base_params, sprintId="active"))
+        except TrackerError:
+            active_tasks = []
+        all_tasks = self._list_tasks_page(base_params)
+        seen_k = {t.key for t in active_tasks}
+        return active_tasks + [t for t in all_tasks if t.key not in seen_k]
 
     def list_sprints(
         self,

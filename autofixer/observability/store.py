@@ -251,6 +251,30 @@ CREATE TABLE IF NOT EXISTS board_queue_items (
 );
 CREATE INDEX IF NOT EXISTS idx_board_queue_board ON board_queue_items(board_id, board_position);
 
+CREATE TABLE IF NOT EXISTS internal_tasks (
+    board_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT 'unlabeled',
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    ticket_url TEXT NOT NULL DEFAULT '',
+    task_type TEXT NOT NULL DEFAULT 'Bug',
+    work_type TEXT NOT NULL DEFAULT 'bug',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    sprint_id TEXT NOT NULL DEFAULT '',
+    team TEXT NOT NULL DEFAULT '',
+    assignee TEXT NOT NULL DEFAULT '',
+    board_status TEXT NOT NULL DEFAULT '',
+    external_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (board_id, task_key)
+);
+CREATE INDEX IF NOT EXISTS idx_internal_tasks_stage ON internal_tasks(stage, board_id);
+CREATE INDEX IF NOT EXISTS idx_internal_tasks_project ON internal_tasks(project_id, stage);
+
 CREATE TABLE IF NOT EXISTS web_sessions (
     token_hash TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -2951,6 +2975,306 @@ class StateStore:
                 (board_id, task_key),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    @staticmethod
+    def _run_status_to_internal_stage(status: str) -> str:
+        st = (status or "").strip().lower()
+        mapping = {
+            "unlabeled": "unlabeled",
+            "queued": "unlabeled",
+            "approved": "ready",
+            "ready": "ready",
+            "deferred": "deferred",
+            "feature": "deferred",
+            "in_progress": "in_progress",
+            "running": "in_progress",
+            "in_review": "in_review",
+            "fixing": "fixing",
+            "pr_conflict": "fixing",
+            "ready_to_merge": "ready_to_merge",
+            "published": "ready_to_merge",
+            "awaiting_approval": "ready_to_merge",
+            "done": "done",
+            "merged": "done",
+            "already_done": "done",
+            "closed_externally": "done",
+            "obsolete": "done",
+            "skipped_type": "done",
+            "needs_attention": "needs_attention",
+            "failed": "needs_attention",
+            "blocked": "needs_attention",
+            "rejected": "needs_attention",
+            "needs_info": "needs_attention",
+            "needs_human": "needs_attention",
+            "not_reproducible": "needs_attention",
+            "budget_exhausted": "needs_attention",
+            "paused": "in_progress",
+        }
+        return mapping.get(st, "needs_attention")
+
+    @staticmethod
+    def _hydrate_internal_task_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            labels = json.loads(d.get("labels_json") or "[]")
+            d["labels"] = [str(x) for x in labels if str(x).strip()] if isinstance(labels, list) else []
+        except json.JSONDecodeError:
+            d["labels"] = []
+        return d
+
+    def sync_external_task(
+        self,
+        board_id: str,
+        task_key: str,
+        *,
+        project_id: str = "",
+        title: str = "",
+        description: str = "",
+        ticket_url: str = "",
+        task_type: str = "Bug",
+        labels: tuple[str, ...] | list[str] = (),
+        sprint_id: str = "",
+        team: str = "",
+        assignee: str = "",
+        board_status: str = "",
+        external_version: int = 1,
+        created_at: str = "",
+        closed_external: bool = False,
+    ) -> dict[str, Any]:
+        """Upsert an external task into internal_tasks without resetting already-triaged internal stages."""
+        now = _now_iso()
+        clean_title = self._sanitize_title(title)
+        clean_url = self._sanitize_ticket_url(ticket_url)
+        clean_desc = ""
+        if description and not contains_secrets(description):
+            clean_desc = redact_text(description)[:10000]
+        labels_json = json.dumps([str(x).strip() for x in labels if str(x).strip()], ensure_ascii=False)
+        is_closed = closed_external or (board_status or "").strip().lower() in TERMINAL_BOARD_STATUSES
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM internal_tasks WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            ).fetchone()
+            if existing is not None:
+                ex = dict(existing)
+                eff_pid = str(ex.get("project_id") or "") or project_id
+                eff_stage = "done" if is_closed else str(ex.get("stage") or "unlabeled")
+                eff_title = clean_title or str(ex.get("title") or "")
+                eff_desc = clean_desc or str(ex.get("description") or "")
+                eff_url = clean_url or str(ex.get("ticket_url") or "")
+                eff_type = task_type or str(ex.get("task_type") or "Bug")
+                eff_labels = labels_json if labels else str(ex.get("labels_json") or "[]")
+                eff_sprint = sprint_id if sprint_id else str(ex.get("sprint_id") or "")
+                eff_team = team if team else str(ex.get("team") or "")
+                eff_assignee = assignee if assignee else str(ex.get("assignee") or "")
+                eff_bstatus = board_status if board_status else str(ex.get("board_status") or "")
+                eff_ver = max(int(ex.get("external_version") or 1), int(external_version or 1))
+                eff_created = str(ex.get("created_at") or "") or created_at or now
+                eff_updated = now if eff_stage != ex.get("stage") else str(ex.get("updated_at") or now)
+                self._conn.execute(
+                    "UPDATE internal_tasks SET project_id=?, stage=?, title=?, description=?, ticket_url=?, "
+                    "task_type=?, labels_json=?, sprint_id=?, team=?, assignee=?, board_status=?, "
+                    "external_version=?, created_at=?, updated_at=?, synced_at=? "
+                    "WHERE board_id=? AND task_key=?",
+                    (
+                        eff_pid, eff_stage, eff_title, eff_desc, eff_url,
+                        eff_type, eff_labels, eff_sprint, eff_team, eff_assignee, eff_bstatus,
+                        eff_ver, eff_created, eff_updated, now,
+                        board_id, task_key,
+                    ),
+                )
+            else:
+                # Seed initial stage from latest historical run when migrating existing DBs so processed tasks are not re-run.
+                hist = self._conn.execute(
+                    "SELECT project_id, status, work_type FROM runs WHERE board_id = ? AND task_key = ? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (board_id, task_key),
+                ).fetchone()
+                if is_closed:
+                    init_stage = "done"
+                    init_pid = project_id or (str(hist["project_id"]) if hist else "")
+                    init_wtype = str(hist["work_type"]) if hist else "bug"
+                elif hist is not None:
+                    init_stage = self._run_status_to_internal_stage(str(hist["status"] or ""))
+                    init_pid = project_id or str(hist["project_id"] or "")
+                    init_wtype = str(hist["work_type"] or "bug")
+                else:
+                    init_stage = "unlabeled"
+                    init_pid = project_id
+                    init_wtype = "feature" if task_type.lower() == "feature" else "bug"
+                self._conn.execute(
+                    "INSERT INTO internal_tasks("
+                    "board_id, task_key, project_id, stage, title, description, ticket_url, task_type, work_type, "
+                    "labels_json, sprint_id, team, assignee, board_status, external_version, created_at, updated_at, synced_at"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        board_id, task_key, init_pid, init_stage, clean_title, clean_desc, clean_url,
+                        task_type or "Bug", init_wtype, labels_json, sprint_id, team, assignee,
+                        board_status, int(external_version or 1), created_at or now, now, now,
+                    ),
+                )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM internal_tasks WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            ).fetchone()
+        assert row is not None
+        return self._hydrate_internal_task_row(row)
+
+    def set_internal_task_stage(
+        self,
+        board_id: str,
+        task_key: str,
+        stage: str,
+        *,
+        project_id: str = "",
+        title: str | None = None,
+        work_type: str | None = None,
+        board_status: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _now_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM internal_tasks WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            ).fetchone()
+            if existing is None:
+                self._conn.execute(
+                    "INSERT INTO internal_tasks("
+                    "board_id, task_key, project_id, stage, title, work_type, board_status, created_at, updated_at, synced_at"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        board_id,
+                        task_key,
+                        project_id,
+                        stage,
+                        self._sanitize_title(title or ""),
+                        work_type or "bug",
+                        board_status or "",
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                ex = dict(existing)
+                eff_pid = project_id or str(ex.get("project_id") or "")
+                eff_title = self._sanitize_title(title) if title is not None and title.strip() else str(ex.get("title") or "")
+                eff_wt = work_type if work_type else str(ex.get("work_type") or "bug")
+                eff_bs = board_status if board_status is not None else str(ex.get("board_status") or "")
+                self._conn.execute(
+                    "UPDATE internal_tasks SET project_id=?, stage=?, title=?, work_type=?, board_status=?, updated_at=? "
+                    "WHERE board_id=? AND task_key=?",
+                    (eff_pid, stage, eff_title, eff_wt, eff_bs, now, board_id, task_key),
+                )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM internal_tasks WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            ).fetchone()
+        return self._hydrate_internal_task_row(row) if row is not None else None
+
+    def get_internal_task(self, board_id: str, task_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM internal_tasks WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            ).fetchone()
+        return self._hydrate_internal_task_row(row) if row is not None else None
+
+    def find_internal_task_by_key(self, task_key: str, *, project_id: str = "") -> dict[str, Any] | None:
+        with self._lock:
+            if project_id:
+                row = self._conn.execute(
+                    "SELECT * FROM internal_tasks WHERE task_key = ? AND (project_id = ? OR project_id = '') "
+                    "ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
+                    (task_key, project_id, project_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM internal_tasks WHERE task_key = ? ORDER BY updated_at DESC LIMIT 1",
+                    (task_key,),
+                ).fetchone()
+        return self._hydrate_internal_task_row(row) if row is not None else None
+
+    def list_internal_tasks(
+        self,
+        *,
+        board_id: str | None = None,
+        project_id: str | None = None,
+        stages: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if board_id:
+            clauses.append("board_id = ?")
+            params.append(board_id)
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if stages:
+            placeholders = ",".join("?" for _ in stages)
+            clauses.append(f"stage IN ({placeholders})")
+            params.extend(stages)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM internal_tasks {where} ORDER BY created_at DESC, updated_at DESC",
+                params,
+            ).fetchall()
+        return [self._hydrate_internal_task_row(r) for r in rows]
+
+    def create_local_task(
+        self,
+        project_id: str,
+        *,
+        title: str,
+        description: str,
+        task_type: str = "Bug",
+        labels: tuple[str, ...] = (),
+        board_id: str = "",
+        stage: str = "unlabeled",
+    ) -> dict[str, Any]:
+        """Create a board-less task directly inside internal_tasks (e.g. for local/GitHub-only projects)."""
+        if contains_secrets(title) or contains_secrets(description):
+            raise ValueError("raw secrets are forbidden in local tasks")
+        bid = board_id or f"local-{project_id}"
+        clean_title = self._sanitize_title(title) or "Новая задача"
+        clean_desc = redact_text((description or "").strip())[:10000]
+        labels_json = json.dumps([str(x).strip() for x in labels if str(x).strip()], ensure_ascii=False)
+        now = _now_iso()
+        seq_key = f"local_task_seq:{project_id}"
+        with self._lock:
+            seq_row = self._conn.execute(
+                "SELECT flag_value FROM runtime_flags WHERE flag_key = ?",
+                (seq_key,),
+            ).fetchone()
+            next_seq = (int(seq_row["flag_value"]) + 1) if seq_row is not None else 1
+            self._conn.execute(
+                "INSERT INTO runtime_flags(flag_key, flag_value, updated_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(flag_key) DO UPDATE SET flag_value=excluded.flag_value, updated_at=excluded.updated_at",
+                (seq_key, str(next_seq), now),
+            )
+            task_key = f"LOCAL-{next_seq}"
+            work_type = "feature" if task_type.lower() == "feature" else "bug"
+            self._conn.execute(
+                "INSERT INTO internal_tasks("
+                "board_id, task_key, project_id, stage, title, description, ticket_url, task_type, work_type, "
+                "labels_json, sprint_id, team, assignee, board_status, external_version, created_at, updated_at, synced_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, '', ?, ?, ?, '', '', 'me', 'TODO', 1, ?, ?, ?)",
+                (
+                    bid, task_key, project_id, stage, clean_title, clean_desc,
+                    task_type or "Bug", work_type, labels_json, now, now, now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM internal_tasks WHERE board_id = ? AND task_key = ?",
+                (bid, task_key),
+            ).fetchone()
+        assert row is not None
+        return self._hydrate_internal_task_row(row)
 
     def create_web_session(
         self,

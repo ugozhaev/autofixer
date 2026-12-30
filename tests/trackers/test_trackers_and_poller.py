@@ -40,7 +40,7 @@ class TestTrackersAndPoller(unittest.TestCase):
             self.assertIsNotNone(first)
             claimed, lease, _ = first
             try:
-                self.assertEqual(claimed.status, "IN PROGRESS")
+                self.assertEqual(claimed.status, "TO DO")
                 second = poller.claim_with_lease("gh", t)
                 self.assertIsNone(second)
             finally:
@@ -142,18 +142,21 @@ class TestTrackersAndPoller(unittest.TestCase):
             return {}
 
         vibe = VibeTracker(
-            TrackerConfig(board_id="v1", type="vibe", project="DEMO", assignee="me"),
+            TrackerConfig(board_id="v1", type="vibe", project="DEMO", create_team="TeamCreate", assignee="me"),
             transport=fake_transport,
         )
         tasks = vibe.list_pending()
         self.assertEqual(len(tasks), 1)
         list_calls = [args for tool, args in calls if tool == "list_tasks"]
-        self.assertEqual(list_calls[0], {"projectKey": "DEMO", "column": "TO DO", "sort": "createdDesc", "limit": 100, "assigneeId": "me"})
+        self.assertEqual(
+            list_calls[0],
+            {"projectKey": "DEMO", "columnCategory": ["TODO"], "sort": "createdDesc", "limit": 100, "assigneeId": "me"},
+        )
 
         created = vibe.create_task(title="New bug", description="Details", idempotency_key="idem-assignee-1")
         self.assertEqual(created.key, "DEMO-2")
         create_call = [args for tool, args in calls if tool == "create_task"][0]
-        self.assertEqual(create_call["teamId"], "General")
+        self.assertEqual(create_call["teamId"], "TeamCreate")
         self.assertEqual(create_call["assigneeId"], "me")
 
     def test_vibe_nine_column_mapping_and_four_column_team_fallback(self):
@@ -186,13 +189,13 @@ class TestTrackersAndPoller(unittest.TestCase):
                 }
             if tool == "get_project" and args.get("section") == "labels":
                 return {"labels": [{"name": "vk"}, {"name": "js"}]}
-            if tool == "list_tasks":
-                col = args.get("column")
-                if col == "В очереди":
-                    return {"items": [{"key": "DEMO-B1", "version": 1, "title": "Ready", "columnName": "В очереди"}]}
-                if col == "Не размечено":
-                    return {"items": [{"key": "DEMO-U1", "version": 1, "title": "Raw", "columnName": "Не размечено"}]}
-                return {"items": []}
+            if tool == "list_tasks" and args.get("columnCategory") == ["TODO"]:
+                return {
+                    "items": [
+                        {"key": "DEMO-B1", "version": 1, "title": "Ready", "columnName": "В очереди"},
+                        {"key": "DEMO-U1", "version": 1, "title": "Raw", "columnName": "Не размечено"},
+                    ]
+                }
             return {}
 
         vibe = VibeTracker(
@@ -225,7 +228,13 @@ class TestTrackersAndPoller(unittest.TestCase):
             if tool == "get_project" and args.get("section") == "columns":
                 return {
                     "selectedTeam": {"id": "t-dev", "name": "Разработка"},
-                    "columns": [{"name": c} for c in ("TO DO", "IN PROGRESS", "НА ДОРАБОТКЕ", "CODE REVIEW", "DONE")],
+                    "columns": [
+                        {"name": "TO DO", "category": "TODO"},
+                        {"name": "IN PROGRESS", "category": "IN_PROGRESS"},
+                        {"name": "НА ДОРАБОТКЕ", "category": "IN_PROGRESS"},
+                        {"name": "CODE REVIEW", "category": "IN_PROGRESS"},
+                        {"name": "DONE", "category": "DONE"},
+                    ],
                 }
             return {}
 
@@ -237,6 +246,43 @@ class TestTrackersAndPoller(unittest.TestCase):
         self.assertEqual(vibe_single.resolve_column_for_stage("deferred", team="Разработка"), "")
         self.assertEqual(vibe_single.resolve_column_for_stage("in_review", team="Разработка"), "CODE REVIEW")
         self.assertEqual(vibe_single.resolve_column_for_stage("needs_attention", team="Разработка"), "НА ДОРАБОТКЕ")
+        self.assertEqual(vibe_single.resolve_column_for_stage("done", team="Разработка"), "DONE")
+
+        # GitHub & Forgejo resolve assignee="me" via /user and cache login
+        gh_calls = []
+
+        def gh_http(method, path, body):
+            gh_calls.append((method, path, body))
+            if path == "/user":
+                return {"login": "octocat"}
+            if path.startswith("/repos/org/app/issues?"):
+                return [{"number": 7, "title": "GH bug", "body": "", "state": "open", "assignee": {"login": "octocat"}, "labels": []}]
+            if method == "POST" and path == "/repos/org/app/issues":
+                return {"number": 8, "title": body["title"], "body": body["body"], "state": "open", "assignee": {"login": "octocat"}, "labels": []}
+            return {}
+
+        gh = GitHubIssuesTracker(TrackerConfig(board_id="gh-me", type="github", repo="org/app", assignee="me"), http_call=gh_http)
+        gh_tasks = gh.list_pending()
+        self.assertEqual([t.key for t in gh_tasks], ["GH-7"])
+        self.assertIn("assignee=octocat", gh_calls[1][1])
+        gh.create_task(title="Created", description="Body")
+        self.assertEqual(gh_calls[2][2]["assignees"], ["octocat"])
+        # /user was called only once (cached)
+        self.assertEqual(sum(1 for _, p, _ in gh_calls if p == "/user"), 1)
+
+        fj_calls = []
+
+        def fj_http(method, path, body):
+            fj_calls.append((method, path, body))
+            if path == "/user":
+                return {"username": "devuser"}
+            if path.startswith("/repos/org/app/issues?"):
+                return [{"number": 3, "title": "FJ bug", "body": "", "state": "open", "assignee": {"username": "devuser"}, "labels": []}]
+            return {}
+
+        fj = ForgejoIssuesTracker(TrackerConfig(board_id="fj-me", type="forgejo", endpoint="https://fj.test", repo="org/app", assignee="me"), http_call=fj_http)
+        self.assertEqual([t.key for t in fj.list_pending()], ["FJ-3"])
+        self.assertIn("assignee=devuser", fj_calls[1][1])
 
     def test_trackers_hydrate_created_at_and_comments_on_get_task_only(self):
         vibe_calls = []

@@ -6,21 +6,21 @@
 
 ## Текущий этап
 
-**Внедрена отказоустойчивость и автовосстановление задач после перезагрузок, аварийных вылетов воркера и нехватки места на диске поверх единой 9-статусной воронки и привязки workspace/сессий к тикету. Авто-мердж отключён (`auto_merge = "off"`).**
+**Внедрена единая внутренняя очередь `internal_tasks` в SQLite, минимальный контракт внешних досок (`TODO` / `DONE` + ссылка на PR без шума в тикетах), поддержка мульти-досок и проектов без внешней доски (`local`), резолвинг `assignee = "me"` в GitHub/Forgejo и подгрузка проектных инструкций и скиллов. Авто-мердж отключён (`auto_merge = "off"`).**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `136/136 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
-- **Автовосстановление после вылета/перезагрузки (`workflows/supervisor.py`, `control/service.py`, `cli.py`):**
-  - При смерти воркера (нет живого `flock` >2 мин) супервизор переводит `runs` и осиротевшие `live_sessions` (`running`/`pausing`) в `failed` без удаления `tasks/.../workspace/`, залипшие `chatting` возвращает в `paused`, не трогает `paused`/`resume_requested`, и возвращает карточку из активных колонок в очередь (до 2 раз на версию тикета, дальше → `Требует внимания` + алерт).
-  - `ControlService.close_live_session()` позволяет закрыть залипшую `running`/`pausing`/`chatting` сессию, если прогон уже завершён или `LocalLease.is_held()` подтвердил отсутствие живого воркера.
-  - Двухфазные квитанции публикации (`vcs/publish.py`) финализируются в `status = "published"`, а `recover_interrupted_publications()` автоматически вызывается при старте воркера и в супервизоре.
-- **Атомарность и защита от нехватки диска (`core/lease.py`, `core/receipts.py`, `core/budgets.py`, `observability/store.py`, `control/health.py`):**
-  - `LocalLease` пишет `.lease.json` атомарно через `save_json()` (с удалением `.tmp` при ошибке записи) и переносит повреждённый `.lease.json` при новом `acquire()`; SQLite использует `timeout=30.0` и `PRAGMA busy_timeout=30000`.
-  - `check_disk_space()` (порог по умолчанию 1024 МБ для `state_dir` и 512 МБ для `/tmp`) блокирует захват новых задач воркером при нехватке места, отображается в `health.py` и запускает уборку + алерт в супервизоре (даже при `sqlite3.OperationalError`).
-  - Контейнеры `author` и `candidate` маркируются `autofixer.run_id` для уборки осиротевших контейнеров мёртвых прогонов; супервизор выполняет `git worktree prune` и чистит старые `/tmp/autofixer-*` при отсутствии активных локов.
-- **Привязка `workspace/` + сессий `worker` и `reviewer` к тикету, единые 9 статусов и однопроходная разметка сильной моделью:**
-  - Постоянный каталог `~/.local/state/autofixer/tasks/<project>__<KEY>/` живёт до `Готово` (или 14 дней); `VibeTracker` маппится на 9 русских колонок (включая однокомандные проекты без `byTeam`), по умолчанию очередь сортируется «новые задачи сначала» (`created_at` desc в `budgets.py`, `service.py`, `vibe.py`), а `TaskClassifier` распознаёт уникальные алиасы репозиториев и не кэширует промахи парсинга как `skip`. `assignee = "me"`, `auto_merge = "off"`.
+- **Docker suite (`bash check.sh all`):** `137/137 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Единая внутренняя очередь и 9 статусов внутри Autofixer (`observability/store.py`, `cli.py`, `control/service.py`, `workflows/engine.py`, `workflows/supervisor.py`):**
+  - Таблица `internal_tasks` (ключ `(board_id, task_key)`) — единственный источник очереди для воркера, панели и Telegram; по умолчанию задачи сортируются «новые сначала» (`created_at` desc) поверх ручного приоритета и зависимостей.
+  - Повторный опрос внешней доски не сбрасывает `deferred` / `needs_attention` / `ready_to_merge` и не перезапускает разобранные задачи до явного возврата оператором (`ready`); внешнее закрытие (`DONE`/`closed`) автоматически переводит задачу в `done`.
+  - Поддержка проектов без внешней доски (`tracker.type = "local"` или без секции `[tracker]` → `LocalTracker` + `LOCAL-<n>` в `internal_tasks`) и нескольких досок на проект (`[[trackers]]`).
+- **Минимальный контракт внешних досок (`trackers/vibe.py`, `trackers/github_issues.py`, `trackers/forgejo_issues.py`, `trackers/poller.py`):**
+  - Вход по исполнителю (`assignee = "me"` нативно в Vibe и через `/user` с кэшированием в GitHub/Forgejo) и универсальной категории `TODO` (`columnCategory = ["TODO"]` в Vibe, `state=open` в GitHub/Forgejo); `create_team` отделён от фильтра опроса `team`.
+  - На внешнюю доску бот не переписывает описания, не двигает промежуточные колонки и не пишет комментарии при откладывании/ошибках/вылетах — только публикует ссылку на PR и закрывает задачу (`DONE` / `closed`) после мерджа.
+- **Проектный контекст и отказоустойчивость (`core/profiles.py`, `workflows/stages.py`, `core/lease.py`, `core/budgets.py`):**
+  - Профили поддерживают `project.instructions` и `project.skills`; `StageController` подгружает их вместе с `AGENTS.md`/`CLAUDE.md` активного проекта в промпт воркера.
+  - Автовосстановление после вылета/перезагрузки, защита от нехватки диска, финализация двухфазной публикации и постоянный `tasks/<project>__<KEY>/workspace/` сохранены и привязаны к `internal_tasks`.
 
 ### Идеи / бэклог
 

@@ -23,7 +23,7 @@ from .security import is_safe_relative_path
 PROFILE_SCHEMA_VERSION = 1
 ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 BRANCH_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./-]{0,127}")
-VALID_TRACKER_TYPES = frozenset({"vibe", "github", "forgejo", "memory"})
+VALID_TRACKER_TYPES = frozenset({"vibe", "github", "forgejo", "memory", "local"})
 VALID_RUNNER_KINDS = frozenset({"docker"})
 VALID_DELIVERY_MODES = frozenset({"local_only", "draft_pr"})
 VALID_DELIVERY_PROVIDERS = frozenset({"", "github", "forgejo", "bitbucket"})
@@ -100,45 +100,95 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         report_language=str(aut_raw.get("report_language", "")).strip(),
     )
 
+    def _parse_context_paths(raw_list: Any, field_name: str) -> tuple[str, ...]:
+        if raw_list is None:
+            return ()
+        if isinstance(raw_list, str):
+            raw_list = [raw_list] if raw_list.strip() else []
+        if not isinstance(raw_list, list) or any(not isinstance(x, str) or not x.strip() for x in raw_list):
+            raise ValueError(f"{field_name} must be a list of non-empty path strings")
+        out_paths: list[str] = []
+        for item in raw_list:
+            expanded = Path(item.strip()).expanduser()
+            if not expanded.is_absolute() and source_path is not None:
+                expanded = source_path.parent / expanded
+            out_paths.append(str(expanded))
+        return tuple(out_paths)
+
+    instructions = _parse_context_paths(proj.get("instructions"), "project.instructions")
+    skills = _parse_context_paths(proj.get("skills"), "project.skills")
+
+    def _parse_tracker_table(tr_tbl: dict[str, Any]) -> TrackerConfig:
+        if not isinstance(tr_tbl, dict):
+            raise ValueError("tracker entry must be a table")
+        tracker_type = tr_tbl.get("type")
+        if tracker_type not in VALID_TRACKER_TYPES:
+            raise ValueError(f"unsupported tracker.type: {tracker_type!r}")
+        board_id = tr_tbl.get("board_id") or (f"local-{project_id}" if tracker_type == "local" else None)
+        if not isinstance(board_id, str) or not ID_RE.fullmatch(board_id):
+            raise ValueError(f"invalid tracker.board_id: {board_id!r}")
+        todo = str(tr_tbl.get("todo", "TO DO")).strip()
+        progress = str(tr_tbl.get("progress", "IN PROGRESS")).strip()
+        review = str(tr_tbl.get("review", "CODE REVIEW")).strip()
+        rework = str(tr_tbl.get("rework", "REWORK")).strip()
+        default_done = "closed" if tracker_type in ("github", "forgejo") else "DONE"
+        done = str(tr_tbl.get("done", default_done)).strip()
+        if len({todo, progress, review, rework}) != 4 or not all((todo, progress, review, rework)):
+            raise ValueError("tracker columns todo, progress, review, rework must be 4 distinct non-empty strings")
+        if not done:
+            raise ValueError("tracker.done column must be a non-empty string")
+        if done in {todo, progress, review, rework}:
+            raise ValueError("tracker.done column must be distinct from todo, progress, review, rework")
+        return TrackerConfig(
+            board_id=board_id,
+            type=tracker_type,
+            endpoint=str(tr_tbl.get("endpoint", "")).strip(),
+            repo=str(tr_tbl.get("repo", "")).strip(),
+            project=str(tr_tbl.get("project", "")).strip(),
+            team=str(tr_tbl.get("team", "")).strip(),
+            create_team=str(tr_tbl.get("create_team", "")).strip(),
+            assignee=str(tr_tbl.get("assignee", "")).strip(),
+            labels=tuple(str(x).strip() for x in tr_tbl.get("labels", []) if str(x).strip()),
+            task_types=tuple(str(x).strip() for x in tr_tbl.get("task_types", []) if str(x).strip()),
+            todo=todo,
+            progress=progress,
+            review=review,
+            rework=rework,
+            done=done,
+            poll_interval_s=_check_positive_int(tr_tbl.get("poll_interval_s", 60), "tracker.poll_interval_s"),
+            token_env=str(tr_tbl.get("token_env", "")).strip(),
+        )
+
+    parsed_trackers: list[TrackerConfig] = []
+    seen_boards: set[str] = set()
     tr = raw.get("tracker")
-    if not isinstance(tr, dict):
-        raise ValueError("missing [tracker] table")
-    board_id = tr.get("board_id")
-    tracker_type = tr.get("type")
-    if not isinstance(board_id, str) or not ID_RE.fullmatch(board_id):
-        raise ValueError(f"invalid tracker.board_id: {board_id!r}")
-    if tracker_type not in VALID_TRACKER_TYPES:
-        raise ValueError(f"unsupported tracker.type: {tracker_type!r}")
-    todo = str(tr.get("todo", "TO DO")).strip()
-    progress = str(tr.get("progress", "IN PROGRESS")).strip()
-    review = str(tr.get("review", "CODE REVIEW")).strip()
-    rework = str(tr.get("rework", "REWORK")).strip()
-    default_done = "closed" if tracker_type in ("github", "forgejo") else "DONE"
-    done = str(tr.get("done", default_done)).strip()
-    if len({todo, progress, review, rework}) != 4 or not all((todo, progress, review, rework)):
-        raise ValueError("tracker columns todo, progress, review, rework must be 4 distinct non-empty strings")
-    if not done:
-        raise ValueError("tracker.done column must be a non-empty string")
-    if done in {todo, progress, review, rework}:
-        raise ValueError("tracker.done column must be distinct from todo, progress, review, rework")
-    tracker = TrackerConfig(
-        board_id=board_id,
-        type=tracker_type,
-        endpoint=str(tr.get("endpoint", "")).strip(),
-        repo=str(tr.get("repo", "")).strip(),
-        project=str(tr.get("project", "")).strip(),
-        team=str(tr.get("team", "")).strip(),
-        assignee=str(tr.get("assignee", "")).strip(),
-        labels=tuple(str(x).strip() for x in tr.get("labels", []) if str(x).strip()),
-        task_types=tuple(str(x).strip() for x in tr.get("task_types", []) if str(x).strip()),
-        todo=todo,
-        progress=progress,
-        review=review,
-        rework=rework,
-        done=done,
-        poll_interval_s=_check_positive_int(tr.get("poll_interval_s", 60), "tracker.poll_interval_s"),
-        token_env=str(tr.get("token_env", "")).strip(),
-    )
+    if tr is not None:
+        if not isinstance(tr, dict):
+            raise ValueError("missing [tracker] table")
+        primary_t = _parse_tracker_table(tr)
+        parsed_trackers.append(primary_t)
+        seen_boards.add(primary_t.board_id)
+
+    raw_trackers = raw.get("trackers")
+    if raw_trackers is not None:
+        if not isinstance(raw_trackers, list) or not raw_trackers:
+            raise ValueError("[[trackers]] must be a non-empty array of tables")
+        for extra_tr in raw_trackers:
+            cfg_t = _parse_tracker_table(extra_tr)
+            if cfg_t.board_id in seen_boards:
+                raise ValueError(f"duplicate tracker board_id in profile: {cfg_t.board_id!r}")
+            seen_boards.add(cfg_t.board_id)
+            parsed_trackers.append(cfg_t)
+
+    if not parsed_trackers:
+        parsed_trackers.append(
+            TrackerConfig(
+                board_id=f"local-{project_id}",
+                type="local",
+            )
+        )
+    tracker = parsed_trackers[0]
+    trackers_tuple = tuple(parsed_trackers)
 
     repos_raw = raw.get("repos")
     if not isinstance(repos_raw, dict) or not repos_raw:
@@ -341,6 +391,7 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         id=project_id,
         repos=repos,
         tracker=tracker,
+        trackers=trackers_tuple,
         mode=mode,
         max_concurrency=max_concurrency,
         autonomy=autonomy,
@@ -351,6 +402,8 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         backlog=backlog,
         sprint=sprint,
         mcp_servers=tuple(mcp_servers),
+        instructions=instructions,
+        skills=skills,
         source_path=source_path,
     )
 

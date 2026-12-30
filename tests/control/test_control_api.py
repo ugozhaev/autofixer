@@ -1177,12 +1177,12 @@ class TestControlApi(unittest.TestCase):
                 self.assertTrue(ures["released_quarantine"])
                 self.assertEqual(ures["cleared_deps"], ["self_repair:autofixer-self:PRJ-9"])
                 self.assertFalse(receipts.is_quarantined("PRJ-10"))
-                self.assertEqual(board.get_task("PRJ-10").status, "TO DO")
+                self.assertEqual(store.get_internal_task("b-1", "PRJ-10")["stage"], "ready")
 
                 st2, feed2 = self._req(f"{base}/api/v1/tasks", token="t-read")
                 self.assertEqual(st2, 200)
                 t10_after = feed2["tasks"][0]
-                self.assertEqual(t10_after["effective_status"], "queued")
+                self.assertEqual(t10_after["effective_status"], "ready")
                 self.assertEqual(t10_after["status_group"], "queued")
                 self.assertEqual(t10_after["blocked_by"], [])
             finally:
@@ -2343,10 +2343,10 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(d1["task"]["board_status"], "TO DO")
             self.assertIsNone(d1["pending_approval"])
 
-            # 2) Unblocking clears waiting dependency AND resolves stale pending open_pr_overlap approval
+            # 2) Unblocking clears waiting dependency, resolves stale pending approval, and requeues internally without mutating external board
             ures = service.unblock_task(auth, "proj-ov", t2.key)
             self.assertEqual(ures["resolved_approvals"], ["ap-ov-2"])
-            self.assertEqual(tracker.get_task(t2.key).status, "TO DO")
+            self.assertEqual(store.get_internal_task("b-ov", t2.key)["stage"], "ready")
             self.assertEqual(store.get_approval("ap-ov-2")["status"], "approved")
             d2 = service.get_task_detail(auth, "proj-ov", t2.key)
             self.assertEqual(d2["task"]["effective_status"], "queued")

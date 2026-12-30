@@ -24,6 +24,21 @@ class ForgejoIssuesTracker:
             supports_create=True,
         )
         self._http_call = http_call
+        self._resolved_assignee: str | None = None
+
+    def _resolve_assignee(self) -> str:
+        raw = (self.config.assignee or "").strip()
+        if not raw:
+            return ""
+        if raw.lower() != "me":
+            return raw
+        if self._resolved_assignee is None:
+            user = self._request("GET", "/user")
+            login = str((user or {}).get("login") or (user or {}).get("username") or "").strip() if isinstance(user, dict) else ""
+            if not login:
+                raise TrackerError("failed to resolve forgejo authenticated user login for assignee='me'")
+            self._resolved_assignee = login
+        return self._resolved_assignee
 
     def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         if self._http_call is not None:
@@ -64,6 +79,8 @@ class ForgejoIssuesTracker:
                     status = candidate
                     break
         num = int(issue["number"])
+        assignee_obj = issue.get("assignee")
+        assignee_login = str(assignee_obj.get("login") or assignee_obj.get("username") or "") if isinstance(assignee_obj, dict) else ""
         return Task(
             board_id=self.config.board_id,
             key=f"FJ-{num}",
@@ -72,6 +89,7 @@ class ForgejoIssuesTracker:
             description=str(issue.get("body") or ""),
             status=status,
             labels=labels,
+            assignee=assignee_login,
             url=str(issue.get("html_url", "")),
             created_at=str(issue.get("created_at") or ""),
             metadata={"issue_number": num},
@@ -79,8 +97,9 @@ class ForgejoIssuesTracker:
 
     def list_pending(self) -> list[Task]:
         q = {"state": "open", "type": "issues", "limit": "50"}
-        if self.config.assignee:
-            q["assignee"] = self.config.assignee
+        assignee = self._resolve_assignee()
+        if assignee:
+            q["assignee"] = assignee
         if self.config.labels:
             q["labels"] = ",".join(self.config.labels)
         qs = urllib.parse.urlencode(q)
@@ -88,7 +107,7 @@ class ForgejoIssuesTracker:
         result = []
         for issue in issues:
             task = self._to_task(issue)
-            if task.status == self.config.todo:
+            if task.status != "closed":
                 result.append(task)
         return result
 
@@ -160,9 +179,9 @@ class ForgejoIssuesTracker:
         labels: tuple[str, ...] = (),
         task_type: str = "Bug",
     ) -> Task:
-        created = self._request(
-            "POST",
-            f"/repos/{self.config.repo}/issues",
-            {"title": title, "body": description},
-        )
+        payload: dict[str, Any] = {"title": title, "body": description}
+        assignee = self._resolve_assignee()
+        if assignee:
+            payload["assignees"] = [assignee]
+        created = self._request("POST", f"/repos/{self.config.repo}/issues", payload)
         return self._to_task(created)

@@ -292,23 +292,19 @@ class SupervisorEngine:
         pid = str(run["project_id"])
         tk = str(run["task_key"])
         ver = int(run.get("task_version") or 0)
+        run_bid = str(run.get("board_id") or prof.tracker.board_id)
         try:
             current_task = tracker.get_task(tk)
+            cur_status = str(getattr(current_task, "status", "") or "").strip().lower()
+            done_cols = set(DONE_STATUSES)
+            if prof.tracker.done:
+                done_cols.add(prof.tracker.done.strip().lower())
+            if cur_status in done_cols:
+                if apply and hasattr(self.store, "set_internal_task_stage"):
+                    self.store.set_internal_task_stage(run_bid, tk, "done", project_id=pid, board_status=current_task.status)
+                return {"board_action": "untouched", "board_status": current_task.status}
         except Exception:
-            return {}
-
-        active_cols = set(_ACTIVE_BOARD_STATUSES)
-        if prof.tracker.progress:
-            active_cols.add(prof.tracker.progress.strip().lower())
-        if hasattr(tracker, "resolve_column_for_stage"):
-            for stage_key in ("in_progress", "in_review", "fixing"):
-                col = tracker.resolve_column_for_stage(stage_key, team=getattr(current_task, "team", ""))
-                if col:
-                    active_cols.add(col.strip().lower())
-
-        cur_status = str(getattr(current_task, "status", "") or "").strip().lower()
-        if cur_status not in active_cols:
-            return {"board_action": "untouched", "board_status": current_task.status}
+            pass
 
         crash_flag = f"supervisor:crash_requeue:{pid}:{tk}:{ver}"
         try:
@@ -318,78 +314,33 @@ class SupervisorEngine:
 
         if prev_count < self.max_crash_requeues:
             new_count = prev_count + 1
-            queue_col = ""
-            if hasattr(tracker, "resolve_column_for_stage"):
-                queue_col = tracker.resolve_column_for_stage("ready", team=getattr(current_task, "team", "")) or ""
-            if not queue_col:
-                queue_col = prof.tracker.todo
-            if apply and queue_col:
+            if apply:
                 self.store.set_flag(crash_flag, str(new_count))
-                safe_post_comment(
-                    self.store,
-                    tracker,
-                    project_id=pid,
-                    board_id=prof.tracker.board_id,
-                    task_key=tk,
-                    body=(
-                        f"Воркер аварийно завершился ({redact_text(stale_reason)}). "
-                        f"Возвращаю задачу в «{queue_col}» (повтор {new_count}/{self.max_crash_requeues}), "
-                        f"локальный workspace сохранён."
-                    ),
-                    idempotency_key=f"supervisor-crash-requeue-comment-{run['run_id']}-{new_count}",
-                )
-                moved = safe_transition(
-                    self.store,
-                    tracker,
-                    project_id=pid,
-                    board_id=prof.tracker.board_id,
-                    task=current_task,
-                    task_key=tk,
-                    target_column=queue_col,
-                    idempotency_key=f"supervisor-crash-requeue-move-{run['run_id']}-{new_count}",
-                )
-                if moved and hasattr(self.store, "sync_task_board_state"):
-                    self.store.sync_task_board_state(pid, tk, board_status=queue_col)
-            return {"board_action": "requeued", "crash_requeue_count": new_count, "target_column": queue_col}
+                if hasattr(self.store, "set_internal_task_stage"):
+                    self.store.set_internal_task_stage(
+                        str(run.get("board_id") or prof.tracker.board_id),
+                        tk,
+                        "ready",
+                        project_id=pid,
+                    )
+            return {"board_action": "requeued", "crash_requeue_count": new_count, "target_column": "ready"}
 
-        attn_col = ""
-        if hasattr(tracker, "resolve_column_for_stage"):
-            attn_col = tracker.resolve_column_for_stage("needs_attention", team=getattr(current_task, "team", "")) or ""
-        if not attn_col:
-            attn_col = prof.tracker.rework
-        if apply and attn_col:
-            safe_post_comment(
-                self.store,
-                tracker,
-                project_id=pid,
-                board_id=prof.tracker.board_id,
-                task_key=tk,
-                body=(
-                    f"Воркер повторно аварийно завершился ({redact_text(stale_reason)}) "
-                    f"после {prev_count} автоповторов. Перевожу задачу в «{attn_col}»."
-                ),
-                idempotency_key=f"supervisor-crash-escalate-comment-{run['run_id']}",
-            )
-            moved = safe_transition(
-                self.store,
-                tracker,
-                project_id=pid,
-                board_id=prof.tracker.board_id,
-                task=current_task,
-                task_key=tk,
-                target_column=attn_col,
-                idempotency_key=f"supervisor-crash-escalate-move-{run['run_id']}",
-            )
-            if moved and hasattr(self.store, "sync_task_board_state"):
-                self.store.sync_task_board_state(pid, tk, board_status=attn_col)
+        if apply:
+            if hasattr(self.store, "set_internal_task_stage"):
+                self.store.set_internal_task_stage(
+                    str(run.get("board_id") or prof.tracker.board_id),
+                    tk,
+                    "needs_attention",
+                    project_id=pid,
+                )
             self._safe_notify_once(
                 f"supervisor:crash_escalated:{pid}:{tk}:{ver}",
                 f"[Autofixer · Повторный вылет] {pid} · {tk}\n"
                 f"Воркер упал повторно после {prev_count} автоповторов ({redact_text(stale_reason)}). "
-                f"Задача переведена в «{attn_col}».",
+                "Задача переведена в «Требует внимания».",
                 apply=True,
             )
-        return {"board_action": "escalated", "crash_requeue_count": prev_count, "target_column": attn_col}
+        return {"board_action": "escalated", "crash_requeue_count": prev_count, "target_column": "needs_attention"}
 
     def sweep(
         self,
@@ -710,30 +661,28 @@ class SupervisorEngine:
                         cost_usd=float(run.get("cost_usd", 0.0)),
                         is_backlog=bool(run.get("is_backlog", False)),
                     )
-                    tracker = self.trackers_by_board.get(prof.tracker.board_id)
+                    run_bid = str(run.get("board_id") or prof.tracker.board_id)
+                    if hasattr(self.store, "set_internal_task_stage"):
+                        self.store.set_internal_task_stage(run_bid, tk, "done", project_id=pid, board_status=prof.tracker.done)
+                    tracker = self.trackers_by_board.get(run_bid) or self.trackers_by_board.get(prof.tracker.board_id)
                     if tracker is not None and prof.tracker.done:
-                        pr_lines = "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_map.items()))
-                        safe_post_comment(
-                            self.store,
-                            tracker,
-                            project_id=pid,
-                            board_id=prof.tracker.board_id,
-                            task_key=tk,
-                            body=f"Все PR по задаче уже смерджены:\n{pr_lines}\nПеревожу задачу в «{prof.tracker.done}».",
-                            idempotency_key=f"supervisor-merged-comment-{run['run_id']}",
-                        )
+                        done_col = (
+                            tracker.resolve_column_for_stage("done")
+                            if hasattr(tracker, "resolve_column_for_stage")
+                            else prof.tracker.done
+                        ) or prof.tracker.done
                         moved_done = safe_transition(
                             self.store,
                             tracker,
                             project_id=pid,
-                            board_id=prof.tracker.board_id,
+                            board_id=run_bid,
                             task=None,
                             task_key=tk,
-                            target_column=prof.tracker.done,
+                            target_column=done_col,
                             idempotency_key=f"supervisor-merged-done-{run['run_id']}",
                         )
                         if moved_done and hasattr(self.store, "sync_task_board_state"):
-                            self.store.sync_task_board_state(pid, tk, board_status=prof.tracker.done)
+                            self.store.sync_task_board_state(pid, tk, board_status=done_col)
                     if hasattr(self.store, "delete_task_context"):
                         cleanup_task_workspace_dir(self.store.delete_task_context(pid, tk))
                     if (
@@ -785,47 +734,21 @@ class SupervisorEngine:
                 "conflicts": conflict_map,
             })
             if apply:
-                tracker = self.trackers_by_board.get(prof.tracker.board_id)
-                moved_back = False
-                if tracker is not None:
-                    comment = (
-                        f"Обнаружен конфликт ветки {run['branch']} со свежей целевой веткой:\n"
-                        + "\n".join(conflict_lines)
-                        + f"\nВозвращаю задачу в «{prof.tracker.todo}» для автоматического разрешения."
-                    )
-                    posted = safe_post_comment(
-                        self.store,
-                        tracker,
-                        project_id=pid,
-                        board_id=prof.tracker.board_id,
-                        task_key=tk,
-                        body=redact_text(comment),
-                        idempotency_key=f"supervisor-pr-conflict-comment-{run['run_id']}-{target_sig}",
-                    )
-                    moved = safe_transition(
-                        self.store,
-                        tracker,
-                        project_id=pid,
-                        board_id=prof.tracker.board_id,
-                        task=None,
-                        task_key=tk,
-                        target_column=prof.tracker.todo,
-                        idempotency_key=f"supervisor-pr-conflict-move-{run['run_id']}-{target_sig}",
-                    )
-                    moved_back = posted and moved
-                    if moved and hasattr(self.store, "sync_task_board_state"):
-                        self.store.sync_task_board_state(pid, tk, board_status=prof.tracker.todo)
-                    if hasattr(self.store, "get_task_queue_control") and hasattr(self.store, "upsert_task_queue_control"):
-                        existing_ctrl = self.store.get_task_queue_control(prof.tracker.board_id, tk)
-                        if not (existing_ctrl and existing_ctrl.get("held")):
-                            cur_prio = int(existing_ctrl.get("priority") or 0) if existing_ctrl else 0
-                            self.store.upsert_task_queue_control(
-                                board_id=prof.tracker.board_id,
-                                task_key=tk,
-                                project_id=pid,
-                                priority=max(cur_prio, 500),
-                                updated_by="supervisor:pr_conflict",
-                            )
+                run_bid = str(run.get("board_id") or prof.tracker.board_id)
+                moved_back = True
+                if hasattr(self.store, "set_internal_task_stage"):
+                    self.store.set_internal_task_stage(run_bid, tk, "ready", project_id=pid)
+                if hasattr(self.store, "get_task_queue_control") and hasattr(self.store, "upsert_task_queue_control"):
+                    existing_ctrl = self.store.get_task_queue_control(run_bid, tk)
+                    if not (existing_ctrl and existing_ctrl.get("held")):
+                        cur_prio = int(existing_ctrl.get("priority") or 0) if existing_ctrl else 0
+                        self.store.upsert_task_queue_control(
+                            board_id=run_bid,
+                            task_key=tk,
+                            project_id=pid,
+                            priority=max(cur_prio, 500),
+                            updated_by="supervisor:pr_conflict",
+                        )
                 self.store.upsert_run(
                     run_id=run["run_id"],
                     project_id=pid,

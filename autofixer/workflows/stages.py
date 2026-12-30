@@ -6,6 +6,7 @@ import tempfile
 from typing import Any
 
 from ..core.models import PatchSet, ProjectProfile, Task
+from ..core.security import contains_secrets, redact_text
 from ..core.summary import language_instruction
 from ..llm.executor import AgenticContext, SessionPausedError
 from ..llm.providers import RejectedReply
@@ -162,6 +163,57 @@ class PartialAgenticEditError(OSError):
         super().__init__(error)
 
 
+def load_project_context_snippets(profile: ProjectProfile, work_dir: Path | None = None) -> str:
+    """Load bounded, sanitized project instructions, skills, and workspace AGENTS.md/CLAUDE.md excerpts."""
+    sections: list[str] = []
+    seen_files: set[Path] = set()
+    budget_chars = 8000
+
+    def _read_bounded(path: Path, label: str, cap: int = 2500) -> None:
+        nonlocal budget_chars
+        if budget_chars <= 0:
+            return
+        try:
+            target = path.expanduser()
+            if target.is_dir():
+                for candidate in ("SKILL.md", "README.md"):
+                    if (target / candidate).is_file() and not (target / candidate).is_symlink():
+                        target = target / candidate
+                        break
+            if not target.is_file() or target.is_symlink():
+                return
+            resolved = target.resolve()
+            if resolved in seen_files:
+                return
+            seen_files.add(resolved)
+            raw = resolved.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            return
+        if not raw or contains_secrets(raw):
+            return
+        excerpt = redact_text(raw)[: min(cap, budget_chars)].strip()
+        if not excerpt:
+            return
+        sections.append(f"### {label}\n{excerpt}")
+        budget_chars -= len(excerpt)
+
+    for raw_p in getattr(profile, "instructions", ()) or ():
+        p = Path(raw_p)
+        _read_bounded(p, f"Instruction: {p.name}", cap=2500)
+    for raw_s in getattr(profile, "skills", ()) or ():
+        p = Path(raw_s)
+        _read_bounded(p, f"Skill: {p.name}", cap=2500)
+    if work_dir is not None and work_dir.is_dir():
+        for alias in sorted(profile.repos):
+            repo_dir = work_dir / alias
+            for fname in ("AGENTS.md", "CLAUDE.md"):
+                cand = repo_dir / fname
+                if cand.is_file() and not cand.is_symlink():
+                    _read_bounded(cand, f"{alias}/{fname}", cap=1800)
+                    break
+    return "\n\n".join(sections).strip()
+
+
 def _format_edit_prompt(
     *,
     profile: ProjectProfile,
@@ -173,6 +225,7 @@ def _format_edit_prompt(
     available_labels: tuple[str, ...] = (),
     allow_defer: bool = False,
     handoff_summary: str = "",
+    project_context: str = "",
 ) -> str:
     lines: list[str] = [
         "You are a fully autonomous senior software engineer working in /workspace.",
@@ -236,6 +289,9 @@ def _format_edit_prompt(
     for alias, repo in sorted(profile.repos.items()):
         hint = f" | runtime: {repo.runtime_hint}" if repo.runtime_hint else ""
         lines.append(f"- /workspace/{alias}{hint}")
+    if project_context:
+        lines.append("## Project instructions & skills")
+        lines.append(project_context)
     if mcp_tools:
         lines.append(f"## Read-only MCP tools: {', '.join(mcp_tools)}")
     if conflict_context:
@@ -339,6 +395,7 @@ class StageController:
                 for srv in profile.mcp_servers
                 for tname in srv.allowed_tools
             ]
+            project_context = load_project_context_snippets(profile, work_dir)
             full_prompt = _format_edit_prompt(
                 profile=profile,
                 task=task,
@@ -349,6 +406,7 @@ class StageController:
                 available_labels=available_labels,
                 allow_defer=allow_defer,
                 handoff_summary=handoff_summary,
+                project_context=project_context,
             )
             resuming_existing = bool(resume_conversation_id and tier.provider == "agy" and work_dir.is_dir())
             prompt = (

@@ -149,6 +149,7 @@ class TrackerConfig:
     repo: str = ""
     project: str = ""
     team: str = ""
+    create_team: str = ""
     assignee: str = ""
     labels: tuple[str, ...] = ()
     task_types: tuple[str, ...] = ()
@@ -166,6 +167,7 @@ class ProjectProfile:
     id: str
     repos: dict[str, RepoConfig]
     tracker: TrackerConfig
+    trackers: tuple[TrackerConfig, ...] = ()
     mode: ProjectMode = "standard"
     max_concurrency: int = 1
     autonomy: AutonomyPolicy = field(default_factory=AutonomyPolicy)
@@ -176,7 +178,15 @@ class ProjectProfile:
     backlog: BacklogPolicy = field(default_factory=BacklogPolicy)
     sprint: SprintPolicy = field(default_factory=SprintPolicy)
     mcp_servers: tuple[McpServerConfig, ...] = ()
+    instructions: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
     source_path: Path | None = None
+
+    @property
+    def all_trackers(self) -> tuple[TrackerConfig, ...]:
+        if self.trackers:
+            return self.trackers
+        return (self.tracker,)
 
 
 @dataclass(frozen=True)

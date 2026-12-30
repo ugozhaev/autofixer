@@ -636,78 +636,53 @@ class WorkflowEngine:
         )
 
         def _sync_stage(stage: str, suffix: str) -> None:
-            nonlocal task
-            if tracker is None or not hasattr(tracker, "set_stage"):
-                return
-            try:
-                updated = tracker.set_stage(task, stage, idempotency_key=f"af-{run_id[:12]}-{suffix}")
-                if isinstance(updated, Task):
-                    task = updated
-                    if hasattr(self.store, "sync_task_board_state"):
-                        self.store.sync_task_board_state(
-                            profile.id,
-                            task.key,
-                            board_status=task.status,
-                            task_title=task.title,
-                            ticket_url=task.url,
-                            sprint_id=task.sprint_id,
-                        )
-            except Exception:
-                pass
+            del suffix
+            if hasattr(self.store, "set_internal_task_stage"):
+                try:
+                    self.store.set_internal_task_stage(
+                        task.board_id,
+                        task.key,
+                        stage,
+                        project_id=profile.id,
+                    )
+                except Exception:
+                    pass
 
         def _apply_triage(triage: dict[str, Any], *, defer: bool, suffix: str) -> None:
             nonlocal task, work_type
+            del suffix
             if not triage:
                 return
             t_title = str(triage.get("title") or "").strip() or None
             t_type = str(triage.get("type") or "").strip() or None
-            t_labels = triage.get("labels")
-            t_prio = str(triage.get("priority") or "").strip() or None
-            t_summary = str(triage.get("summary") or "").strip()
-            new_desc = merge_triage_description(raw_original_description, t_summary) if t_summary else None
             if t_type == "Feature":
                 work_type = "feature"
             elif t_type == "Bug":
                 work_type = "bug"
-            if tracker is None or not hasattr(tracker, "update_task"):
-                if t_title:
-                    task = replace(task, title=t_title)
-                return
-            target_col = None
-            if defer and hasattr(tracker, "resolve_column_for_stage"):
-                target_col = tracker.resolve_column_for_stage("deferred", team=task.team) or None
-            try:
-                updated = tracker.update_task(
-                    task,
-                    title=t_title,
-                    task_type=t_type,
-                    labels=t_labels,
-                    priority=t_prio,
-                    description=new_desc,
-                    column=target_col,
-                    idempotency_key=f"af-{run_id[:12]}-{suffix}",
-                )
-                if isinstance(updated, Task):
-                    task = updated
-                    if hasattr(self.store, "sync_task_board_state"):
-                        self.store.sync_task_board_state(
-                            profile.id,
-                            task.key,
-                            board_status=task.status,
-                            task_title=task.title,
-                            ticket_url=task.url,
-                            sprint_id=task.sprint_id,
-                        )
-            except Exception:
-                pass
+            if t_title:
+                task = replace(task, title=t_title)
+            if hasattr(self.store, "set_internal_task_stage"):
+                try:
+                    self.store.set_internal_task_stage(
+                        task.board_id,
+                        task.key,
+                        "deferred" if defer else "in_progress",
+                        project_id=profile.id,
+                        title=t_title,
+                        work_type=work_type,
+                    )
+                except Exception:
+                    pass
 
         available_labels: tuple[str, ...] = ()
-        if tracker is not None and hasattr(tracker, "list_project_labels"):
-            try:
-                available_labels = tuple(tracker.list_project_labels())
-            except Exception:
-                available_labels = ()
         triage_applied = False
+        _internal_row = (
+            self.store.get_internal_task(task.board_id, task.key)
+            if hasattr(self.store, "get_internal_task")
+            else None
+        )
+        _started_as_ready = bool(_internal_row and str(_internal_row.get("stage") or "") == "ready")
+        _sync_stage("in_progress", "start")
 
         if profile.mode == "self_repair" and self.self_repair_guard is not None:
             self.self_repair_guard.validate_profile(profile)
@@ -952,6 +927,7 @@ class WorkflowEngine:
                                         attempt == 1
                                         and conflict_plan is None
                                         and not triage_applied
+                                        and not _started_as_ready
                                         and task.status != "В очереди"
                                     )
                                     patch, tok_c, cost_c, model_used, agent_meta = self.stages.run_agentic_edit(

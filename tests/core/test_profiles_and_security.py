@@ -320,6 +320,112 @@ edit_paths = ["src/**"]
             with self.assertRaises(ValueError):
                 load_profile(p_dup)
 
+    def test_local_multi_board_profiles_project_context_and_minimal_board_sink(self):
+        from autofixer.cli import _apply_outcome_to_board
+        from autofixer.core.models import Task
+        from autofixer.observability.store import StateStore
+        from autofixer.trackers.base import InMemoryTracker, LocalTracker
+        from autofixer.workflows.engine import WorkflowOutcome
+        from autofixer.workflows.stages import load_project_context_snippets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            prof_dir = root / "profiles"
+            ws_dir = root / "ws"
+            (ws_dir / "app").mkdir(parents=True)
+            repo_dir.mkdir()
+            prof_dir.mkdir()
+
+            # 1) Omitted [tracker] defaults to local board-less tracker
+            p_local = prof_dir / "gerda.toml"
+            p_local.write_text(
+                f'schema_version = 1\n[project]\nid = "gerda"\n'
+                f'[repos.app]\npath = "{repo_dir}"\n',
+                encoding="utf-8",
+            )
+            prof_local = load_profile(p_local)
+            self.assertEqual(prof_local.tracker.type, "local")
+            self.assertEqual(prof_local.tracker.board_id, "local-gerda")
+            self.assertEqual(len(prof_local.all_trackers), 1)
+
+            store = StateStore(root / "state.db")
+            try:
+                lt = LocalTracker(prof_local.tracker, store, project_id="gerda")
+                created = lt.create_task(title="Fix login", description="Crash on empty password")
+                self.assertEqual(created.key, "LOCAL-1")
+                self.assertEqual([t.key for t in lt.list_pending()], ["LOCAL-1"])
+                lt.transition(created, "DONE", idempotency_key="loc-done-1")
+                self.assertEqual(lt.list_pending(), [])
+
+                # 2) Multi-board [[trackers]] + create_team + instructions/skills injection
+                instr = prof_dir / "ok-rules.md"
+                instr.write_text("Always preserve PHP 7.4 short_open_tag compatibility.", encoding="utf-8")
+                skill_dir = prof_dir / "ok-skill"
+                skill_dir.mkdir()
+                (skill_dir / "SKILL.md").write_text("Check ok_node logs before editing.", encoding="utf-8")
+                (ws_dir / "app" / "AGENTS.md").write_text("Run repo unit tests cleanly.", encoding="utf-8")
+                p_multi = prof_dir / "multi.toml"
+                p_multi.write_text(
+                    'schema_version = 1\n[project]\nid = "ok-proj"\n'
+                    'instructions = ["ok-rules.md"]\nskills = ["ok-skill"]\n'
+                    '[[trackers]]\nboard_id = "b-vibe"\ntype = "vibe"\nproject = "THP"\ncreate_team = "Автофиксер"\nassignee = "me"\n'
+                    '[[trackers]]\nboard_id = "b-gh"\ntype = "github"\nrepo = "org/ok"\nassignee = "me"\n'
+                    f'[repos.app]\npath = "{repo_dir}"\n',
+                    encoding="utf-8",
+                )
+                prof_multi = load_profile(p_multi)
+                self.assertEqual([t.board_id for t in prof_multi.all_trackers], ["b-vibe", "b-gh"])
+                self.assertEqual(prof_multi.tracker.create_team, "Автофиксер")
+                ctx = load_project_context_snippets(prof_multi, ws_dir)
+                self.assertIn("PHP 7.4 short_open_tag", ctx)
+                self.assertIn("Check ok_node logs", ctx)
+                self.assertIn("Run repo unit tests", ctx)
+
+                # 3) Minimal external sink: zero comments/moves on deferred/failed; PR link on published; DONE on merged
+                mem = InMemoryTracker(prof_multi.tracker)
+                t_ext = Task(board_id="b-vibe", key="THP-90", version=1, title="Raw", description="Orig", status="TO DO")
+                mem.seed(t_ext)
+                _apply_outcome_to_board(
+                    mem, prof_multi, t_ext,
+                    WorkflowOutcome(run_id="r1", status="deferred", summary="Feature", final_task=t_ext),
+                    store=store,
+                )
+                self.assertEqual(mem.get_task("THP-90").status, "TO DO")
+                self.assertEqual(mem.get_task("THP-90").comments, ())
+                self.assertEqual(store.get_internal_task("b-vibe", "THP-90")["stage"], "deferred")
+
+                _apply_outcome_to_board(
+                    mem, prof_multi, t_ext,
+                    WorkflowOutcome(run_id="r2", status="failed", summary="Boom", final_task=t_ext),
+                    store=store,
+                )
+                self.assertEqual(mem.get_task("THP-90").status, "TO DO")
+                self.assertEqual(mem.get_task("THP-90").comments, ())
+                self.assertEqual(store.get_internal_task("b-vibe", "THP-90")["stage"], "needs_attention")
+
+                _apply_outcome_to_board(
+                    mem, prof_multi, t_ext,
+                    WorkflowOutcome(
+                        run_id="r3", status="published", summary="Fixed",
+                        pr_urls={"app": "https://git.example/org/ok/pull/42"}, final_task=t_ext,
+                    ),
+                    store=store,
+                )
+                self.assertEqual(mem.get_task("THP-90").status, "TO DO")
+                self.assertEqual(mem.get_task("THP-90").comments, ("PR:\n- app: https://git.example/org/ok/pull/42",))
+                self.assertEqual(store.get_internal_task("b-vibe", "THP-90")["stage"], "ready_to_merge")
+
+                _apply_outcome_to_board(
+                    mem, prof_multi, t_ext,
+                    WorkflowOutcome(run_id="r4", status="merged", summary="Merged", final_task=t_ext),
+                    store=store,
+                )
+                self.assertEqual(mem.get_task("THP-90").status, "DONE")
+                self.assertEqual(store.get_internal_task("b-vibe", "THP-90")["stage"], "done")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

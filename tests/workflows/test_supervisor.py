@@ -159,7 +159,7 @@ class TestSupervisor(unittest.TestCase):
 
                 self.assertEqual([x["task_key"] for x in rep["pr_conflicts"]], ["APP-11"])
                 self.assertEqual(store.get_run("r11")["status"], "pr_conflict")
-                self.assertEqual(tracker.get_task("APP-11").status, "TO DO")
+                self.assertEqual(store.get_internal_task("b1", "APP-11")["stage"], "ready")
                 ctrl = store.get_task_queue_control("b1", "APP-11")
                 self.assertIsNotNone(ctrl)
                 self.assertGreaterEqual(int(ctrl["priority"]), 500)
@@ -264,29 +264,29 @@ class TestSupervisor(unittest.TestCase):
                     self.assertEqual(store.get_run(rid)["status"], "failed")
                     self.assertEqual(store.get_live_session(rid)["status"], "failed")
                     self.assertFalse(store.has_active_live_session("app", "APP-50"))
-                    self.assertEqual(tracker.get_task("APP-50").status, tracker.resolve_column_for_stage("ready"))
-                    self.assertTrue(any(t.key == "APP-50" for t in tracker.list_pending()))
+                    self.assertEqual(store.get_internal_task("b1", "APP-50")["stage"], "ready")
                     self.assertTrue((ws_dir / "partial.py").is_file())
                     self.assertIn(rid, cleaned_containers)
                     self.assertEqual(rep["stale_runs"][0]["board_action"], "requeued")
                     self.assertEqual(alerts, [])
 
-                # Crash 3 (exceeds max_crash_requeues=2) -> escalate to REWORK + deduplicated alert
+                # Crash 3 (exceeds max_crash_requeues=2) -> escalate internally to needs_attention + deduplicated alert
                 tracker._tasks["APP-50"] = Task(board_id="b1", key="APP-50", version=1, title="Crashed bug", description="", status="IN PROGRESS")
                 store.upsert_run(run_id="run-crash-3", project_id="app", board_id="b1", task_key="APP-50", task_version=1, status="in_progress")
                 store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'run-crash-3'", (old_ts,))
                 store._conn.commit()
                 rep3 = sup.sweep(apply=True, stale_run_minutes=45)
                 self.assertEqual(rep3["stale_runs"][0]["board_action"], "escalated")
-                self.assertEqual(tracker.get_task("APP-50").status, "REWORK")
+                self.assertEqual(store.get_internal_task("b1", "APP-50")["stage"], "needs_attention")
                 self.assertEqual(len(alerts), 1)
 
-                # Manually moved DONE card must NOT be overwritten
+                # Manually moved DONE card must NOT be requeued and syncs internal stage to done
                 store.upsert_run(run_id="run-done-51", project_id="app", board_id="b1", task_key="APP-51", task_version=1, status="in_progress")
                 store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'run-done-51'", (old_ts,))
                 store._conn.commit()
                 sup.sweep(apply=True, stale_run_minutes=45)
                 self.assertEqual(tracker.get_task("APP-51").status, "DONE")
+                self.assertEqual(store.get_internal_task("b1", "APP-51")["stage"], "done")
 
                 # Independent orphaned live_sessions: stale chatting -> paused; paused & resume_requested untouched
                 for rid, st in (("s-chat", "chatting"), ("s-paused", "paused"), ("s-res", "resume_requested")):

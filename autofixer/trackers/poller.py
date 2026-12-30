@@ -76,8 +76,10 @@ class MultiBoardPoller:
         self,
         board_id: str,
         task: Task,
+        *,
+        mutate_external: bool = False,
     ) -> tuple[Task, LeaseBackend | None, str] | None:
-        """Acquire exclusive internal lease BEFORE mutating the board, preventing double-claim."""
+        """Acquire exclusive internal lease and verify task is still open without moving external columns."""
         adapter = self.adapters[board_id]
         lease = self.lease_factory() if self.lease_factory else None
         token = str(uuid4())
@@ -86,12 +88,15 @@ class MultiBoardPoller:
             if lease is not None:
                 lease.acquire(lease_key, token)
             current = adapter.get_task(task.key)
-            if current.status not in {adapter.config.todo, "Не размечено", "В очереди"}:
+            done_statuses = {adapter.config.done.strip().lower(), "done", "closed", "готово"}
+            if current.status.strip().lower() in done_statuses:
                 if lease is not None:
                     lease.close()
                 return None
-            claimed = adapter.claim(current, idempotency_key=token)
-            return claimed, lease, token
+            if mutate_external or adapter.config.type == "local":
+                claimed = adapter.claim(current, idempotency_key=token)
+                return claimed, lease, token
+            return current, lease, token
         except (LeaseError, ConflictError, TrackerError):
             if lease is not None:
                 lease.close()

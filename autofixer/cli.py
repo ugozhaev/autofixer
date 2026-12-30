@@ -16,7 +16,7 @@ from .control.http import ControlHttpServer
 from .control.service import AuthContext, ControlService, TokenScope
 from .core.budgets import BudgetManager, GlobalLimits, check_disk_space, is_task_stale, order_tasks_with_queue_controls
 from .core.lease import LocalLease
-from .core.models import ProjectProfile
+from .core.models import ProjectProfile, Task, TrackerConfig
 from .core.profiles import load_profile, load_profiles_dir, profile_json_schema
 from .core.receipts import ReceiptStore
 from .core.runtime_deploy import (
@@ -32,7 +32,7 @@ from .observability.journal import EventJournal
 from .observability.logging import configure_logging
 from .observability.store import StateStore
 from .runners.docker_runner import DockerCandidateRunner
-from .trackers.base import TrackerAdapter
+from .trackers.base import LocalTracker, TrackerAdapter
 from .trackers.forgejo_issues import ForgejoIssuesTracker
 from .trackers.github_issues import GitHubIssuesTracker
 from .trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
@@ -78,14 +78,32 @@ def _state_dir(args: argparse.Namespace, exec_cfg: dict[str, Any] | None = None)
     return Path(raw).expanduser()
 
 
-def _build_tracker(profile: ProjectProfile) -> TrackerAdapter:
-    t = profile.tracker.type
+def _build_tracker(
+    target: ProjectProfile | TrackerConfig,
+    *,
+    use_active_sprint: bool = False,
+    store: StateStore | None = None,
+    project_id: str = "",
+) -> TrackerAdapter:
+    if isinstance(target, ProjectProfile):
+        cfg = target.tracker
+        eff_sprint = target.sprint.use_active_sprint
+        eff_pid = project_id or target.id
+    else:
+        cfg = target
+        eff_sprint = use_active_sprint
+        eff_pid = project_id
+    t = cfg.type
+    if t == "local":
+        if store is None:
+            raise ValueError("local tracker requires StateStore")
+        return LocalTracker(cfg, store, project_id=eff_pid)
     if t == "vibe":
-        return VibeTracker(profile.tracker, use_active_sprint=profile.sprint.use_active_sprint)
+        return VibeTracker(cfg, use_active_sprint=eff_sprint)
     if t == "github":
-        return GitHubIssuesTracker(profile.tracker)
+        return GitHubIssuesTracker(cfg)
     if t == "forgejo":
-        return ForgejoIssuesTracker(profile.tracker)
+        return ForgejoIssuesTracker(cfg)
     raise ValueError(f"unsupported live tracker type: {t!r}")
 
 
@@ -119,6 +137,7 @@ def make_intake_handler(
     trackers_by_board: dict[str, TrackerAdapter],
     *,
     router: ModelRouter | None = None,
+    store: StateStore | None = None,
 ):
     """Build a ControlService intake_handler that stores raw messages as tickets without rewriting."""
     del router
@@ -162,6 +181,23 @@ def make_intake_handler(
                 description=description,
                 labels=merged_labels,
                 task_type=eff_type,
+            )
+        if store is not None and hasattr(store, "sync_external_task") and profile.tracker.type != "local":
+            store.sync_external_task(
+                profile.tracker.board_id,
+                created.key,
+                project_id=profile.id,
+                title=created.title or raw_title,
+                description=created.description or description,
+                ticket_url=created.url,
+                task_type=eff_type,
+                labels=created.labels,
+                sprint_id=created.sprint_id,
+                team=created.team,
+                assignee=created.assignee or profile.tracker.assignee,
+                board_status=created.status or profile.tracker.todo,
+                external_version=created.version,
+                created_at=created.created_at,
             )
         return {
             "ticket_key": created.key,
@@ -227,86 +263,78 @@ def _apply_outcome_to_board(
     *,
     store: StateStore | None = None,
 ) -> None:
-    """Post outcome summary and transition card to the matching pipeline column."""
-    if outcome.status == "paused":
-        return
+    """Update internal_tasks stage and apply minimal external writes (ONLY PR link comment and DONE on merge)."""
     effective_task = outcome.final_task or claimed
-    if outcome.status == "awaiting_approval":
-        comment = (
-            f"Awaiting approval ({outcome.approval_id}): {outcome.summary}"
-            if outcome.approval_id
-            else f"Awaiting approval: {outcome.summary}"
-        )
-        c_idem = f"autofixer-{effective_task.key}-{effective_task.version}-approval-comment"
-        if store is not None:
-            safe_post_comment(
-                store,
-                adapter,
-                project_id=profile.id,
-                board_id=profile.tracker.board_id,
-                task_key=effective_task.key,
-                body=comment,
-                idempotency_key=c_idem,
-            )
-        else:
-            adapter.post_comment(effective_task.key, comment, idempotency_key=c_idem)
+    bid = str(getattr(effective_task, "board_id", "") or adapter.config.board_id)
+    if outcome.status == "paused":
         return
 
     if outcome.status in ("deferred", "feature"):
         stage = "deferred"
     elif outcome.status in ("already_done", "obsolete", "merged", "done"):
         stage = "done"
-    elif outcome.success:
+    elif outcome.status == "awaiting_approval" or outcome.success:
         stage = "ready_to_merge"
     else:
         stage = "needs_attention"
 
-    if hasattr(adapter, "resolve_column_for_stage"):
-        target_col = adapter.resolve_column_for_stage(stage, team=getattr(effective_task, "team", ""))
-    elif stage == "done":
-        target_col = profile.tracker.done
-    elif stage == "ready_to_merge":
-        target_col = profile.tracker.review
-    elif stage == "deferred":
-        target_col = "Отложено"
-    else:
-        target_col = profile.tracker.rework
-
-    c_idem = f"autofixer-{effective_task.key}-{effective_task.version}-comment"
-    t_idem = f"autofixer-{effective_task.key}-{effective_task.version}-finish"
-    if store is not None:
-        safe_post_comment(
-            store,
-            adapter,
+    if store is not None and hasattr(store, "set_internal_task_stage"):
+        store.set_internal_task_stage(
+            bid,
+            effective_task.key,
+            stage,
             project_id=profile.id,
-            board_id=profile.tracker.board_id,
-            task_key=effective_task.key,
-            body=outcome.summary,
-            idempotency_key=c_idem,
+            title=getattr(effective_task, "title", None) or None,
         )
-        moved = False
-        if target_col and target_col != getattr(effective_task, "status", ""):
-            moved = safe_transition(
+
+    if adapter.config.type == "local":
+        return
+
+    # Minimal external board contract: post ONLY PR link(s) when a PR was created, and transition ONLY to DONE when completed.
+    pr_urls = outcome.pr_urls if isinstance(outcome.pr_urls, dict) else {}
+    if pr_urls:
+        pr_body = "PR:\n" + "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_urls.items()))
+        c_idem = f"autofixer-{effective_task.key}-{effective_task.version}-pr-link"
+        if store is not None:
+            safe_post_comment(
                 store,
                 adapter,
                 project_id=profile.id,
-                board_id=profile.tracker.board_id,
-                task=effective_task,
+                board_id=bid,
                 task_key=effective_task.key,
-                target_column=target_col,
-                idempotency_key=t_idem,
+                body=pr_body,
+                idempotency_key=c_idem,
             )
-        if moved and hasattr(store, "sync_task_board_state"):
-            store.sync_task_board_state(
-                profile.id,
-                effective_task.key,
-                board_status=target_col,
-                sprint_id=str(getattr(effective_task, "sprint_id", "") or ""),
-            )
-    else:
-        adapter.post_comment(effective_task.key, outcome.summary, idempotency_key=c_idem)
-        if target_col and target_col != getattr(effective_task, "status", ""):
-            adapter.transition(effective_task, target_col, idempotency_key=t_idem)
+        else:
+            adapter.post_comment(effective_task.key, pr_body, idempotency_key=c_idem)
+
+    if stage == "done":
+        if hasattr(adapter, "resolve_column_for_stage"):
+            done_col = adapter.resolve_column_for_stage("done", team=getattr(effective_task, "team", ""))
+        else:
+            done_col = adapter.config.done
+        if done_col and done_col != getattr(effective_task, "status", ""):
+            t_idem = f"autofixer-{effective_task.key}-{effective_task.version}-done"
+            if store is not None:
+                moved = safe_transition(
+                    store,
+                    adapter,
+                    project_id=profile.id,
+                    board_id=bid,
+                    task=effective_task,
+                    task_key=effective_task.key,
+                    target_column=done_col,
+                    idempotency_key=t_idem,
+                )
+                if moved and hasattr(store, "sync_task_board_state"):
+                    store.sync_task_board_state(
+                        profile.id,
+                        effective_task.key,
+                        board_status=done_col,
+                        sprint_id=str(getattr(effective_task, "sprint_id", "") or ""),
+                    )
+            else:
+                adapter.transition(effective_task, done_col, idempotency_key=t_idem)
 
 
 def _run_poll_cycle(
@@ -322,7 +350,10 @@ def _run_poll_cycle(
 ) -> dict[str, Any]:
     by_board: dict[str, list[ProjectProfile]] = {}
     for p in profiles:
-        by_board.setdefault(p.tracker.board_id, []).append(p)
+        for tcfg in p.all_trackers:
+            by_board.setdefault(tcfg.board_id, [])
+            if p not in by_board[tcfg.board_id]:
+                by_board[tcfg.board_id].append(p)
 
     pending = poller.poll_once()
     summary: dict[str, Any] = {"boards": {}, "processed": []}
@@ -333,8 +364,55 @@ def _run_poll_cycle(
         journal=journal,
     )
 
+    runnable_by_board: dict[str, list[Task]] = {}
     for bid, tasks in pending.items():
         board_profiles = by_board[bid]
+        single_pid = board_profiles[0].id if len(board_profiles) == 1 else ""
+        polled_by_key: dict[str, Task] = {t.key: t for t in tasks}
+        for t in tasks:
+            store.sync_external_task(
+                bid,
+                t.key,
+                project_id=single_pid,
+                title=t.title,
+                description=t.description,
+                ticket_url=t.url,
+                task_type=t.task_type,
+                labels=t.labels,
+                sprint_id=t.sprint_id,
+                team=t.team,
+                assignee=t.assignee,
+                board_status=t.status,
+                external_version=t.version,
+                created_at=t.created_at,
+            )
+        runnable_rows = store.list_internal_tasks(board_id=bid, stages=("unlabeled", "ready"))
+        board_runnable: list[Task] = []
+        for r in runnable_rows:
+            tk = str(r["task_key"])
+            fresh_t = polled_by_key.get(tk)
+            if fresh_t is not None:
+                board_runnable.append(fresh_t)
+            else:
+                board_runnable.append(
+                    Task(
+                        board_id=bid,
+                        key=tk,
+                        version=int(r.get("external_version") or 1),
+                        title=str(r.get("title") or ""),
+                        description=str(r.get("description") or ""),
+                        status=str(r.get("board_status") or "TODO"),
+                        labels=tuple(r.get("labels") or ()),
+                        task_type=str(r.get("task_type") or "Bug"),
+                        assignee=str(r.get("assignee") or ""),
+                        url=str(r.get("ticket_url") or ""),
+                        created_at=str(r.get("created_at") or ""),
+                        updated_at=str(r.get("updated_at") or ""),
+                        sprint_id=str(r.get("sprint_id") or ""),
+                        team=str(r.get("team") or ""),
+                    )
+                )
+        runnable_by_board[bid] = board_runnable
         store.replace_board_queue_items(
             bid,
             [
@@ -348,7 +426,7 @@ def _run_poll_cycle(
                     "created_at": t.created_at,
                     "board_position": idx,
                 }
-                for idx, t in enumerate(tasks)
+                for idx, t in enumerate(board_runnable)
             ],
         )
         for p in board_profiles:
@@ -363,15 +441,15 @@ def _run_poll_cycle(
                 )
         summary["boards"][bid] = {
             "projects": [p.id for p in board_profiles],
-            "pending": len(tasks),
-            "keys": [t.key for t in tasks],
+            "pending": len(board_runnable),
+            "keys": [t.key for t in board_runnable],
         }
         for bp in board_profiles:
             store.record_board_poll(
                 bp.id,
                 board_id=bid,
-                pending=len(tasks),
-                keys=[t.key for t in tasks[:20]],
+                pending=len(board_runnable),
+                keys=[t.key for t in board_runnable[:20]],
             )
 
     # Sync live tracker board_status + titles for non-running tracked tasks (batched & 5-min throttled across processes)
@@ -402,6 +480,21 @@ def _run_poll_cycle(
                     for pid, tk in pairs:
                         task_obj = batch_map.get(tk)
                         if task_obj is not None:
+                            store.sync_external_task(
+                                bid,
+                                tk,
+                                project_id=pid,
+                                title=task_obj.title,
+                                ticket_url=task_obj.url,
+                                task_type=task_obj.task_type,
+                                labels=task_obj.labels,
+                                sprint_id=task_obj.sprint_id,
+                                team=task_obj.team,
+                                assignee=task_obj.assignee,
+                                board_status=task_obj.status,
+                                external_version=task_obj.version,
+                                created_at=task_obj.created_at,
+                            )
                             store.sync_task_board_state(
                                 pid,
                                 tk,
@@ -416,6 +509,21 @@ def _run_poll_cycle(
                 for pid, tk in pairs:
                     try:
                         task_obj = sync_adapter.get_task(tk)
+                        store.sync_external_task(
+                            bid,
+                            tk,
+                            project_id=pid,
+                            title=task_obj.title,
+                            ticket_url=task_obj.url,
+                            task_type=task_obj.task_type,
+                            labels=task_obj.labels,
+                            sprint_id=task_obj.sprint_id,
+                            team=task_obj.team,
+                            assignee=task_obj.assignee,
+                            board_status=task_obj.status,
+                            external_version=task_obj.version,
+                            created_at=task_obj.created_at,
+                        )
                         store.sync_task_board_state(
                             pid,
                             tk,
@@ -572,7 +680,7 @@ def _run_poll_cycle(
 
     # Prioritize self_repair boards strictly ahead of standard project boards.
     ordered_boards = sorted(
-        pending.items(),
+        runnable_by_board.items(),
         key=lambda item: (0 if any(p.mode == "self_repair" for p in by_board[item[0]]) else 1, item[0]),
     )
     for bid, tasks in ordered_boards:
@@ -599,7 +707,10 @@ def _run_poll_cycle(
             if len(board_profiles) == 1:
                 profile = board_profiles[0]
             else:
-                bound_pid = store.get_bound_project_for_task(candidate.key) if hasattr(store, "get_bound_project_for_task") else ""
+                it_row = store.get_internal_task(bid, candidate.key) if hasattr(store, "get_internal_task") else None
+                bound_pid = (str(it_row.get("project_id") or "") if it_row else "") or (
+                    store.get_bound_project_for_task(candidate.key) if hasattr(store, "get_bound_project_for_task") else ""
+                )
                 bound_prof = next((p for p in board_profiles if p.id == bound_pid), None) if bound_pid else None
                 if bound_prof is not None:
                     profile = bound_prof
@@ -611,6 +722,7 @@ def _run_poll_cycle(
                     decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
                     if decision.skip:
                         store.set_flag(skip_flag_key, f"{candidate.version}:{(decision.rationale or 'skipped')[:160]}")
+                        store.set_internal_task_stage(bid, candidate.key, "deferred")
                         continue
                     if not decision.project_id:
                         continue
@@ -633,6 +745,7 @@ def _run_poll_cycle(
             if claimed_tuple is None:
                 continue
             claimed, lease, _ = claimed_tuple
+            store.set_internal_task_stage(bid, claimed.key, "in_progress", project_id=profile.id)
             try:
                 def _worker_merge_post_hook(
                     project_id: str, task_key: str, pr_urls: dict[str, str], actor: str
@@ -940,11 +1053,17 @@ def main(argv: list[str] | None = None) -> int:
     def make_lease():
         return LocalLease(sdir / "leases")
 
-    # Deduplicate trackers by board_id so shared boards are polled once
+    # Deduplicate trackers by board_id across all boards of every profile so shared boards are polled once
     unique_trackers: dict[str, TrackerAdapter] = {}
     for p in profiles:
-        if p.tracker.board_id not in unique_trackers:
-            unique_trackers[p.tracker.board_id] = _build_tracker(p)
+        for tcfg in p.all_trackers:
+            if tcfg.board_id not in unique_trackers:
+                unique_trackers[tcfg.board_id] = _build_tracker(
+                    tcfg,
+                    use_active_sprint=p.sprint.use_active_sprint,
+                    store=store,
+                    project_id=p.id,
+                )
     poller = MultiBoardPoller(list(unique_trackers.values()), lease_factory=make_lease) if unique_trackers else None
 
     def poll_readonly() -> dict[str, Any]:
@@ -962,7 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
 
     optional_router = _build_optional_router(getattr(args, "models", None), budgets)
     intake_handler = (
-        make_intake_handler(profiles, unique_trackers, router=optional_router)
+        make_intake_handler(profiles, unique_trackers, router=optional_router, store=store)
         if profiles and unique_trackers
         else None
     )
@@ -984,36 +1103,18 @@ def main(argv: list[str] | None = None) -> int:
         return {"ok": True, "action": action, "items": items}
 
     def approval_resume_handler(project_id: str, task_key: str, kind: str) -> dict[str, Any]:
+        del kind
         prof = {p.id: p for p in profiles}.get(project_id)
         if prof is None:
             return {"resumed": False, "reason": f"unknown project {project_id}"}
-        adapter = unique_trackers.get(prof.tracker.board_id)
-        if adapter is None:
-            return {"resumed": False, "reason": "tracker not available"}
-        posted = safe_post_comment(
-            store,
-            adapter,
-            project_id=project_id,
-            board_id=prof.tracker.board_id,
-            task_key=task_key,
-            body=f"Одобрено ({kind}) — возвращено в колонку «{prof.tracker.todo}» для продолжения работы.",
-            idempotency_key=f"autofixer-{task_key}-{kind}-approved-resume-comment",
-        )
-        moved = safe_transition(
-            store,
-            adapter,
-            project_id=project_id,
-            board_id=prof.tracker.board_id,
-            task=None,
-            task_key=task_key,
-            target_column=prof.tracker.todo,
-            idempotency_key=f"autofixer-{task_key}-{kind}-approved-resume",
-        )
+        it_row = store.find_internal_task_by_key(task_key, project_id=project_id)
+        bid = str(it_row["board_id"]) if it_row else prof.tracker.board_id
+        store.set_internal_task_stage(bid, task_key, "ready", project_id=project_id)
         return {
-            "resumed": posted and moved,
-            "queued": not (posted and moved),
+            "resumed": True,
+            "queued": False,
             "task_key": task_key,
-            "moved_to": prof.tracker.todo,
+            "moved_to": "ready",
         }
 
     deploy_cfg = load_runtime_deploy_config(exec_cfg)
@@ -1052,66 +1153,51 @@ def main(argv: list[str] | None = None) -> int:
         prof = {p.id: p for p in profiles}.get(project_id)
         if prof is None:
             return {"commented": False, "unblocked": []}
-        adapter = unique_trackers.get(prof.tracker.board_id)
+        it_row = store.find_internal_task_by_key(task_key, project_id=project_id)
+        bid = str(it_row["board_id"]) if it_row else prof.tracker.board_id
+        adapter = unique_trackers.get(bid) or unique_trackers.get(prof.tracker.board_id)
         commented = False
         unblocked: list[str] = []
         runtime_deploy_res: dict[str, Any] | None = None
-        if adapter is not None:
-            pr_lines = "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_urls.items()))
-            commented = safe_post_comment(
-                store,
-                adapter,
-                project_id=project_id,
-                board_id=prof.tracker.board_id,
-                task_key=task_key,
-                body=f"Все PR по задаче смерджены оператором ({actor}):\n{pr_lines}",
-                idempotency_key=f"autofixer-{task_key}-merged-{actor}",
-            )
-            if prof.tracker.done:
+        store.set_internal_task_stage(bid, task_key, "done", project_id=project_id, board_status=prof.tracker.done)
+        if adapter is not None and adapter.config.type != "local":
+            if pr_urls:
+                pr_body = "PR:\n" + "\n".join(f"- {alias}: {url}" for alias, url in sorted(pr_urls.items()))
+                commented = safe_post_comment(
+                    store,
+                    adapter,
+                    project_id=project_id,
+                    board_id=bid,
+                    task_key=task_key,
+                    body=pr_body,
+                    idempotency_key=f"autofixer-{task_key}-merged-{actor}",
+                )
+            done_col = (
+                adapter.resolve_column_for_stage("done")
+                if hasattr(adapter, "resolve_column_for_stage")
+                else adapter.config.done
+            ) or adapter.config.done
+            if done_col:
                 moved_done = safe_transition(
                     store,
                     adapter,
                     project_id=project_id,
-                    board_id=prof.tracker.board_id,
+                    board_id=bid,
                     task=None,
                     task_key=task_key,
-                    target_column=prof.tracker.done,
+                    target_column=done_col,
                     idempotency_key=f"autofixer-{task_key}-merged-done-{actor}",
                 )
                 if moved_done and hasattr(store, "sync_task_board_state"):
-                    store.sync_task_board_state(project_id, task_key, board_status=prof.tracker.done)
-            for dep in store.list_dependencies(status="waiting", project_id=project_id):
-                if str(dep.get("blocker_key") or "") != task_key:
-                    continue
-                is_dup = str(dep.get("reason") or "") == "duplicate_of"
-                target_col = prof.tracker.review if is_dup else prof.tracker.todo
-                blocked_key = str(dep["blocked_key"])
-                msg_txt = (
-                    f"Общее исправление по связанной задаче {task_key} смерджено оператором ({actor}):\n{pr_lines}\nПеревожу {blocked_key} в «{target_col}» для проверки."
-                    if is_dup
-                    else f"Блокер {task_key} смерджен; возвращаю {blocked_key} в «{target_col}» для продолжения."
-                )
-                safe_post_comment(
-                    store,
-                    adapter,
-                    project_id=project_id,
-                    board_id=prof.tracker.board_id,
-                    task_key=blocked_key,
-                    body=msg_txt,
-                    idempotency_key=f"autofixer-unblock-merge-comment-{dep['dep_id']}",
-                )
-                safe_transition(
-                    store,
-                    adapter,
-                    project_id=project_id,
-                    board_id=prof.tracker.board_id,
-                    task=None,
-                    task_key=blocked_key,
-                    target_column=target_col,
-                    idempotency_key=f"autofixer-unblock-merge-move-{dep['dep_id']}",
-                )
-                store.mark_dependency_unblocked(str(dep["dep_id"]))
-                unblocked.append(blocked_key)
+                    store.sync_task_board_state(project_id, task_key, board_status=done_col)
+        for dep in store.list_dependencies(status="waiting", project_id=project_id):
+            if str(dep.get("blocker_key") or "") != task_key:
+                continue
+            blocked_key = str(dep["blocked_key"])
+            dep_bid = str(dep.get("board_id") or bid)
+            store.set_internal_task_stage(dep_bid, blocked_key, "ready", project_id=project_id)
+            store.mark_dependency_unblocked(str(dep["dep_id"]))
+            unblocked.append(blocked_key)
         # For self_repair merges, deploy the clean runtime checkout BEFORE unblocking dependent tasks.
         can_unblock_sr = True
         if prof.mode == "self_repair" and deploy_cfg.enabled:
@@ -1133,31 +1219,11 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 dep_pid = str(dep.get("project_id") or "")
                 dep_prof = profiles_by_id.get(dep_pid)
-                dep_adapter = unique_trackers.get(dep_prof.tracker.board_id) if dep_prof is not None else None
-                if dep_prof is None or dep_adapter is None:
+                if dep_prof is None:
                     continue
                 blocked_key = str(dep["blocked_key"])
-                safe_post_comment(
-                    store,
-                    dep_adapter,
-                    project_id=dep_pid,
-                    board_id=dep_prof.tracker.board_id,
-                    task_key=blocked_key,
-                    body=f"Задача самопочинки {task_key} смерджена ({actor}); возвращаю {blocked_key} в «{dep_prof.tracker.todo}» для повторного запуска.",
-                    idempotency_key=f"autofixer-sr-merge-comment-{dep['dep_id']}",
-                )
-                moved_todo = safe_transition(
-                    store,
-                    dep_adapter,
-                    project_id=dep_pid,
-                    board_id=dep_prof.tracker.board_id,
-                    task=None,
-                    task_key=blocked_key,
-                    target_column=dep_prof.tracker.todo,
-                    idempotency_key=f"autofixer-sr-merge-move-{dep['dep_id']}",
-                )
-                if moved_todo and hasattr(store, "sync_task_board_state"):
-                    store.sync_task_board_state(dep_pid, blocked_key, board_status=dep_prof.tracker.todo)
+                dep_bid = str(dep.get("board_id") or dep_prof.tracker.board_id)
+                store.set_internal_task_stage(dep_bid, blocked_key, "ready", project_id=dep_pid)
                 store.mark_dependency_unblocked(str(dep["dep_id"]))
                 unblocked.append(blocked_key)
         out: dict[str, Any] = {"commented": commented, "unblocked": unblocked}
@@ -1170,10 +1236,27 @@ def main(argv: list[str] | None = None) -> int:
         prof = {p.id: p for p in profiles}.get(project_id)
         if prof is None:
             return {"synced": False, "reason": f"unknown project {project_id}"}
-        adapter = unique_trackers.get(prof.tracker.board_id)
+        it_row = store.find_internal_task_by_key(task_key, project_id=project_id)
+        bid = str(it_row["board_id"]) if it_row else prof.tracker.board_id
+        adapter = unique_trackers.get(bid) or unique_trackers.get(prof.tracker.board_id)
         if adapter is None:
             return {"synced": False, "reason": "tracker not available"}
         task_obj = adapter.get_task(task_key)
+        store.sync_external_task(
+            bid,
+            task_key,
+            project_id=project_id,
+            title=task_obj.title,
+            ticket_url=task_obj.url,
+            task_type=task_obj.task_type,
+            labels=task_obj.labels,
+            sprint_id=task_obj.sprint_id,
+            team=task_obj.team,
+            assignee=task_obj.assignee,
+            board_status=task_obj.status,
+            external_version=task_obj.version,
+            created_at=task_obj.created_at,
+        )
         store.sync_task_board_state(
             project_id,
             task_key,
@@ -1185,43 +1268,16 @@ def main(argv: list[str] | None = None) -> int:
         return {"synced": True, "board_status": task_obj.status, "task_title": task_obj.title}
 
     def task_comment_handler(project_id: str, task_key: str, text: str, requeue: bool) -> dict[str, Any]:
+        del text
         prof = {p.id: p for p in profiles}.get(project_id)
         if prof is None:
             return {"commented": False, "requeued": False, "reason": f"unknown project {project_id}"}
-        adapter = unique_trackers.get(prof.tracker.board_id)
-        if adapter is None:
-            return {"commented": False, "requeued": False, "reason": "tracker not available"}
-        posted = safe_post_comment(
-            store,
-            adapter,
-            project_id=project_id,
-            board_id=prof.tracker.board_id,
-            task_key=task_key,
-            body=f"Дополнительная информация от оператора:\n{text}",
-            idempotency_key=f"op-note-{project_id}-{task_key}-{uuid4().hex[:8]}",
-        )
-        board_status = ""
-        requeued = False
-        moved = True
+        it_row = store.find_internal_task_by_key(task_key, project_id=project_id)
+        bid = str(it_row["board_id"]) if it_row else prof.tracker.board_id
         if requeue:
-            moved = safe_transition(
-                store,
-                adapter,
-                project_id=project_id,
-                board_id=prof.tracker.board_id,
-                task=None,
-                task_key=task_key,
-                target_column=prof.tracker.todo,
-                idempotency_key=f"op-requeue-{project_id}-{task_key}-{uuid4().hex[:8]}",
-            )
-            board_status = prof.tracker.todo
-            requeued = moved
-        return {
-            "commented": posted,
-            "requeued": requeued,
-            "queued": not posted or (requeue and not moved),
-            "board_status": board_status,
-        }
+            store.set_internal_task_stage(bid, task_key, "ready", project_id=project_id)
+            return {"commented": False, "requeued": True, "queued": False, "board_status": "В очереди"}
+        return {"commented": False, "requeued": False, "queued": False, "board_status": ""}
 
     def tracker_lookup(project_id: str) -> Any:
         prof = {p.id: p for p in profiles}.get(project_id)

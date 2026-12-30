@@ -332,7 +332,11 @@ class ControlService:
         return (st or "needs_attention"), "problem"
 
     def _board_stale_days(self, board_id: str) -> int:
-        matching = [p.backlog.stale_after_days for p in self.profiles.values() if p.tracker.board_id == board_id]
+        matching = [
+            p.backlog.stale_after_days
+            for p in self.profiles.values()
+            if any(t.board_id == board_id for t in p.all_trackers)
+        ]
         return min(matching) if matching else 14
 
     def _compute_board_queue_order(
@@ -723,23 +727,64 @@ class ControlService:
 
         board_primary_profile: dict[str, ProjectProfile] = {}
         for p in self.profiles.values():
-            board_primary_profile.setdefault(p.tracker.board_id, p)
+            for tcfg in p.all_trackers:
+                board_primary_profile.setdefault(tcfg.board_id, p)
         if project_id and project_id in self.profiles:
             sel_prof = self.profiles[project_id]
-            board_primary_profile[sel_prof.tracker.board_id] = sel_prof
+            for tcfg in sel_prof.all_trackers:
+                board_primary_profile[tcfg.board_id] = sel_prof
+
+        internal_by_bk: dict[tuple[str, str], dict[str, Any]] = {}
+        if hasattr(self.store, "list_internal_tasks"):
+            for it_row in self.store.list_internal_tasks():
+                internal_by_bk[(str(it_row["board_id"]), str(it_row["task_key"]))] = it_row
 
         unrun_items: list[tuple[str, dict[str, Any]]] = []
+        seen_unrun: set[tuple[str, str]] = set()
         for bq in self.store.list_board_queue_items():
             bid = str(bq["board_id"])
             tk = str(bq["task_key"])
-            if (bid, tk) in run_board_keys:
+            if (bid, tk) in run_board_keys or (bid, tk) in seen_unrun:
                 continue
-            owner = board_primary_profile.get(bid)
+            it_row = internal_by_bk.get((bid, tk))
+            bound_pid = str(it_row.get("project_id") or "") if it_row else ""
+            owner = self.profiles.get(bound_pid) if bound_pid else board_primary_profile.get(bid)
             if owner is None:
                 continue
             if project_id and owner.id != project_id:
                 continue
-            unrun_items.append((owner.id, bq))
+            seen_unrun.add((bid, tk))
+            merged_bq = dict(bq)
+            if it_row is not None:
+                merged_bq["_internal_stage"] = str(it_row.get("stage") or "")
+            unrun_items.append((owner.id, merged_bq))
+        for (bid, tk), it_row in internal_by_bk.items():
+            if (bid, tk) in run_board_keys or (bid, tk) in seen_unrun:
+                continue
+            bound_pid = str(it_row.get("project_id") or "")
+            owner = self.profiles.get(bound_pid) if bound_pid else board_primary_profile.get(bid)
+            if owner is None:
+                continue
+            if project_id and owner.id != project_id:
+                continue
+            seen_unrun.add((bid, tk))
+            unrun_items.append(
+                (
+                    owner.id,
+                    {
+                        "board_id": bid,
+                        "task_key": tk,
+                        "title": str(it_row.get("title") or ""),
+                        "status": str(it_row.get("board_status") or ""),
+                        "ticket_url": str(it_row.get("ticket_url") or ""),
+                        "task_type": str(it_row.get("task_type") or ""),
+                        "sprint_id": str(it_row.get("sprint_id") or ""),
+                        "created_at": str(it_row.get("created_at") or ""),
+                        "synced_at": str(it_row.get("synced_at") or it_row.get("updated_at") or ""),
+                        "_internal_stage": str(it_row.get("stage") or ""),
+                    },
+                )
+            )
 
         items: list[dict[str, Any]] = []
         extra_queued_by_board: dict[str, list[str]] = {}
@@ -790,6 +835,13 @@ class ControlService:
                 held=is_held,
                 waiting_blockers=[b["label"] for b in blockers],
             )
+            it_row = internal_by_bk.get((bid, tk))
+            if it_row is not None and not is_held and not blockers and matched_ap is None:
+                ist = str(it_row.get("stage") or "")
+                if ist == "ready" and group != "active":
+                    eff_status, group = "ready", "queued"
+                elif ist == "done":
+                    eff_status, group = ("done" if st in ("merged", "done", "already_done", "obsolete") else "closed_externally"), "done"
             if eff_status in ("queued", "ready", "pr_conflict", "fixing") and bid:
                 extra_queued_by_board.setdefault(bid, []).append(tk)
             dlg_tok, dlg_cost = dlg_usage.get((pid, tk), (0, 0.0))
@@ -857,15 +909,26 @@ class ControlService:
             ctrl = all_controls.get((bid, tk)) or {}
             is_held = bool(ctrl.get("held"))
             bs_low = board_status.strip().lower()
+            ist = str(bq.get("_internal_stage") or "")
             if is_held:
-                eff_status = "held"
-            elif bs_low == "в очереди":
-                eff_status = "ready"
-            elif bs_low == "отложено":
-                eff_status = "deferred"
+                eff_status, u_group = "held", "queued"
+            elif ist == "ready" or bs_low == "в очереди":
+                eff_status, u_group = "ready", "queued"
+            elif ist == "deferred" or bs_low == "отложено":
+                eff_status, u_group = "deferred", "queued"
+            elif ist == "done":
+                eff_status, u_group = "done", "done"
+            elif ist == "needs_attention":
+                eff_status, u_group = "needs_attention", "problem"
+            elif ist in ("in_progress", "in_review", "fixing"):
+                eff_status, u_group = ist, "active"
+            elif ist == "ready_to_merge":
+                eff_status, u_group = "ready_to_merge", "attention"
             else:
-                eff_status = "queued"
-            simple_st = canonical_task_status(eff_status, board_status=board_status)
+                eff_status, u_group = "queued", "queued"
+            simple_st = ist if (ist in ("unlabeled", "deferred", "ready", "in_progress", "in_review", "fixing", "ready_to_merge", "done", "needs_attention") and not is_held) else canonical_task_status(eff_status, board_status=board_status)
+            if eff_status in ("queued", "ready") and bid:
+                extra_queued_by_board.setdefault(bid, []).append(tk)
             dlg_tok, dlg_cost = dlg_usage.get((owner_pid, tk), (0, 0.0))
             owner_prof = self.profiles.get(owner_pid)
             owner_tracker_type = owner_prof.tracker.type if owner_prof is not None else ""
@@ -888,7 +951,7 @@ class ControlService:
                     "board_status": board_status,
                     "board_synced_at": str(bq.get("synced_at") or ""),
                     "sprint_id": str(bq.get("sprint_id") or ""),
-                    "status_group": "queued",
+                    "status_group": u_group,
                     "blocked_by": [],
                     "current_stage": "",
                     "current_stage_state": "",
@@ -1092,12 +1155,30 @@ class ControlService:
         if not runs:
             bid = prof.tracker.board_id if prof is not None else ""
             bq = self.store.get_board_queue_item(bid, task_key) if bid else None
-            if bq is None:
+            it_row = (
+                self.store.find_internal_task_by_key(task_key, project_id=project_id)
+                if hasattr(self.store, "find_internal_task_by_key")
+                else None
+            )
+            if bq is None and it_row is None:
                 raise NotFoundError(f"task not found: {project_id}/{task_key}")
+            if bq is None and it_row is not None:
+                bid = str(it_row["board_id"])
+                bq = {
+                    "board_id": bid,
+                    "task_key": task_key,
+                    "title": str(it_row.get("title") or ""),
+                    "status": str(it_row.get("board_status") or ""),
+                    "ticket_url": str(it_row.get("ticket_url") or ""),
+                    "task_type": str(it_row.get("task_type") or ""),
+                    "synced_at": str(it_row.get("synced_at") or it_row.get("updated_at") or ""),
+                }
             b_ctrls = self.store.get_queue_controls_for_board(bid)
             ctrl = b_ctrls.get(task_key) or {}
             is_held = bool(ctrl.get("held"))
-            _, pos_map = self._compute_board_queue_order(bid, b_ctrls)
+            _, pos_map = self._compute_board_queue_order(bid, b_ctrls, extra_queued_keys=[task_key])
+            ist = str(it_row.get("stage") or "") if it_row is not None else ""
+            eff_st = "held" if is_held else (ist if ist in ("ready", "deferred", "done", "needs_attention", "in_progress", "in_review", "fixing", "ready_to_merge") else ("ready" if str(bq.get("status") or "").strip().lower() == "в очереди" else "queued"))
             return {
                 "task": {
                     "project_id": project_id,
@@ -1110,10 +1191,10 @@ class ControlService:
                     "task_version": 0,
                     "work_type": str(bq.get("task_type") or "").lower(),
                     "complexity": "",
-                    "status": "queued",
+                    "status": eff_st,
                     "last_run_status": "",
-                    "effective_status": "held" if is_held else ("ready" if str(bq.get("status") or "").strip().lower() == "в очереди" else "queued"),
-                    "simple_status": canonical_task_status("held" if is_held else "queued", board_status=str(bq.get("status") or "")),
+                    "effective_status": eff_st,
+                    "simple_status": ist if (ist and not is_held) else canonical_task_status(eff_st, board_status=str(bq.get("status") or "")),
                     "board_status": str(bq.get("status") or ""),
                     "board_synced_at": str(bq.get("synced_at") or ""),
                     "status_group": "queued",
@@ -1363,31 +1444,10 @@ class ControlService:
                         is_backlog=bool(ap_run.get("is_backlog")),
                     )
 
-            adapter = self.tracker_lookup(project_id) if self.tracker_lookup is not None else None
-            moved = False
+            if hasattr(self.store, "set_internal_task_stage"):
+                self.store.set_internal_task_stage(bid, task_key, "ready", project_id=project_id)
+            moved = True
             queued_outbox = False
-            if adapter is not None:
-                op_tag = (idempotency_key or uuid4().hex[:10]).strip()
-                safe_post_comment(
-                    self.store,
-                    adapter,
-                    project_id=project_id,
-                    board_id=bid,
-                    task_key=task_key,
-                    body=f"Оператор ({auth.actor}) вручную разблокировал задачу и вернул в «{prof.tracker.todo}».",
-                    idempotency_key=f"op-unblock-comment-{project_id}-{task_key}-{op_tag}",
-                )
-                moved = safe_transition(
-                    self.store,
-                    adapter,
-                    project_id=project_id,
-                    board_id=bid,
-                    task=None,
-                    task_key=task_key,
-                    target_column=prof.tracker.todo,
-                    idempotency_key=f"op-unblock-move-{project_id}-{task_key}-{op_tag}",
-                )
-                queued_outbox = not moved
             self.store.sync_task_board_state(project_id, task_key, board_status=prof.tracker.todo)
             self.journal.emit(
                 str(uuid4()),
@@ -1792,10 +1852,15 @@ class ControlService:
                             quarantine_released = rs.release_quarantine(task_key)
                         except ValueError:
                             quarantine_released = False
+                    if hasattr(self.store, "set_internal_task_stage"):
+                        t_bid = str(detail["task"].get("board_id") or "")
+                        if t_bid:
+                            self.store.set_internal_task_stage(t_bid, task_key, "ready", project_id=project_id)
+                            requeued = True
                 if self.task_comment_handler is not None:
                     tracker_result = self.task_comment_handler(project_id, task_key, clean_text, requeue)
                     synced = bool(tracker_result.get("commented"))
-                    requeued = bool(tracker_result.get("requeued"))
+                    requeued = requeued or bool(tracker_result.get("requeued"))
                     if requeued and tracker_result.get("board_status"):
                         self.store.sync_task_board_state(
                             project_id, task_key, board_status=str(tracker_result["board_status"])
