@@ -397,6 +397,15 @@ edit_paths = ["src/**"]
 
                 _apply_outcome_to_board(
                     mem, prof_multi, t_ext,
+                    WorkflowOutcome(run_id="r2b", status="budget_exhausted", summary="Daily limit", final_task=t_ext),
+                    store=store,
+                )
+                self.assertEqual(mem.get_task("THP-90").status, "TO DO")
+                self.assertEqual(mem.get_task("THP-90").comments, ())
+                self.assertEqual(store.get_internal_task("b-vibe", "THP-90")["stage"], "ready")
+
+                _apply_outcome_to_board(
+                    mem, prof_multi, t_ext,
                     WorkflowOutcome(run_id="r2", status="failed", summary="Boom", final_task=t_ext),
                     store=store,
                 )

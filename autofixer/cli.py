@@ -271,6 +271,8 @@ def _apply_outcome_to_board(
 
     if outcome.status in ("deferred", "feature"):
         stage = "deferred"
+    elif outcome.status == "budget_exhausted":
+        stage = "ready"
     elif outcome.status in ("already_done", "obsolete", "merged", "done"):
         stage = "done"
     elif outcome.status == "awaiting_approval" or outcome.success:
@@ -685,7 +687,10 @@ def _run_poll_cycle(
     )
     for bid, tasks in ordered_boards:
         board_profiles = by_board[bid]
-        if not tasks or all(budgets.is_paused(p.id) for p in board_profiles):
+        if not tasks or all(
+            budgets.is_paused(p.id) or not budgets.has_daily_headroom(p.id, p.budgets)
+            for p in board_profiles
+        ):
             continue
         adapter = poller.adapters[bid]
         stale_days = min(p.backlog.stale_after_days for p in board_profiles)
@@ -733,7 +738,7 @@ def _run_poll_cycle(
                     work_type = decision.work_type
                     complexity = decision.complexity
 
-            if budgets.is_paused(profile.id):
+            if budgets.is_paused(profile.id) or not budgets.has_daily_headroom(profile.id, profile.budgets):
                 continue
             if candidate.task_type in profile.backlog.skip_task_types:
                 continue
