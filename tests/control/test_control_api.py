@@ -2567,7 +2567,7 @@ class TestControlApi(unittest.TestCase):
                 project_id="p-deliv", run_id="r-m2", task_key="DLV-2",
             )
 
-            # 3) Merged then failed prod check + auto_revert PR
+            # 3) Merged then failed prod check with nested revert info (as emitted by SupervisorEngine)
             store.upsert_run(
                 run_id="r-m3", project_id="p-deliv", board_id="b-deliv", task_key="DLV-3",
                 task_version=1, work_type="bug", status="merged",
@@ -2575,12 +2575,12 @@ class TestControlApi(unittest.TestCase):
             )
             journal.emit(
                 str(uuid4()), "post_merge_check", "rejected",
-                {"ok": False, "window_min": 5, "summary": "PHP Fatal error"},
-                project_id="p-deliv", run_id="r-m3", task_key="DLV-3",
-            )
-            journal.emit(
-                str(uuid4()), "auto_revert", "confirmed",
-                {"revert_pr_urls": {"r": "https://example/pr/99"}},
+                {
+                    "ok": False,
+                    "window_min": 5,
+                    "summary": "PHP Fatal error",
+                    "revert": {"ok": True, "pr_urls": {"r": "https://example/pr/99"}},
+                },
                 project_id="p-deliv", run_id="r-m3", task_key="DLV-3",
             )
 

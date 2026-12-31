@@ -466,6 +466,13 @@ def build_delivery_status(
                 post_checks_by_win[win] = entry
             else:
                 post_checks_unkeyed.append(entry)
+            nested_rev = det.get("revert")
+            if isinstance(nested_rev, dict):
+                raw_nested_urls = nested_rev.get("pr_urls")
+                if isinstance(raw_nested_urls, dict):
+                    for alias, url in raw_nested_urls.items():
+                        if url:
+                            revert_pr_urls[str(alias)] = str(url)
         elif st == "auto_revert":
             raw_rev = det.get("revert_pr_urls")
             if isinstance(raw_rev, dict):
