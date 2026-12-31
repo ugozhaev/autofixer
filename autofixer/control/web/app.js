@@ -707,6 +707,30 @@
     }
   }
 
+  function workTypeBadge(task) {
+    const label = String(task?.work_type_label || "").trim();
+    if (!label) return null;
+    const raw = String(task?.work_type || task?.task_type || "").trim().toLowerCase();
+    const cls =
+      raw === "bug"
+        ? "pill pill-type-bug"
+        : raw === "feature"
+          ? "pill pill-type-feature"
+          : "pill pill-type-other";
+    return { label, cls };
+  }
+
+  function formatPreviewWithReason(task, rawPreview) {
+    const reason = String(task?.status_reason || "").trim();
+    const body = String(rawPreview || "").trim();
+    if (!reason) return body;
+    if (!body || body === "В работе") return reason;
+    const normReason = reason.toLowerCase();
+    const normBody = body.toLowerCase();
+    if (normBody.startsWith(normReason) || normBody.includes(normReason)) return body;
+    return `${reason} · ${body}`;
+  }
+
   function renderTaskList() {
     const pane = $("taskListPane");
     pane.innerHTML = "";
@@ -741,9 +765,10 @@
         lastLabel && lastLabel !== curLabel
           ? `посл.: ${lastLabel}`
           : "";
-      const meta = [task.project_id, task.work_type, attemptsStr, boardNote, lastNote, formatRelTime(task.updated_at)]
+      const meta = [task.project_id, attemptsStr, boardNote, lastNote, formatRelTime(task.updated_at)]
         .filter(Boolean)
         .join(" · ");
+      const wtBadge = workTypeBadge(task);
       const qPos = task.queue_position;
       const qPrio = Number(task.queue_priority || 0);
       const prioArrow = qPrio > 0 ? "▲" : qPrio < 0 ? "▼" : "";
@@ -757,13 +782,14 @@
         eff === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length
           ? `Ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`
           : "";
-      const preview = task.pending_approval
+      const rawPreview = task.pending_approval
         ? `${task.pending_approval.human_summary || ""}`
         : isHeld && task.hold_reason
           ? `Не брать: ${task.hold_reason}`
           : blockedHint
             ? `${blockedHint}${task.human_summary ? ` · ${stripPrBlock(task.human_summary)}` : ""}`
             : stripPrBlock(task.human_summary || "");
+      const preview = formatPreviewWithReason(task, rawPreview);
 
       const queueBtn = (label, tip, payload, extraClass = "btn-secondary") =>
         h(
@@ -813,6 +839,7 @@
                 )
               : null,
             h("span", { class: "card-key" }, task.task_key),
+            wtBadge ? h("span", { class: wtBadge.cls }, wtBadge.label) : null,
             h("span", { class: isHeld ? "pill pill-held" : groupPillClass(task.status_group) }, statusBadgeText(task)),
             h("span", { class: "card-spacer" }),
             task.messages_count > 0 ? h("span", { class: "pill" }, `💬 ${task.messages_count}`) : null,
@@ -978,11 +1005,16 @@
             ? h("span", { class: "pill pill-queue" + (qPrio > 0 ? " pill-attention" : "") }, `#${qPos}`)
             : null,
           h("strong", {}, task.task_key),
+          (() => {
+            const wt = workTypeBadge(task);
+            return wt ? h("span", { class: wt.cls }, wt.label) : null;
+          })(),
           h("span", { class: isHeld ? "pill pill-held" : groupPillClass(task.status_group) }, statusBadgeText(task)),
           h("span", { class: "card-spacer" }),
           h("span", { class: "card-cost" }, task.project_id)
         ),
         task.task_title ? h("div", { class: "detail-title" }, task.task_title) : null,
+        task.status_reason ? h("div", { class: "status-reason-line" }, `Причина: ${task.status_reason}`) : null,
         blockers.length
           ? h(
               "div",

@@ -982,6 +982,43 @@ class WorkflowEngine:
                                     )
                                     _save_task_ctx(bases=ws.bases)
                                     triage_meta = agent_meta.get("triage") if isinstance(agent_meta.get("triage"), dict) else {}
+                                    if agent_meta.get("action") == "already_done" and patch is None:
+                                        if not triage_applied and any(triage_meta.get(k) for k in ("title", "type", "labels", "priority", "summary")):
+                                            _apply_triage(triage_meta, defer=False, suffix=f"triage-{attempt}")
+                                            triage_applied = True
+                                        _sync_stage("done", f"already-done-{attempt}")
+                                        done_summary = str(agent_meta.get("summary") or "Уже реализовано в коде").strip()
+                                        self.store.upsert_run(
+                                            run_id=run_id,
+                                            project_id=profile.id,
+                                            board_id=task.board_id,
+                                            task_key=task.key,
+                                            task_version=task.version,
+                                            work_type=work_type,
+                                            complexity=complexity,
+                                            status="already_done",
+                                            task_title=task.title,
+                                            summary=done_summary,
+                                            tokens_used=total_tokens,
+                                            cost_usd=total_cost,
+                                            is_backlog=is_backlog,
+                                        )
+                                        self.journal.emit(
+                                            run_id, "triage", "confirmed",
+                                            {"model": model_used, "summary": done_summary, "action": "already_done"},
+                                            project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                        )
+                                        if hasattr(self.store, "delete_task_context"):
+                                            cleanup_task_workspace_dir(self.store.delete_task_context(profile.id, task.key))
+                                        return WorkflowOutcome(
+                                            run_id=run_id,
+                                            status="already_done",
+                                            summary=done_summary,
+                                            attempts=attempt,
+                                            tokens_used=total_tokens,
+                                            cost_usd=total_cost,
+                                            final_task=task,
+                                        )
                                     if not triage_applied and any(triage_meta.get(k) for k in ("title", "type", "labels", "priority", "summary")):
                                         is_defer = agent_meta.get("action") == "defer" and patch is None
                                         _apply_triage(triage_meta, defer=is_defer, suffix=f"triage-{attempt}")

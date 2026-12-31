@@ -238,6 +238,91 @@ def _compact_structured_summary(raw_summary: str) -> str:
     return f"{prefix}{joined}".strip()
 
 
+_WORK_TYPE_LABELS: dict[str, str] = {
+    "bug": "Баг",
+    "feature": "Фича",
+    "chore": "Задача",
+    "task": "Задача",
+    "research": "Исследование",
+    "needs_info": "Уточнение",
+    "manual": "Ручная",
+    "story": "История",
+    "epic": "Эпик",
+}
+
+
+def format_work_type_label(work_type: Any = "", task_type: Any = "") -> str:
+    """Return a concise Russian label for the task's work/ticket type (Баг / Фича / Задача / ...)."""
+    for raw in (work_type, task_type):
+        key = str(raw or "").strip().lower()
+        if not key:
+            continue
+        if key in _WORK_TYPE_LABELS:
+            return _WORK_TYPE_LABELS[key]
+    return ""
+
+
+def format_status_reason(
+    *,
+    simple_status: str = "",
+    effective_status: str = "",
+    last_run_status: str = "",
+    work_type: str = "",
+) -> str:
+    """Return a concise Russian reason explaining why a task is in done, deferred, or needs_attention."""
+    ss = (simple_status or "").strip().lower()
+    eff = (effective_status or "").strip().lower()
+    last = (last_run_status or "").strip().lower()
+    wt = (work_type or "").strip().lower()
+
+    if ss == "done" or eff in ("done", "merged", "already_done", "obsolete", "closed_externally", "skipped_type"):
+        if eff == "already_done" or last == "already_done":
+            return "Уже реализовано в коде"
+        if eff == "obsolete" or last == "obsolete":
+            return "Неактуально"
+        if eff == "merged" or last == "merged":
+            return "PR смерджен"
+        if eff == "closed_externally":
+            return "Закрыто на доске"
+        if eff == "skipped_type" or last == "skipped_type":
+            return "Пропущено по типу"
+        return "Завершено"
+
+    if ss == "deferred" or eff in ("deferred", "feature"):
+        if wt == "feature":
+            return "Отложено: фича"
+        return "Отложено после разбора"
+
+    if ss == "needs_attention" or eff in (
+        "needs_attention",
+        "failed",
+        "rejected",
+        "needs_info",
+        "needs_human",
+        "not_reproducible",
+        "budget_exhausted",
+        "blocked",
+    ):
+        for code in (eff, last):
+            if code == "budget_exhausted":
+                return "Исчерпан бюджет"
+            if code == "needs_info":
+                return "Недостаточно данных"
+            if code == "not_reproducible":
+                return "Не воспроизвелось"
+            if code == "rejected":
+                return "Отклонено"
+            if code == "blocked":
+                return "Ждёт блокер"
+            if code == "needs_human":
+                return "Нужен человек"
+            if code == "failed":
+                return "Ошибка выполнения"
+        return "Требует разбора"
+
+    return ""
+
+
 def format_run_summary(run: dict[str, Any]) -> str:
     """Render a run row into a clean, concise plain-language Russian summary."""
     status = str(run.get("status") or "")
@@ -249,6 +334,8 @@ def format_run_summary(run: dict[str, Any]) -> str:
 
     label = _STATUS_LABELS.get(status, status or "статус неизвестен")
     cleaned = format_short_error(raw_summary, max_chars=280) if "Traceback" in raw_summary else _clean_brief(raw_summary, max_chars=320)
+    if status == "already_done":
+        return f"Уже реализовано в коде. {cleaned}" if cleaned else "Уже реализовано в коде."
     if status in ("published", "ready_to_merge"):
         parts = [f"{label}: {branch}" if branch else label]
         if cleaned and not cleaned.startswith("Published "):

@@ -106,7 +106,13 @@ def parse_ticket_triage(raw_text: str) -> dict[str, Any]:
                         if norm in ("Lowest", "Low", "Medium", "High", "Highest"):
                             out[key] = norm
                     elif key == "action":
-                        out[key] = "defer" if val.lower().startswith(("defer", "feature", "skip", "отлож")) else "fix"
+                        low_act = val.lower().replace("-", "_").replace(" ", "_")
+                        if low_act.startswith(("already_done", "already", "done", "implemented", "уже_реализ", "уже_сделан", "реализован")):
+                            out[key] = "already_done"
+                        elif low_act.startswith(("defer", "feature", "skip", "отлож")):
+                            out[key] = "defer"
+                        else:
+                            out[key] = "fix"
                     else:
                         out[key] = val
                 matched = True
@@ -267,10 +273,19 @@ def _format_edit_prompt(
             "TICKET_TYPE: Bug|Feature|Task\n"
             "TICKET_LABELS: <comma-separated labels or none>\n"
             "TICKET_PRIORITY: Low|Medium|High|Highest\n"
-            "TICKET_ACTION: fix|defer\n"
-            "TICKET_SUMMARY: <1-2 short sentences (under 250 chars) in plain words (original text will be preserved automatically)>\n"
-            f"Rule: If this is a bug, regression, crash, or small fix -> set TICKET_ACTION: fix and implement the fix directly in /workspace right now. "
-            f"If this is a new product feature (TICKET_TYPE: Feature) -> set TICKET_ACTION: defer and leave /workspace untouched.{lbl_hint}"
+            "TICKET_ACTION: fix|defer|already_done\n"
+            "TICKET_SUMMARY: <1-2 short sentences (under 250 chars) in plain words>\n"
+            "Rules:\n"
+            "- If this is a real bug/regression/crash or small code fix that is NOT yet fixed -> set TICKET_ACTION: fix and implement it in /workspace right now.\n"
+            "- If the requested fix or behavior is ALREADY implemented/present in the current codebase (no code changes needed) -> set TICKET_ACTION: already_done, leave /workspace untouched, and briefly state where it is already handled.\n"
+            f"- If this is a new product feature (TICKET_TYPE: Feature) or support/policy question requiring no code edit -> set TICKET_ACTION: defer and leave /workspace untouched.{lbl_hint}"
+        )
+    else:
+        lines.append(
+            "ALREADY-DONE CHECK: If after inspecting the real code in /workspace you confirm the requested fix/feature is ALREADY implemented and no code edits are needed, "
+            "leave /workspace untouched and start your reply with:\n"
+            "TICKET_ACTION: already_done\n"
+            "TICKET_SUMMARY: <1 short sentence stating where it is already implemented>"
         )
     lines.append(
         language_instruction(profile.autonomy.report_language)
@@ -507,6 +522,26 @@ class StageController:
             triage = parse_ticket_triage(raw_text)
             body_text = str(triage.get("_body") or "").strip() or raw_text
             conv_id = str(res.metadata.get("conversation_id") or (resume_conversation_id if used_resume else "") or "").strip()
+
+            if triage.get("action") == "already_done":
+                try:
+                    patch_check = collect_patch_from_dir(profile, baseline, work_dir)
+                except ValueError:
+                    patch_check = None
+                if patch_check is None:
+                    return (
+                        None,
+                        res.total_tokens,
+                        cost,
+                        tier.model,
+                        {
+                            "action": "already_done",
+                            "triage": triage,
+                            "summary": str(triage.get("summary") or body_text or "Уже реализовано в коде").strip(),
+                            "resumed": used_resume,
+                            **({"conversation_id": conv_id} if conv_id else {}),
+                        },
+                    )
 
             if allow_defer and triage.get("action") == "defer":
                 try:

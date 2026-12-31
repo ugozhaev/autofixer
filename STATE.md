@@ -1,4 +1,4 @@
-# Autofixer · 30 декабря 2026
+# Autofixer · 31 декабря 2026
 
 ## Назначение
 
@@ -10,7 +10,10 @@
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `137/137 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Docker suite (`bash check.sh all`):** `140/140 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Разметка типов, причины статусов и детекция `already_done` (`core/summary.py`, `workflows/stages.py`, `workflows/engine.py`, `control/service.py`, `control/web/`, `clients/herdr-mod/main.js`):**
+  - В single-pass триаж добавлено действие `TICKET_ACTION: already_done`: если задача уже реализована в коде, воркер переводит её в `done` (`runs.status = "already_done"`) без правок и без ложного откладывания.
+  - В API (`/api/v1/tasks`, `/api/v1/tasks/{project}/{key}`), Web UI и панель Herdr добавлены бейджи типа (`Баг`/`Фича`/`Задача`…) и короткие причины для статусов `Готово`, `Отложено` и `Требует внимания` (`Уже реализовано в коде`, `PR смерджен`, `Закрыто на доске`, `Отложено: фича`, `Ошибка выполнения` и т.д.).
 - **Единая внутренняя очередь и 9 статусов внутри Autofixer (`observability/store.py`, `cli.py`, `control/service.py`, `workflows/engine.py`, `workflows/supervisor.py`):**
   - Таблица `internal_tasks` (ключ `(board_id, task_key)`) — единственный источник очереди для воркера, панели и Telegram; по умолчанию задачи сортируются «новые сначала» (`created_at` desc) поверх ручного приоритета и зависимостей.
   - Повторный опрос внешней доски не сбрасывает `deferred` / `needs_attention` / `ready_to_merge` и не перезапускает разобранные задачи до явного возврата оператором (`ready`); внешнее закрытие (`DONE`/`closed`) автоматически переводит задачу в `done`.

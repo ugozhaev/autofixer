@@ -2353,6 +2353,84 @@ class TestControlApi(unittest.TestCase):
             self.assertIsNone(d2["pending_approval"])
             store.close()
 
+    def test_task_feed_and_detail_expose_work_type_label_and_status_reason(self):
+        from autofixer.control.service import AuthContext
+        from autofixer.core.models import ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            prof = ProjectProfile(
+                id="p-meta",
+                repos={"app": RepoConfig(alias="app", path=root / "missing")},
+                tracker=TrackerConfig(board_id="b-meta", type="memory"),
+            )
+            store.upsert_run(
+                run_id="r-ad",
+                project_id="p-meta",
+                board_id="b-meta",
+                task_key="PM-1",
+                task_version=1,
+                work_type="bug",
+                status="already_done",
+                summary="Флаг уже есть в коде.",
+            )
+            store.set_internal_task_stage(
+                "b-meta",
+                "PM-1",
+                "done",
+                project_id="p-meta",
+                work_type="bug",
+                title="Старая задача",
+            )
+            store.upsert_run(
+                run_id="r-def",
+                project_id="p-meta",
+                board_id="b-meta",
+                task_key="PM-2",
+                task_version=1,
+                work_type="feature",
+                status="deferred",
+                summary="Нужна новая кнопка.",
+            )
+            store.set_internal_task_stage(
+                "b-meta",
+                "PM-2",
+                "deferred",
+                project_id="p-meta",
+                work_type="feature",
+                title="Новая кнопка",
+            )
+            store.set_internal_task_stage(
+                "b-meta",
+                "PM-3",
+                "needs_attention",
+                project_id="p-meta",
+                work_type="chore",
+                title="Сломанная задача",
+            )
+
+            service = ControlService(store=store, journal=journal, budgets=budgets, profiles=[prof])
+            auth = AuthContext(actor="op", scope="read")
+            feed = {t["task_key"]: t for t in service.list_tasks(auth, limit=20)["tasks"]}
+
+            self.assertEqual(feed["PM-1"]["work_type_label"], "Баг")
+            self.assertEqual(feed["PM-1"]["status_reason"], "Уже реализовано в коде")
+            self.assertEqual(feed["PM-2"]["work_type_label"], "Фича")
+            self.assertEqual(feed["PM-2"]["status_reason"], "Отложено: фича")
+            self.assertEqual(feed["PM-3"]["work_type_label"], "Задача")
+            self.assertEqual(feed["PM-3"]["status_reason"], "Требует разбора")
+
+            det1 = service.get_task_detail(auth, "p-meta", "PM-1")["task"]
+            self.assertEqual(det1["work_type_label"], "Баг")
+            self.assertEqual(det1["status_reason"], "Уже реализовано в коде")
+            det3 = service.get_task_detail(auth, "p-meta", "PM-3")["task"]
+            self.assertEqual(det3["work_type_label"], "Задача")
+            self.assertEqual(det3["status_reason"], "Требует разбора")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

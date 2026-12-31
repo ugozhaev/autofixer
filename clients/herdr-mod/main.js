@@ -2679,7 +2679,11 @@ export default class AutofixerPanel extends View {
             lastLabel && lastLabel !== curLabel
               ? `посл.: ${lastLabel}`
               : "";
-          const metaLine = [task.project_id, task.work_type, attemptsStr, boardNote, lastNote, rel].filter(Boolean).join(" · ");
+          const wtRaw = String(task.work_type || "").trim().toLowerCase();
+          const wtFallback = { bug: "Баг", feature: "Фича", chore: "Задача", task: "Задача", research: "Исследование", needs_info: "Уточнение", manual: "Ручная" }[wtRaw] || "";
+          const wtLabel = String(task.work_type_label || wtFallback || "").trim();
+          const wtCol = wtRaw === "bug" ? t.working : wtRaw === "feature" ? (t.accent || t.working) : t.muted;
+          const metaLine = [task.project_id, attemptsStr, boardNote, lastNote, rel].filter(Boolean).join(" · ");
           const prCount = task.pr_urls ? Object.keys(task.pr_urls).length : 0;
           const msgCount = Number(task.messages_count || 0);
           const qPos = task.queue_position;
@@ -2702,7 +2706,11 @@ export default class AutofixerPanel extends View {
               : blockedHint
                 ? `${blockedHint}${task.human_summary ? ` · ${this.stripPrBlock(task.human_summary)}` : ""}`
                 : this.stripPrBlock(task.human_summary || "");
-          const preview = previewRaw.replace(/\s+/g, " ").trim();
+          const previewBase = previewRaw.replace(/\s+/g, " ").trim();
+          const reasonText = String(task.status_reason || "").trim();
+          const preview = reasonText
+            ? (!previewBase ? reasonText : (previewBase.toLowerCase().startsWith(reasonText.toLowerCase()) ? previewBase : `${reasonText} — ${previewBase}`))
+            : previewBase;
           const cardId = `af-task-${task.project_id}-${task.task_key}`;
 
           return v_flex()
@@ -2764,6 +2772,22 @@ export default class AutofixerPanel extends View {
                   );
                 })
                 .child(div().flex_none().text_size(12).font_semibold().text_color(isHeld ? t.muted : t.foreground).child(task.task_key))
+                .when(Boolean(wtLabel), (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .px(4)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(9.5)
+                      .font_semibold()
+                      .text_color(wtCol)
+                      .child(wtLabel)
+                  )
+                )
                 .child(
                   div()
                     .min_w(0)
@@ -3104,6 +3128,11 @@ export default class AutofixerPanel extends View {
             : qPrio
               ? `Приоритет ${qPrio > 0 ? "+" : ""}${qPrio}`
               : "Обычный порядок";
+        const detWtRaw = String(task.work_type || "").trim().toLowerCase();
+        const detWtFallback = { bug: "Баг", feature: "Фича", chore: "Задача", task: "Задача", research: "Исследование", needs_info: "Уточнение", manual: "Ручная" }[detWtRaw] || "";
+        const detWtLabel = String(task.work_type_label || detWtFallback || "").trim();
+        const detWtCol = detWtRaw === "bug" ? t.working : detWtRaw === "feature" ? (t.accent || t.working) : t.muted;
+        const detReason = String(task.status_reason || "").trim();
         return el
           .child(
             v_flex()
@@ -3139,6 +3168,22 @@ export default class AutofixerPanel extends View {
                     )
                   )
                   .child(div().flex_none().text_size(12.5).font_semibold().child(task.task_key))
+                  .when(Boolean(detWtLabel), (b) =>
+                    b.child(
+                      div()
+                        .flex_none()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(10)
+                        .font_semibold()
+                        .text_color(detWtCol)
+                        .child(detWtLabel)
+                    )
+                  )
                   .child(
                     div()
                       .flex_none()
@@ -3164,6 +3209,23 @@ export default class AutofixerPanel extends View {
                     .font_medium()
                     .text_color(t.foreground)
                     .child(task.task_title)
+                )
+              )
+              .when(Boolean(detReason), (b) =>
+                b.child(
+                  div()
+                    .w_full()
+                    .min_w(0)
+                    .px(6)
+                    .py(3)
+                    .rounded(4)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .whitespace_normal()
+                    .text_size(10.5)
+                    .text_color(t.foreground)
+                    .child(`Причина: ${detReason}`)
                 )
               )
               .when(Array.isArray(task.blocked_by) && task.blocked_by.length > 0, (b) =>

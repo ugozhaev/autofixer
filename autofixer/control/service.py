@@ -13,7 +13,12 @@ from ..core.budgets import BudgetManager, enforce_dependency_order, is_task_stal
 from ..core.models import BudgetPolicy, ProjectProfile, Task
 from ..core.receipts import ReceiptStore
 from ..core.security import contains_secrets, redact_text
-from ..core.summary import format_approval_summary, format_run_summary
+from ..core.summary import (
+    format_approval_summary,
+    format_run_summary,
+    format_status_reason,
+    format_work_type_label,
+)
 from ..llm.executor import AgenticContext, AuthorExecutor, ContainerLLMProvider, SessionPausedError
 from ..llm.providers import RejectedReply
 from ..observability.journal import EventJournal
@@ -757,6 +762,8 @@ class ControlService:
             merged_bq = dict(bq)
             if it_row is not None:
                 merged_bq["_internal_stage"] = str(it_row.get("stage") or "")
+                if it_row.get("work_type"):
+                    merged_bq["work_type"] = str(it_row.get("work_type") or "")
             unrun_items.append((owner.id, merged_bq))
         for (bid, tk), it_row in internal_by_bk.items():
             if (bid, tk) in run_board_keys or (bid, tk) in seen_unrun:
@@ -778,6 +785,7 @@ class ControlService:
                         "status": str(it_row.get("board_status") or ""),
                         "ticket_url": str(it_row.get("ticket_url") or ""),
                         "task_type": str(it_row.get("task_type") or ""),
+                        "work_type": str(it_row.get("work_type") or ""),
                         "sprint_id": str(it_row.get("sprint_id") or ""),
                         "created_at": str(it_row.get("created_at") or ""),
                         "synced_at": str(it_row.get("synced_at") or it_row.get("updated_at") or ""),
@@ -847,6 +855,13 @@ class ControlService:
             dlg_tok, dlg_cost = dlg_usage.get((pid, tk), (0, 0.0))
             prof_obj = self.profiles.get(pid)
             tracker_type = prof_obj.tracker.type if prof_obj is not None else ""
+            eff_wt = str(latest.get("work_type") or (it_row.get("work_type") if it_row else "") or "")
+            eff_tt = str(it_row.get("task_type") if it_row else "")
+            simple_st_val = canonical_task_status(
+                eff_status,
+                board_status=board_status,
+                has_pending_approval=matched_ap is not None,
+            )
             items.append(
                 {
                     "project_id": pid,
@@ -857,15 +872,18 @@ class ControlService:
                     "ticket_url": entry["ticket_url"],
                     "latest_run_id": run_id,
                     "task_version": int(latest.get("task_version") or 0),
-                    "work_type": str(latest.get("work_type") or ""),
+                    "work_type": eff_wt,
+                    "work_type_label": format_work_type_label(eff_wt, eff_tt),
                     "complexity": str(latest.get("complexity") or ""),
                     "status": st,
                     "last_run_status": st,
                     "effective_status": eff_status,
-                    "simple_status": canonical_task_status(
-                        eff_status,
-                        board_status=board_status,
-                        has_pending_approval=matched_ap is not None,
+                    "simple_status": simple_st_val,
+                    "status_reason": format_status_reason(
+                        simple_status=simple_st_val,
+                        effective_status=eff_status,
+                        last_run_status=st,
+                        work_type=eff_wt,
                     ),
                     "board_status": board_status,
                     "board_synced_at": str(latest.get("board_synced_at") or ""),
@@ -901,7 +919,7 @@ class ControlService:
             tk = str(bq["task_key"])
             title = str(bq.get("title") or "")
             board_status = str(bq.get("status") or "")
-            wtype = str(bq.get("task_type") or "").lower()
+            wtype = str(bq.get("work_type") or bq.get("task_type") or "").lower()
             if wt_norm and wtype != wt_norm:
                 continue
             if q_norm and q_norm not in f"{owner_pid} {tk} {title} {board_status}".lower():
@@ -943,11 +961,17 @@ class ControlService:
                     "latest_run_id": "",
                     "task_version": 0,
                     "work_type": wtype,
+                    "work_type_label": format_work_type_label(wtype, str(bq.get("task_type") or "")),
                     "complexity": "",
                     "status": eff_status,
                     "last_run_status": "",
                     "effective_status": eff_status,
                     "simple_status": simple_st,
+                    "status_reason": format_status_reason(
+                        simple_status=simple_st,
+                        effective_status=eff_status,
+                        work_type=wtype,
+                    ),
                     "board_status": board_status,
                     "board_synced_at": str(bq.get("synced_at") or ""),
                     "sprint_id": str(bq.get("sprint_id") or ""),
@@ -1171,6 +1195,7 @@ class ControlService:
                     "status": str(it_row.get("board_status") or ""),
                     "ticket_url": str(it_row.get("ticket_url") or ""),
                     "task_type": str(it_row.get("task_type") or ""),
+                    "work_type": str(it_row.get("work_type") or ""),
                     "synced_at": str(it_row.get("synced_at") or it_row.get("updated_at") or ""),
                 }
             b_ctrls = self.store.get_queue_controls_for_board(bid)
@@ -1179,6 +1204,9 @@ class ControlService:
             _, pos_map = self._compute_board_queue_order(bid, b_ctrls, extra_queued_keys=[task_key])
             ist = str(it_row.get("stage") or "") if it_row is not None else ""
             eff_st = "held" if is_held else (ist if ist in ("ready", "deferred", "done", "needs_attention", "in_progress", "in_review", "fixing", "ready_to_merge") else ("ready" if str(bq.get("status") or "").strip().lower() == "в очереди" else "queued"))
+            eff_wt = str((it_row.get("work_type") if it_row else "") or bq.get("work_type") or bq.get("task_type") or "").lower()
+            eff_tt = str((it_row.get("task_type") if it_row else "") or bq.get("task_type") or "")
+            simple_st_u = ist if (ist and not is_held) else canonical_task_status(eff_st, board_status=str(bq.get("status") or ""))
             return {
                 "task": {
                     "project_id": project_id,
@@ -1189,12 +1217,18 @@ class ControlService:
                     "ticket_url": str(bq.get("ticket_url") or ""),
                     "latest_run_id": "",
                     "task_version": 0,
-                    "work_type": str(bq.get("task_type") or "").lower(),
+                    "work_type": eff_wt,
+                    "work_type_label": format_work_type_label(eff_wt, eff_tt),
                     "complexity": "",
                     "status": eff_st,
                     "last_run_status": "",
                     "effective_status": eff_st,
-                    "simple_status": ist if (ist and not is_held) else canonical_task_status(eff_st, board_status=str(bq.get("status") or "")),
+                    "simple_status": simple_st_u,
+                    "status_reason": format_status_reason(
+                        simple_status=simple_st_u,
+                        effective_status=eff_st,
+                        work_type=eff_wt,
+                    ),
                     "board_status": str(bq.get("status") or ""),
                     "board_synced_at": str(bq.get("synced_at") or ""),
                     "status_group": "queued",
@@ -1313,6 +1347,12 @@ class ControlService:
             _, pos_map = self._compute_board_queue_order(bid, b_ctrls, extra_queued_keys=[task_key])
             q_pos = pos_map.get(task_key)
 
+        det_wt = str(latest.get("work_type") or "")
+        det_simple = canonical_task_status(
+            eff_status,
+            board_status=board_status,
+            has_pending_approval=bool(pending_ap),
+        )
         return {
             "task": {
                 "project_id": project_id,
@@ -1323,15 +1363,18 @@ class ControlService:
                 "ticket_url": ticket_url,
                 "latest_run_id": str(latest["run_id"]),
                 "task_version": int(latest.get("task_version") or 0),
-                "work_type": str(latest.get("work_type") or ""),
+                "work_type": det_wt,
+                "work_type_label": format_work_type_label(det_wt),
                 "complexity": str(latest.get("complexity") or ""),
                 "status": str(latest.get("status") or ""),
                 "last_run_status": str(latest.get("status") or ""),
                 "effective_status": eff_status,
-                "simple_status": canonical_task_status(
-                    eff_status,
-                    board_status=board_status,
-                    has_pending_approval=bool(pending_ap),
+                "simple_status": det_simple,
+                "status_reason": format_status_reason(
+                    simple_status=det_simple,
+                    effective_status=eff_status,
+                    last_run_status=str(latest.get("status") or ""),
+                    work_type=det_wt,
                 ),
                 "board_status": board_status,
                 "board_synced_at": str(latest.get("board_synced_at") or ""),

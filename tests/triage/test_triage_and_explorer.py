@@ -171,6 +171,51 @@ class TestTriageAndFormalizer(unittest.TestCase):
             )
             self.assertTrue(dec_amb.ambiguous)
 
+    def test_triage_already_done_and_summary_labels(self):
+        from autofixer.core.summary import format_status_reason, format_work_type_label
+
+        p1 = parse_ticket_triage(
+            "TICKET_TITLE: Флаг уже есть\n"
+            "TICKET_TYPE: Bug\n"
+            "TICKET_ACTION: already_done\n"
+            "TICKET_SUMMARY: В коде уже реализована обработка этого флага.\n"
+        )
+        self.assertEqual(p1["action"], "already_done")
+        self.assertEqual(p1["type"], "Bug")
+
+        p2 = parse_ticket_triage("TICKET_ACTION: уже реализовано\nTICKET_SUMMARY: Уже есть в main.")
+        self.assertEqual(p2["action"], "already_done")
+
+        self.assertEqual(format_work_type_label("bug"), "Баг")
+        self.assertEqual(format_work_type_label("feature"), "Фича")
+        self.assertEqual(format_work_type_label("", "Task"), "Задача")
+        self.assertEqual(format_work_type_label("unknown", ""), "")
+
+        self.assertEqual(
+            format_status_reason(simple_status="done", effective_status="done", last_run_status="already_done"),
+            "Уже реализовано в коде",
+        )
+        self.assertEqual(
+            format_status_reason(simple_status="done", effective_status="merged", last_run_status="merged"),
+            "PR смерджен",
+        )
+        self.assertEqual(
+            format_status_reason(simple_status="done", effective_status="closed_externally"),
+            "Закрыто на доске",
+        )
+        self.assertEqual(
+            format_status_reason(simple_status="deferred", effective_status="deferred", work_type="feature"),
+            "Отложено: фича",
+        )
+        self.assertEqual(
+            format_status_reason(simple_status="needs_attention", effective_status="needs_info"),
+            "Недостаточно данных",
+        )
+        self.assertEqual(
+            format_status_reason(simple_status="needs_attention", effective_status="failed"),
+            "Ошибка выполнения",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -792,6 +792,80 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_already_done_triage_marks_done_without_editing_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            _init_repo(repo, {"src/mod.py": "FLAG_SUPPORTED = True\n"})
+            prof = ProjectProfile(
+                id="adproj",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={"app": RepoConfig(alias="app", path=repo, base="main")},
+                models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=2),
+            )
+            catalog = ModelCatalog(
+                tiers={"w1": TierSpec("w1", "fake", "m-w")},
+                network=NetworkConfig(),
+            )
+            seen_prompts: list[str] = []
+
+            class _AlreadyDoneRouter(ModelRouter):
+                def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                    seen_prompts.append(prompt)
+                    return (
+                        ProviderResult(
+                            reply={
+                                "text": (
+                                    "TICKET_TITLE: Поддержка флага\n"
+                                    "TICKET_TYPE: Bug\n"
+                                    "TICKET_ACTION: already_done\n"
+                                    "TICKET_SUMMARY: FLAG_SUPPORTED уже реализован в src/mod.py.\n"
+                                )
+                            },
+                            metadata={},
+                            input_tokens=40,
+                            output_tokens=15,
+                        ),
+                        0.01,
+                    )
+
+            store = StateStore(root / "state.db")
+            try:
+                store.set_internal_task_stage(
+                    "b1",
+                    "DONE-1",
+                    "in_progress",
+                    project_id="adproj",
+                    title="Поддержка флага",
+                )
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                engine = WorkflowEngine(
+                    router=_AlreadyDoneRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out = engine.execute(
+                    prof,
+                    Task(board_id="b1", key="DONE-1", version=1, title="Поддержка флага", description="Нужно добавить FLAG_SUPPORTED", status="TO DO"),
+                    work_type="bug",
+                )
+                self.assertEqual(out.status, "already_done")
+                self.assertEqual(out.branch, "")
+                self.assertEqual(out.commits, {})
+                self.assertIn("already_done", seen_prompts[0])
+                run_row = store.get_run(out.run_id)
+                assert run_row is not None
+                self.assertEqual(run_row["status"], "already_done")
+                self.assertIn("FLAG_SUPPORTED", run_row["summary"])
+                itask = store.get_internal_task("b1", "DONE-1")
+                assert itask is not None
+                self.assertEqual(itask["stage"], "done")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
