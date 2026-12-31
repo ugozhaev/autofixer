@@ -162,7 +162,7 @@ class TestLeaseAndBudgets(unittest.TestCase):
 
             store = StateStore(db_path)
             try:
-                mgr = BudgetManager(store)
+                BudgetManager(store)
                 now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
                 old_t = Task(board_id="b", key="OLD-1", version=1, title="Old", description="D", status="TO DO", created_at="2026-10-01T00:00:00Z")
                 old_newer = Task(board_id="b", key="OLD-2", version=1, title="OldNewer", description="D", status="TO DO", created_at="2026-11-15T00:00:00Z")

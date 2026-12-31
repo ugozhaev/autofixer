@@ -12,7 +12,7 @@ import threading
 from typing import Any, Iterator
 
 from ..observability.store import StateStore
-from .models import BacklogPolicy, BudgetPolicy, Task
+from .models import BudgetPolicy, Task
 
 DEFAULT_MIN_FREE_DISK_MB = 1024
 DEFAULT_MIN_FREE_TMP_MB = 512

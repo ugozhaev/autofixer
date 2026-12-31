@@ -1,17 +1,22 @@
 services:
   autofixer-checks:
-    image: ${AUTOFIXER_IMAGE:-python:3.13-bookworm}
+    image: ${AUTOFIXER_IMAGE:-autofixer-checks:local}
+    build:
+      context: .
+      dockerfile: checks.Dockerfile
     entrypoint: []
     working_dir: /checks
     network_mode: none
     read_only: true
     tmpfs:
-      - /tmp:size=64m
+      - /tmp:size=128m
     volumes:
       - ..:/checks:ro
     environment:
       HUSKY: '0'
       HOME: /tmp
+      RUFF_CACHE_DIR: /tmp/ruff-cache
+      MYPY_CACHE_DIR: /tmp/mypy-cache
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONPATH: /checks
     command: ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v']

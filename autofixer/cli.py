@@ -26,7 +26,7 @@ from .core.runtime_deploy import (
     get_runtime_deploy_status,
     load_runtime_deploy_config,
 )
-from .core.security import contains_secrets, redact_text
+from .core.security import redact_text
 from .llm.executor import AuthorExecutor, ContainerLLMProvider
 from .llm.router import ModelCatalog, ModelRouter, TierSpec
 from .observability.journal import EventJournal
@@ -680,8 +680,8 @@ def _run_poll_cycle(
                 sessions_dir=state_dir / "sessions",
             )
 
-            def _check_resume_owned() -> bool:
-                return lease.owned(lease_key) if lease is not None else True
+            def _check_resume_owned(_lease: Any = lease, _key: str = lease_key) -> bool:
+                return _lease.owned(_key) if _lease is not None else True
 
             outcome = engine.resume_session(
                 s_prof,
@@ -828,7 +828,7 @@ def _run_poll_cycle(
                                 )
                             except Exception:
                                 pass
-                        store.resolve_dependency(dep["dep_id"])
+                        store.mark_dependency_unblocked(dep["dep_id"])
                         unblocked.append(str(dep["blocked_key"]))
                     return {"unblocked": unblocked, "actor": actor, "pr_count": len(pr_urls)}
 
@@ -844,8 +844,8 @@ def _run_poll_cycle(
                 )
                 lease_key = f"{bid}:{claimed.key}"
 
-                def _check_owned() -> bool:
-                    return lease.owned(lease_key) if lease is not None else True
+                def _check_owned(_lease: Any = lease, _key: str = lease_key) -> bool:
+                    return _lease.owned(_key) if _lease is not None else True
 
                 outcome = engine.execute(
                     profile,
@@ -1463,8 +1463,7 @@ def main(argv: list[str] | None = None) -> int:
                         try:
                             poll_readonly()
                         except Exception as exc:
-                            if sentry_hook is not None:
-                                sentry_hook.capture_exception(exc, tags={"component": "control_poller"})
+                            print(f"[autofixer] control_poller error: {redact_text(str(exc))[:240]}", file=sys.stderr)
                         time.sleep(max(10, args.poll_interval))
 
                 threading.Thread(target=_bg_poll, daemon=True).start()
@@ -1602,7 +1601,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.reply
                 else None
             )
-            res = import_telegram_export(
+            backfill_res = import_telegram_export(
                 export_path=args.file,
                 service=service,
                 matcher=matcher,
@@ -1615,7 +1614,7 @@ def main(argv: list[str] | None = None) -> int:
                 reply=args.reply,
                 bot_adapter=bot_for_reply,
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            print(json.dumps(backfill_res, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "sprint":
@@ -1623,10 +1622,10 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("provide --profile or --profiles-dir")
             auth = AuthContext(actor="cli", scope="control" if args.action == "refill" else "read")
             if args.action == "status":
-                res = service.get_sprint_status(auth, project_id=args.project)
+                sprint_res = service.get_sprint_status(auth, project_id=args.project)
             else:
-                res = service.refill_sprint(auth, project_id=args.project, dry_run=(not args.apply))
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+                sprint_res = service.refill_sprint(auth, project_id=args.project, dry_run=(not args.apply))
+            print(json.dumps(sprint_res, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "supervisor":
@@ -1716,11 +1715,11 @@ def main(argv: list[str] | None = None) -> int:
                 if (deploy_cfg.enabled and deploy_cfg.auto_sync_branch)
                 else None,
             )
-            res = sup.sweep(
+            sup_res = sup.sweep(
                 apply=bool(args.apply),
                 stale_run_minutes=max(1, int(args.stale_minutes)),
             )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            print(json.dumps(sup_res, ensure_ascii=False, indent=2))
             return 0
     finally:
         store.close()

@@ -41,7 +41,6 @@ from .stages import (
     cleanup_task_workspace_dir,
     format_shell_policy_feedback,
     is_shell_or_tool_policy_rejection,
-    merge_triage_description,
 )
 
 
@@ -279,8 +278,10 @@ class WorkflowEngine:
         if prior is None:
             return None
         prior_branch = str(prior.get("branch") or "").strip()
-        prior_pr_urls = dict(prior.get("pr_urls")) if isinstance(prior.get("pr_urls"), dict) else {}
-        prior_repos = dict(prior.get("repos")) if isinstance(prior.get("repos"), dict) else {}
+        raw_prior_prs = prior.get("pr_urls")
+        raw_prior_repos = prior.get("repos")
+        prior_pr_urls = dict(raw_prior_prs) if isinstance(raw_prior_prs, dict) else {}
+        prior_repos = dict(raw_prior_repos) if isinstance(raw_prior_repos, dict) else {}
         seed_aliases = sorted(a for a in (set(prior_repos) | set(prior_pr_urls)) if a in profile.repos)
         seeds: dict[str, ConflictResolutionSeed] = {}
         for alias in seed_aliases:
@@ -1042,7 +1043,8 @@ class WorkflowEngine:
                                         previous_handoff=handoff_summary,
                                     )
                                     _save_task_ctx(bases=ws.bases)
-                                    triage_meta = agent_meta.get("triage") if isinstance(agent_meta.get("triage"), dict) else {}
+                                    raw_triage = agent_meta.get("triage")
+                                    triage_meta: dict[str, Any] = raw_triage if isinstance(raw_triage, dict) else {}
                                     if agent_meta.get("action") == "already_done" and patch is None:
                                         if not triage_applied and any(triage_meta.get(k) for k in ("title", "type", "labels", "priority", "summary")):
                                             _apply_triage(triage_meta, defer=False, suffix=f"triage-{attempt}")

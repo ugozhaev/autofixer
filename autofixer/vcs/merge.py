@@ -332,7 +332,8 @@ def create_revert_pr_chain(
     push_remote: bool = True,
 ) -> dict[str, Any]:
     """Create a clean revert branch & PR (never force-pushing) for every repo touched by a merged run."""
-    commits_map = run.get("repos") if isinstance(run.get("repos"), dict) else {}
+    raw_repos = run.get("repos")
+    commits_map: dict[str, Any] = raw_repos if isinstance(raw_repos, dict) else {}
     task_key = str(run.get("task_key") or "task")
     run_id = str(run.get("run_id") or "")
     short_id = _SLUG_RE.sub("", run_id.lower())[:8] or "revert"
@@ -414,9 +415,9 @@ def create_revert_pr_chain(
                         reverted_ok = True
                     except Exception:
                         patch_file.unlink(missing_ok=True)
-                        raise rev_exc
+                        raise rev_exc from None
                 else:
-                    raise rev_exc
+                    raise rev_exc from None
             if not reverted_ok:
                 raise RuntimeError("revert produced no commit")
             rev_raw = git_run(wt_dir, "rev-parse", "HEAD")

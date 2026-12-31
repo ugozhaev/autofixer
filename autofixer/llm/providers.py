@@ -18,13 +18,13 @@ import urllib.request
 try:
     from ..core.json_utils import loads_strict
 except ImportError:
-    from json_utils import loads_strict  # type: ignore[no-redef]
+    from json_utils import loads_strict  # type: ignore[import-not-found,no-redef]
 
 try:
     from ..core.security import redact_text as _redact_text
 except ImportError:
     try:
-        from security import redact_text as _redact_text  # type: ignore[no-redef]
+        from security import redact_text as _redact_text  # type: ignore[import-not-found,no-redef]
     except ImportError:
         def _redact_text(text: str) -> str:
             return text

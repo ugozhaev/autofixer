@@ -1,5 +1,6 @@
 """Messenger gateway base with strict allowlist auth, channel watch rules, and ControlService dispatch."""
 from dataclasses import dataclass
+from typing import Any
 import urllib.parse
 
 from ..control.service import AuthContext, ControlService, ForbiddenError, NotFoundError
@@ -138,7 +139,8 @@ class MessengerGateway:
 
     def _format_intake_reply(self, res: dict, *, reply_to_message_id: str = "") -> OutgoingReply:
         action = str(res.get("action") or "")
-        cls = res.get("classification") if isinstance(res.get("classification"), dict) else {}
+        raw_cls = res.get("classification")
+        cls: dict[str, Any] = raw_cls if isinstance(raw_cls, dict) else {}
         rationale = str(cls.get("rationale") or "").strip()
         project_id = str(res.get("project_id") or (res.get("idea") or {}).get("project_id") or "").strip()
         ticket_key = str(res.get("ticket_key") or (res.get("idea") or {}).get("ticket_key") or "").strip()
@@ -155,7 +157,8 @@ class MessengerGateway:
 
         if action == "needs_clarification":
             ap_id = str(res.get("pending_approval_id") or "")
-            candidates = res.get("candidates") if isinstance(res.get("candidates"), list) else []
+            raw_cands = res.get("candidates")
+            candidates: list[Any] = raw_cands if isinstance(raw_cands, list) else []
             conf = cls.get("confidence")
             lines = ["Уточни, куда положить запрос:"]
             if project_id:
@@ -357,9 +360,15 @@ class MessengerGateway:
                     res = self.service.set_models(auth, project_id=target_proj, reset=True, idempotency_key=idem)
                     return OutgoingReply(text=f"Модели сброшены ({res['scope']}).")
                 if arg1 in ("worker", "reviewer", "fast") and len(toks) >= 3:
-                    kw = {arg1: toks[2].strip()}
-                    res = self.service.set_models(auth, idempotency_key=idem, **kw)
-                    return OutgoingReply(text=f"Глобально {arg1} -> {toks[2].strip()}.")
+                    val_tier = toks[2].strip()
+                    res = self.service.set_models(
+                        auth,
+                        worker=val_tier if arg1 == "worker" else None,
+                        reviewer=val_tier if arg1 == "reviewer" else None,
+                        fast=val_tier if arg1 == "fast" else None,
+                        idempotency_key=idem,
+                    )
+                    return OutgoingReply(text=f"Глобально {arg1} -> {val_tier}.")
                 if len(toks) >= 3 and arg1 in self.service.profiles:
                     res = self.service.set_models(auth, project_id=arg1, worker=toks[2].strip(), idempotency_key=idem)
                     return OutgoingReply(text=f"Проект {arg1}: worker -> {toks[2].strip()}.")

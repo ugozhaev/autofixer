@@ -27,5 +27,6 @@ rules:
     - Include security invariants and failure/recovery scenarios as explicit requirements.
   design:
     - Cover exact package layout, module contracts, data/storage schemas, and migration/cleanup from the legacy prototype.
+    - For every added or modified state/entity, explicitly check all existing consumers (readers, background cleanup steps, and all user-facing interfaces that surface state).
   tasks:
-    - Organize tasks by verifiable delivery phases (Echelon 1 -> Echelon 2 -> Echelon 3) so tests stay green in Docker after each phase.
+    - "Organize tasks into verifiable vertical TDD slices by phase (Echelon 1 -> Echelon 2 -> Echelon 3): write failing scenario tests from specs/ first, implement minimal code, and end every phase with its own Docker test-run checkbox rather than deferring verification to the end."

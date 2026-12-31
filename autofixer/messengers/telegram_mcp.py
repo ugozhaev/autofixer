@@ -422,8 +422,9 @@ class TelegramMcpService:
             return 200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.list_tools()}}
 
         if method == "tools/call":
-            tname = str(params.get("name") or "")
-            targs = params.get("arguments")
+            p_dict: dict[str, Any] = params if isinstance(params, dict) else {}
+            tname = str(p_dict.get("name") or "")
+            targs = p_dict.get("arguments")
             try:
                 res = self.call_tool(tname, targs if isinstance(targs, dict) else {})
                 return 200, {

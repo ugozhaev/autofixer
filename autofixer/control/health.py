@@ -1,7 +1,7 @@
 """Cached, read-only external service availability monitor for Control API, Herdr, and Web UI."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import netrc

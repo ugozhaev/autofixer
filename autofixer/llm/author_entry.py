@@ -17,7 +17,7 @@ try:
         SessionPausedInterrupt,
     )
 except ImportError:
-    from providers import (  # type: ignore[no-redef]
+    from providers import (  # type: ignore[import-not-found,no-redef]
         AgyProvider,
         ClaudeProvider,
         CodexProvider,

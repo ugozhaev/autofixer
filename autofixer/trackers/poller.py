@@ -1,6 +1,6 @@
 """Concurrent multi-board poller with isolated error backoff and internal lease ownership."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import logging
 import time
 from typing import Callable

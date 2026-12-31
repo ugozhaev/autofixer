@@ -18,11 +18,11 @@ MAX_REVIEWER_SESSION_TURNS = 3
 def _parse_review_reply(reply: Any) -> tuple[bool, str, tuple[str, ...]]:
     """Parse plain-text APPROVE/REJECT review response (with backwards-compatible dict support)."""
     if isinstance(reply, dict) and "approved" in reply:
-        approved = bool(reply["approved"])
+        is_approved = bool(reply["approved"])
         summary = str(reply.get("summary") or "").strip()
         raw_findings = reply.get("findings") or []
         findings = tuple(str(f).strip() for f in raw_findings if str(f).strip())
-        return approved, summary, findings
+        return is_approved, summary, findings
 
     text = str(reply.get("text") if isinstance(reply, dict) else reply or "").strip()
     if not text:
@@ -159,20 +159,25 @@ class IndependentReviewer:
                         review_dir = Path(tmp) / "workspace"
                         workspace.export_sanitized_dir(review_dir, overlay=patch.files_by_repo)
 
-                        def _run_review_once(cid: str, ptext: str) -> tuple[Any, float]:
+                        def _run_review_once(
+                            cid: str,
+                            ptext: str,
+                            _review_dir: Path = review_dir,
+                            _tier: Any = tier,
+                        ) -> tuple[Any, float]:
                             agentic = AgenticContext(
-                                workspace_dir=review_dir,
+                                workspace_dir=_review_dir,
                                 mode="review",
                                 mcp_servers=profile.mcp_servers,
                                 timeout_s=600,
-                                session_dir=session_dir if (session_dir is not None and tier.provider == "agy") else None,
-                                resume_conversation_id=cid if tier.provider == "agy" else "",
+                                session_dir=session_dir if (session_dir is not None and _tier.provider == "agy") else None,
+                                resume_conversation_id=cid if _tier.provider == "agy" else "",
                                 run_id=run_id,
                             )
                             return self.router.invoke(
                                 project_id=profile.id,
                                 run_id=run_id,
-                                tier=tier,
+                                tier=_tier,
                                 budget_policy=profile.budgets,
                                 prompt=ptext,
                                 schema={},
@@ -182,7 +187,7 @@ class IndependentReviewer:
 
                         try:
                             res, cost = _run_review_once(resume_conversation_id if can_resume else "", delta_prompt if can_resume else full_prompt)
-                        except (OSError, RejectedReply, ValueError) as exc:
+                        except (OSError, RejectedReply, ValueError):
                             if not can_resume:
                                 raise
                             used_resume = False

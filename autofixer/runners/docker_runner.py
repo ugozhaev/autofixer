@@ -13,7 +13,7 @@ from .base import _apply_overlay, _export_repo_tree
 
 def _make_world_readable(root: Path) -> None:
     """Ensure exported candidate workspace is readable by unprivileged container uid 65534 even under UMask=0077."""
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, _dirnames, filenames in os.walk(root):
         try:
             os.chmod(dirpath, 0o755)
         except OSError:

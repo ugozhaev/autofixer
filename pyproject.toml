@@ -16,3 +16,15 @@ autofixer = "autofixer.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["autofixer*"]
+
+[tool.ruff]
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["F", "E9", "B"]
+
+[tool.mypy]
+python_version = "3.13"
+warn_unused_ignores = false
+ignore_missing_imports = false
+check_untyped_defs = false

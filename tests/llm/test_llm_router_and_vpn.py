@@ -175,10 +175,8 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         import json
         import subprocess
         from autofixer.core.models import (
-            BudgetPolicy,
             McpServerConfig,
             ModelPolicy,
-            PatchSet,
             ProjectProfile,
             RepoConfig,
             Task,
@@ -689,9 +687,8 @@ model = "m-fast"
                 store.close()
 
     def test_diff_first_edit_salvage_on_malformed_json_and_unexpected_keys(self):
-        from autofixer.core.models import BudgetPolicy, ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
+        from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
         from autofixer.llm.router import TierSpec
-        from autofixer.vcs.workspace import MultiRepoWorkspace
         from autofixer.workflows.stages import StageController
         import subprocess as _sp
 

@@ -15,7 +15,7 @@ import urllib.request
 from ..core.json_utils import loads_strict
 from ..core.models import McpServerConfig
 from ..core.security import redact_text
-from .providers import LLMProvider, ProviderResult, RejectedReply
+from .providers import ProviderResult, RejectedReply
 
 NetworkMode = Literal["direct", "proxy", "vpn_sidecar"]
 

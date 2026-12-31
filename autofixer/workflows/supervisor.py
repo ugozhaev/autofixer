@@ -22,7 +22,7 @@ from ..core.summary import (
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
-from ..trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
+from ..trackers.outbox import flush_tracker_outbox, safe_transition
 from ..vcs.merge import create_revert_pr_chain
 from ..vcs.publish import check_merge_conflicts, recover_interrupted_publications
 from ..vcs.workspace import git_run
@@ -875,15 +875,17 @@ class SupervisorEngine:
                 run_evs = self.store.list_events(run_id=rid, limit=15)
                 for ev in run_evs:
                     if ev.get("stage") == "stage_verify" and ev.get("state") == "rejected":
-                        det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                        raw_det = ev.get("details")
+                        det: dict[str, Any] = raw_det if isinstance(raw_det, dict) else {}
                         s_sum = str(det.get("summary") or "").strip()
                         if s_sum:
                             gate_note = f"Стенд: {s_sum}\n"
                             break
                     if ev.get("stage") == "auto_merge":
-                        det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
-                        r_txt = str(det.get("reason") or "").strip()
-                        if r_txt and det.get("eligible") is False:
+                        raw_det2 = ev.get("details")
+                        det2: dict[str, Any] = raw_det2 if isinstance(raw_det2, dict) else {}
+                        r_txt = str(det2.get("reason") or "").strip()
+                        if r_txt and det2.get("eligible") is False:
                             gate_note = f"Ручной мердж: {r_txt}\n"
                             break
             except Exception:

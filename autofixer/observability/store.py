@@ -562,8 +562,8 @@ class StateStore:
         self.set_flag(key, json.dumps(current, ensure_ascii=False, sort_keys=True))
         return current
 
-    def list_model_overrides(self) -> dict[str, dict[str, str]]:
-        out: dict[str, dict[str, str]] = {"global": {}, "projects": {}}
+    def list_model_overrides(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"global": {}, "projects": {}}
         with self._lock:
             rows = self._conn.execute(
                 "SELECT flag_key, flag_value FROM runtime_flags WHERE flag_key LIKE 'model_override:%'"

@@ -24,10 +24,8 @@ from ..llm.providers import RejectedReply
 from ..observability.journal import EventJournal
 from ..observability.store import ACTIVE_LIVE_SESSION_STATUSES, TERMINAL_BOARD_STATUSES, StateStore
 from ..trackers.base import ConflictError
-from ..trackers.outbox import safe_post_comment, safe_transition
 from ..triage.classifier import TaskClassifier
 from ..vcs.merge import execute_run_merge_chain, preflight_run_merge_chain
-from ..vcs.publish import check_merge_conflicts
 from ..workflows.stages import cleanup_session_runtime_dirs
 from .dialog_usage import collect_session_usage_delta, session_marker
 from .health import ServiceHealthMonitor
@@ -795,8 +793,8 @@ class ControlService:
             tk = str(bq["task_key"])
             if (bid, tk) in run_board_keys or (bid, tk) in seen_unrun:
                 continue
-            it_row = internal_by_bk.get((bid, tk))
-            bound_pid = str(it_row.get("project_id") or "") if it_row else ""
+            it_row_opt = internal_by_bk.get((bid, tk))
+            bound_pid = str(it_row_opt.get("project_id") or "") if it_row_opt else ""
             owner = self.profiles.get(bound_pid) if bound_pid else board_primary_profile.get(bid)
             if owner is None:
                 continue
@@ -804,10 +802,10 @@ class ControlService:
                 continue
             seen_unrun.add((bid, tk))
             merged_bq = dict(bq)
-            if it_row is not None:
-                merged_bq["_internal_stage"] = str(it_row.get("stage") or "")
-                if it_row.get("work_type"):
-                    merged_bq["work_type"] = str(it_row.get("work_type") or "")
+            if it_row_opt is not None:
+                merged_bq["_internal_stage"] = str(it_row_opt.get("stage") or "")
+                if it_row_opt.get("work_type"):
+                    merged_bq["work_type"] = str(it_row_opt.get("work_type") or "")
             unrun_items.append((owner.id, merged_bq))
         for (bid, tk), it_row in internal_by_bk.items():
             if (bid, tk) in run_board_keys or (bid, tk) in seen_unrun:
@@ -887,9 +885,9 @@ class ControlService:
                 held=is_held,
                 waiting_blockers=[b["label"] for b in blockers],
             )
-            it_row = internal_by_bk.get((bid, tk))
-            if it_row is not None and not is_held and not blockers and matched_ap is None:
-                ist = str(it_row.get("stage") or "")
+            it_row_run = internal_by_bk.get((bid, tk))
+            if it_row_run is not None and not is_held and not blockers and matched_ap is None:
+                ist = str(it_row_run.get("stage") or "")
                 if ist == "ready" and group != "active":
                     eff_status, group = "ready", "queued"
                 elif ist == "unlabeled" and group != "active":
@@ -901,8 +899,8 @@ class ControlService:
             dlg_tok, dlg_cost = dlg_usage.get((pid, tk), (0, 0.0))
             prof_obj = self.profiles.get(pid)
             tracker_type = prof_obj.tracker.type if prof_obj is not None else ""
-            eff_wt = str(latest.get("work_type") or (it_row.get("work_type") if it_row else "") or "")
-            eff_tt = str(it_row.get("task_type") if it_row else "")
+            eff_wt = str(latest.get("work_type") or (it_row_run.get("work_type") if it_row_run else "") or "")
+            eff_tt = str(it_row_run.get("task_type") if it_row_run else "")
             simple_st_val = canonical_task_status(
                 eff_status,
                 board_status=board_status,
@@ -910,7 +908,8 @@ class ControlService:
             )
             gate_reason = ""
             if simple_st_val == "ready_to_merge" and ev and ev.get("stage") == "auto_merge":
-                ev_det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                raw_ev_det = ev.get("details")
+                ev_det: dict[str, Any] = raw_ev_det if isinstance(raw_ev_det, dict) else {}
                 if ev_det.get("eligible") is False:
                     gate_reason = str(ev_det.get("reason") or "")
             items.append(
@@ -1251,6 +1250,7 @@ class ControlService:
                     "work_type": str(it_row.get("work_type") or ""),
                     "synced_at": str(it_row.get("synced_at") or it_row.get("updated_at") or ""),
                 }
+            assert bq is not None
             b_ctrls = self.store.get_queue_controls_for_board(bid)
             ctrl = b_ctrls.get(task_key) or {}
             is_held = bool(ctrl.get("held"))
@@ -1426,9 +1426,10 @@ class ControlService:
         if det_simple == "ready_to_merge":
             for ev_row in latest_events:
                 if ev_row.get("stage") == "auto_merge":
-                    ev_det = ev_row.get("details") if isinstance(ev_row.get("details"), dict) else {}
-                    if ev_det.get("eligible") is False:
-                        det_gate_reason = str(ev_det.get("reason") or "")
+                    raw_ev_det2 = ev_row.get("details")
+                    ev_det2: dict[str, Any] = raw_ev_det2 if isinstance(raw_ev_det2, dict) else {}
+                    if ev_det2.get("eligible") is False:
+                        det_gate_reason = str(ev_det2.get("reason") or "")
                         break
         return {
             "task": {
@@ -1539,7 +1540,8 @@ class ControlService:
                     "in_flight_overlap",
                 ):
                     continue
-                ap_payload = ap.get("payload") if isinstance(ap.get("payload"), dict) else {}
+                raw_ap_payload = ap.get("payload")
+                ap_payload: dict[str, Any] = raw_ap_payload if isinstance(raw_ap_payload, dict) else {}
                 if str(ap_payload.get("task_key") or "").strip() != task_key:
                     continue
                 ap_id = str(ap["approval_id"])
@@ -3098,11 +3100,12 @@ class ControlService:
     ) -> dict[str, Any]:
         """Trigger operator-controlled runtime checkout update (dry_run or live)."""
         self._require_scope(auth, "control")
-        if self.runtime_deploy_handler is None:
+        handler = self.runtime_deploy_handler
+        if handler is None:
             return {"ok": True, "deployed": False, "status": "disabled"}
 
         def _do() -> dict[str, Any]:
-            return self.runtime_deploy_handler(bool(dry_run), auth.actor)
+            return handler(bool(dry_run), auth.actor)
 
         cmd = f"runtime_deploy:{'dry_run' if dry_run else 'apply'}"
         return self._run_idempotent(cmd, idempotency_key, _do)
@@ -3870,6 +3873,8 @@ class ControlService:
                         if reply_txt:
                             self._append_session_ctl_event(sdir, "agent_message", text=reply_txt)
                     else:
+                        if self.router is None:
+                            raise RuntimeError("router is not configured for live session")
                         tier = self._resolve_session_tier(locked, prof)
                         bpol = prof.budgets if prof is not None else BudgetPolicy()
                         mcp_servers = prof.mcp_servers if prof is not None else ()

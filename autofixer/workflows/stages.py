@@ -470,7 +470,7 @@ class StageController:
                         try:
                             partial = collect_patch_from_dir(profile, baseline, work_dir)
                         except ValueError:
-                            raise exc2
+                            raise exc2 from None
                         raise PartialAgenticEditError(partial, str(exc2)) from exc2
                     except RejectedReply as exc2:
                         if is_shell_or_tool_policy_rejection(exc2) or "disallowed mcp tool" in str(exc2).lower():
@@ -478,7 +478,7 @@ class StageController:
                         try:
                             patch = collect_patch_from_dir(profile, baseline, work_dir)
                         except ValueError:
-                            raise exc2
+                            raise exc2 from None
                         meta = exc2.metadata if isinstance(exc2.metadata, dict) else {}
                         in_tok = int(meta.get("input_tokens", 0))
                         out_tok = int(meta.get("output_tokens", 0))
@@ -495,7 +495,7 @@ class StageController:
                     try:
                         partial = collect_patch_from_dir(profile, baseline, work_dir)
                     except ValueError:
-                        raise exc
+                        raise exc from None
                     raise PartialAgenticEditError(partial, str(exc)) from exc
                 else:
                     if is_shell_or_tool_policy_rejection(exc) or "disallowed mcp tool" in str(exc).lower():
@@ -503,7 +503,7 @@ class StageController:
                     try:
                         patch = collect_patch_from_dir(profile, baseline, work_dir)
                     except ValueError:
-                        raise exc
+                        raise exc from None
                     meta = exc.metadata if isinstance(exc.metadata, dict) else {}
                     in_tok = int(meta.get("input_tokens", 0))
                     out_tok = int(meta.get("output_tokens", 0))

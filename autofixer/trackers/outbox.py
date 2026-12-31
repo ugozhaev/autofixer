@@ -23,7 +23,7 @@ def safe_post_comment(
     try:
         adapter.post_comment(task_key, body, idempotency_key=idempotency_key)
         return True
-    except (TrackerError, OSError, RuntimeError) as exc:
+    except (TrackerError, OSError, RuntimeError):
         store.enqueue_tracker_op(
             project_id=project_id,
             board_id=board_id,

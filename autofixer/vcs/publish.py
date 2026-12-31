@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-import json
 import logging
 from pathlib import Path
 import re
@@ -665,8 +664,8 @@ def recover_interrupted_publications(
                 except LeaseError:
                     continue
 
-            def _still_owned() -> bool:
-                return lease.owned(lease_key) if lease is not None else True
+            def _still_owned(_lease: Any = lease, _key: str = lease_key) -> bool:
+                return _lease.owned(_key) if _lease is not None else True
 
             resumed = resume_publication(profile, rs, can_publish=_still_owned)
             entry = {

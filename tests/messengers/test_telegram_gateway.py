@@ -218,7 +218,6 @@ class TestTelegramGateway(unittest.TestCase):
                 store.close()
 
     def test_analyzer_first_private_messages_and_projectless_task_with_inline_disambiguation(self):
-        import json
         from autofixer.cli import make_intake_handler
         from autofixer.core.models import ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig
         from autofixer.llm.executor import NetworkConfig
