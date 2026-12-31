@@ -729,7 +729,7 @@ class ControlService:
                     "sprint_id": str(r.get("sprint_id") or ""),
                 }
                 grouped[key] = entry
-                if r.get("status") == "running":
+                if r.get("status") in ("running", "published"):
                     active_run_ids.append(str(r["run_id"]))
             else:
                 entry["attempts_count"] += 1
@@ -908,6 +908,11 @@ class ControlService:
                 board_status=board_status,
                 has_pending_approval=matched_ap is not None,
             )
+            gate_reason = ""
+            if simple_st_val == "ready_to_merge" and ev and ev.get("stage") == "auto_merge":
+                ev_det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                if ev_det.get("eligible") is False:
+                    gate_reason = str(ev_det.get("reason") or "")
             items.append(
                 {
                     "project_id": pid,
@@ -930,14 +935,16 @@ class ControlService:
                         effective_status=eff_status,
                         last_run_status=st,
                         work_type=eff_wt,
+                        summary=str(latest.get("summary") or ""),
+                        gate_reason=gate_reason,
                     ),
                     "board_status": board_status,
                     "board_synced_at": str(latest.get("board_synced_at") or ""),
                     "sprint_id": entry["sprint_id"],
                     "status_group": group,
                     "blocked_by": blockers,
-                    "current_stage": ev["stage"] if ev else "",
-                    "current_stage_state": ev["state"] if ev else "",
+                    "current_stage": ev["stage"] if (ev and st == "running") else "",
+                    "current_stage_state": ev["state"] if (ev and st == "running") else "",
                     "attempts_count": int(entry["attempts_count"]),
                     "total_cost_usd": round(float(entry["total_cost_usd"]) + dlg_cost, 6),
                     "total_tokens": int(entry["total_tokens"]) + dlg_tok,
@@ -1415,6 +1422,14 @@ class ControlService:
             board_status=board_status,
             has_pending_approval=bool(pending_ap),
         )
+        det_gate_reason = ""
+        if det_simple == "ready_to_merge":
+            for ev_row in latest_events:
+                if ev_row.get("stage") == "auto_merge":
+                    ev_det = ev_row.get("details") if isinstance(ev_row.get("details"), dict) else {}
+                    if ev_det.get("eligible") is False:
+                        det_gate_reason = str(ev_det.get("reason") or "")
+                        break
         return {
             "task": {
                 "project_id": project_id,
@@ -1437,6 +1452,8 @@ class ControlService:
                     effective_status=eff_status,
                     last_run_status=str(latest.get("status") or ""),
                     work_type=det_wt,
+                    summary=str(latest.get("summary") or ""),
+                    gate_reason=det_gate_reason,
                 ),
                 "board_status": board_status,
                 "board_synced_at": str(latest.get("board_synced_at") or ""),

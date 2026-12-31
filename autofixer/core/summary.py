@@ -306,12 +306,30 @@ def format_status_reason(
     effective_status: str = "",
     last_run_status: str = "",
     work_type: str = "",
+    summary: str = "",
+    gate_reason: str = "",
 ) -> str:
-    """Return a concise Russian reason explaining why a task is in done, deferred, or needs_attention."""
+    """Return a concise Russian reason explaining why a task is in done, deferred, ready_to_merge, or needs_attention."""
     ss = (simple_status or "").strip().lower()
     eff = (effective_status or "").strip().lower()
     last = (last_run_status or "").strip().lower()
     wt = (work_type or "").strip().lower()
+    sum_low = (summary or "").strip().lower()
+    gate = (gate_reason or "").strip()
+
+    if ss == "ready_to_merge" or eff in ("published", "ready_to_merge"):
+        g_low = gate.lower()
+        if not gate:
+            return ""
+        if "circuit breaker" in g_low:
+            return "Авто-мердж на паузе"
+        if "require_human_merge_paths" in g_low:
+            return "Ручной мердж: чувствительные пути"
+        if "migration/deploy" in g_low or "high-risk" in g_low:
+            return "Ручной мердж: миграции/деплой"
+        if "staging" in g_low:
+            return "Не прошла проверка стенда"
+        return gate[:80]
 
     if ss == "done" or eff in ("done", "merged", "already_done", "obsolete", "closed_externally", "skipped_type"):
         if eff == "already_done" or last == "already_done":
@@ -327,6 +345,8 @@ def format_status_reason(
         return "Завершено"
 
     if ss == "deferred" or eff in ("deferred", "feature"):
+        if "исключена политикой" in sum_low or "запрещённая тема" in sum_low:
+            return "Исключено политикой"
         if wt == "feature":
             return "Отложено: фича"
         return "Отложено после разбора"
@@ -341,6 +361,8 @@ def format_status_reason(
         "budget_exhausted",
         "blocked",
     ):
+        if "стенд:" in sum_low:
+            return "Не прошла проверка стенда"
         for code in (eff, last):
             if code == "budget_exhausted":
                 return "Исчерпан бюджет"

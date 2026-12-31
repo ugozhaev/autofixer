@@ -1361,6 +1361,7 @@
   }
 
   function formatAutoMergeLabel(mode) {
+    if (mode === "safe") return "авто-мердж (safe)";
     if (mode === "all") return "авто-мердж";
     return "";
   }
@@ -1473,6 +1474,16 @@
             h("span", { class: "dot " + (p.paused ? "dot-danger" : "dot-done") }),
             h("span", { class: "card-key-trunc", title: p.id }, p.id),
             formatAutoMergeLabel(p.auto_merge) ? h("span", { class: "pill pill-done" }, formatAutoMergeLabel(p.auto_merge)) : null,
+            p.autonomy?.auto_merge_paused
+              ? h("span", { class: "pill pill-problem", title: p.autonomy.auto_merge_pause_reason || "Авто-мердж приостановлен" }, "⏸ авто-мердж")
+              : null,
+            p.autonomy?.post_merge_stats?.total > 0
+              ? h(
+                  "span",
+                  { class: "pill " + (p.autonomy.post_merge_stats.failed > 0 ? "pill-attention" : "pill-done") },
+                  `прод ✓${p.autonomy.post_merge_stats.passed}/✗${p.autonomy.post_merge_stats.failed}`
+                )
+              : null,
             p.limits_overridden ? h("span", { class: "pill pill-active" }, "custom") : null,
             h(
               "button",
@@ -1604,8 +1615,45 @@
           h("h2", {}, p.id),
           h("span", { class: "pill " + (p.paused ? "pill-problem" : "pill-done") }, p.paused ? "paused" : "active"),
           formatAutoMergeLabel(p.auto_merge) ? h("span", { class: "pill pill-done" }, formatAutoMergeLabel(p.auto_merge)) : null,
+          p.autonomy?.auto_merge_paused
+            ? h("span", { class: "pill pill-problem" }, "⏸ авто-мердж на паузе")
+            : null,
+          p.autonomy?.post_merge_stats?.total > 0
+            ? h(
+                "span",
+                { class: "pill " + (p.autonomy.post_merge_stats.failed > 0 ? "pill-attention" : "pill-done") },
+                `Прод: ✓${p.autonomy.post_merge_stats.passed} / ✗${p.autonomy.post_merge_stats.failed}`
+              )
+            : null,
           p.limits_overridden ? h("span", { class: "pill pill-active" }, "лимиты изменены") : null
         ),
+        p.autonomy?.auto_merge_paused
+          ? h(
+              "div",
+              { class: "card-row wrap", style: { marginTop: "6px" } },
+              h(
+                "span",
+                { class: "status-reason-line" },
+                `Пауза авто-мерджа: ${p.autonomy.auto_merge_pause_reason || "сбой пост-проверки прода"}`
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "btn-sm",
+                  onclick: async () => {
+                    try {
+                      await api(`/api/v1/projects/${encodeURIComponent(p.id)}/autonomy/resume-auto-merge`, "POST", {});
+                      await refreshAll();
+                    } catch (err) {
+                      showError(err);
+                    }
+                  },
+                },
+                "▶ Возобновить авто-мердж"
+              )
+            )
+          : null,
         h(
           "div",
           { class: "detail-meta-grid" },

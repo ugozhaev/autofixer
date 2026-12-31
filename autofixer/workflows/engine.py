@@ -347,46 +347,6 @@ class WorkflowEngine:
             cost_usd=total_cost,
             is_backlog=is_backlog,
         )
-        staging_passed = True
-        staging_summary = ""
-        if profile.autonomy.stage_verify_cmd and pr_urls:
-            stage_payload = {
-                "project_id": profile.id,
-                "board_id": task.board_id,
-                "task_key": task.key,
-                "task_title": task.title,
-                "run_id": run_id,
-                "branch": branch,
-                "commits": commits,
-                "pr_urls": pr_urls,
-                "files": {a: sorted(fs) for a, fs in sorted(patch.files_by_repo.items())},
-            }
-            hook_res = run_external_check_hook(
-                profile.autonomy.stage_verify_cmd,
-                stage_payload,
-                timeout_s=profile.autonomy.stage_verify_timeout_s,
-            )
-            staging_passed = hook_res.ok
-            staging_summary = hook_res.summary
-            self.journal.emit(
-                str(uuid4()),
-                "stage_verify",
-                "confirmed" if hook_res.ok else "rejected",
-                {
-                    "ok": hook_res.ok,
-                    "summary": hook_res.summary,
-                    "details": hook_res.details[:1000],
-                    "returncode": hook_res.returncode,
-                    "timed_out": hook_res.timed_out,
-                    "branch": branch,
-                },
-                project_id=profile.id,
-                run_id=run_id,
-                task_key=task.key,
-                task_version=task.version,
-                attempt=attempt,
-            )
-
         circuit_breaker_tripped = bool(self.store.get_flag(f"auto_merge_paused:{profile.id}"))
         decision = evaluate_auto_merge_eligibility(
             profile,
@@ -395,7 +355,7 @@ class WorkflowEngine:
             verify_passed=True,
             review_approved=True,
             pr_urls=pr_urls,
-            staging_passed=staging_passed,
+            staging_passed=True,
             circuit_breaker_tripped=circuit_breaker_tripped,
         )
         if not decision.eligible or self.hosting_factory is None:
@@ -410,8 +370,6 @@ class WorkflowEngine:
                         "matched_paths": list(decision.matched_paths),
                         "prod_files_count": decision.prod_files_count,
                         "test_files_count": decision.test_files_count,
-                        "staging_passed": staging_passed,
-                        "staging_summary": staging_summary,
                         "circuit_breaker_tripped": circuit_breaker_tripped,
                     },
                     project_id=profile.id,
@@ -802,6 +760,7 @@ class WorkflowEngine:
         total_cost = 0.0
         history: list[dict[str, Any]] = []
         last_error = ""
+        stage_failures = 0
         tctx = self.store.get_task_context(profile.id, task.key) if hasattr(self.store, "get_task_context") else None
         tctx = tctx or {}
         task_root = self._task_dir_for(profile.id, task.key)
@@ -1469,6 +1428,79 @@ class WorkflowEngine:
                                 project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                             )
                             continue
+
+                        if profile.autonomy.stage_verify_cmd:
+                            stage_payload = {
+                                "project_id": profile.id,
+                                "board_id": task.board_id,
+                                "task_key": task.key,
+                                "task_title": task.title,
+                                "run_id": run_id,
+                                "attempt": attempt,
+                                "bases": dict(ws.bases),
+                                "files": {a: sorted(fs) for a, fs in sorted(patch.files_by_repo.items())},
+                                "unified_diff": patch.unified_diff,
+                                "workspace_dir": str(active_session_dir / "workspace") if active_session_dir is not None else "",
+                            }
+                            hook_res = run_external_check_hook(
+                                profile.autonomy.stage_verify_cmd,
+                                stage_payload,
+                                timeout_s=profile.autonomy.stage_verify_timeout_s,
+                            )
+                            self.journal.emit(
+                                str(uuid4()),
+                                "stage_verify",
+                                "confirmed" if hook_res.ok else "rejected",
+                                {
+                                    "ok": hook_res.ok,
+                                    "summary": hook_res.summary,
+                                    "details": hook_res.details[:1000],
+                                    "returncode": hook_res.returncode,
+                                    "timed_out": hook_res.timed_out,
+                                },
+                                project_id=profile.id,
+                                run_id=run_id,
+                                task_key=task.key,
+                                task_version=task.version,
+                                attempt=attempt,
+                            )
+                            if not hook_res.ok:
+                                stage_failures += 1
+                                last_patch = patch
+                                stage_feedback = (
+                                    f"{hook_res.summary}\n{hook_res.details[:800]}"
+                                    if hook_res.details
+                                    else hook_res.summary
+                                )
+                                last_error = f"Стенд: {hook_res.summary}"
+                                last_verify_summary = f"STAGING FAILED: {hook_res.summary}"
+                                handoff_summary = build_handoff_summary(
+                                    task_key=task.key,
+                                    cause=last_cause,
+                                    edited_files=changed_qpaths,
+                                    verify_summary=last_verify_summary,
+                                    review_summary=last_review_summary,
+                                    review_findings=last_review_findings,
+                                    last_error=stage_feedback[:600],
+                                    previous_handoff=handoff_summary,
+                                )
+                                _save_task_ctx(bases=ws.bases)
+                                history.append({
+                                    "attempt": attempt,
+                                    "stage": "stage_verify",
+                                    "failure": stage_feedback,
+                                    "files_edited": changed_qpaths,
+                                })
+                                if attempt < max_attempts and stage_failures < 2:
+                                    self.store.upsert_run(
+                                        run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                        task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                                        status="fixing", task_title=task.title, tokens_used=total_tokens, cost_usd=total_cost,
+                                        is_backlog=is_backlog,
+                                    )
+                                    _sync_stage("fixing", f"stage-fix-{attempt}")
+                                    continue
+                                break
 
                         try:
                             branch, commits, pr_urls, summary = self._publish_and_open_prs(

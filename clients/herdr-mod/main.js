@@ -3796,7 +3796,7 @@ export default class AutofixerPanel extends View {
                 .gap(5)
                 .child(div().size(7).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
                 .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().tooltip(p.id).child(p.id))
-                .when(p.auto_merge === "all", (el) =>
+                .when(p.auto_merge === "all" || p.auto_merge === "safe", (el) =>
                   el.child(
                     div()
                       .flex_none()
@@ -3805,8 +3805,27 @@ export default class AutofixerPanel extends View {
                       .rounded(4)
                       .bg(t.background)
                       .text_size(9)
-                      .text_color(t.done)
-                      .child("авто-мердж")
+                      .text_color(p.autonomy?.auto_merge_paused ? t.blocked : t.done)
+                      .child(
+                        p.autonomy?.auto_merge_paused
+                          ? "⏸ авто-мердж"
+                          : p.auto_merge === "safe"
+                            ? "авто-мердж (safe)"
+                            : "авто-мердж"
+                      )
+                  )
+                )
+                .when((p.autonomy?.post_merge_stats?.total || 0) > 0, (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .px(4)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .text_size(9)
+                      .text_color((p.autonomy?.post_merge_stats?.failed || 0) > 0 ? t.attention : t.done)
+                      .child(`прод ✓${p.autonomy.post_merge_stats.passed}/✗${p.autonomy.post_merge_stats.failed}`)
                   )
                 )
                 .when(Boolean(p.limits_overridden), (el) =>
@@ -3978,7 +3997,7 @@ export default class AutofixerPanel extends View {
                   .gap(6)
                   .child(div().size(8).rounded_full().flex_none().bg(p.paused ? t.blocked : t.done))
                   .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(p.id))
-                  .when(p.auto_merge === "all", (b) =>
+                  .when(p.auto_merge === "all" || p.auto_merge === "safe", (b) =>
                     b.child(
                       div()
                         .flex_none()
@@ -3987,14 +4006,65 @@ export default class AutofixerPanel extends View {
                         .rounded(4)
                         .bg(t.background)
                         .text_size(9.5)
-                        .text_color(t.done)
-                        .child("авто-мердж")
+                        .text_color(p.autonomy?.auto_merge_paused ? t.blocked : t.done)
+                        .child(
+                          p.autonomy?.auto_merge_paused
+                            ? "⏸ авто-мердж на паузе"
+                            : p.auto_merge === "safe"
+                              ? "авто-мердж (safe)"
+                              : "авто-мердж"
+                        )
+                    )
+                  )
+                  .when((p.autonomy?.post_merge_stats?.total || 0) > 0, (b) =>
+                    b.child(
+                      div()
+                        .flex_none()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.background)
+                        .text_size(9.5)
+                        .text_color((p.autonomy?.post_merge_stats?.failed || 0) > 0 ? t.attention : t.done)
+                        .child(`Прод: ✓${p.autonomy.post_merge_stats.passed} / ✗${p.autonomy.post_merge_stats.failed}`)
                     )
                   )
                   .when(Boolean(p.limits_overridden), (b) =>
                     b.child(div().flex_none().px(5).py(1).rounded(4).bg(t.background).text_size(9.5).text_color(t.working).child("лимиты изменены"))
                   )
                   .child(div().flex_none().text_size(10.5).font_medium().text_color(p.paused ? t.blocked : t.done).child(p.paused ? "paused" : "active"))
+              )
+              .when(Boolean(p.autonomy?.auto_merge_paused), (b) =>
+                b.child(
+                  h_flex()
+                    .w_full()
+                    .min_w(0)
+                    .items_center()
+                    .gap(6)
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .whitespace_normal()
+                        .text_size(10)
+                        .text_color(t.blocked)
+                        .child(`Пауза авто-мерджа: ${p.autonomy.auto_merge_pause_reason || "сбой пост-проверки прода"}`)
+                    )
+                    .child(
+                      this.renderBtn(
+                        t,
+                        `af-p-resume-am-${p.id}`,
+                        "Возобновить авто-мердж",
+                        (_ev, clickCx) =>
+                          this.triggerAction(
+                            clickCx,
+                            `/api/v1/projects/${encodeURIComponent(p.id)}/autonomy/resume-auto-merge`,
+                            {}
+                          ),
+                        { compact: true, primary: true }
+                      )
+                    )
+                )
               )
               .child(
                 div()

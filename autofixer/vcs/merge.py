@@ -45,7 +45,7 @@ def _is_test_path(rel_path: str) -> bool:
 
 
 def match_forbidden_topic(text: str, forbidden_topics: tuple[str, ...]) -> str:
-    """Return the first matched forbidden topic keyword/phrase (case-insensitive) or empty string."""
+    """Return the first matched forbidden topic keyword/phrase at a word start (case-insensitive) or empty string."""
     if not forbidden_topics:
         return ""
     hay = (text or "").lower()
@@ -55,7 +55,7 @@ def match_forbidden_topic(text: str, forbidden_topics: tuple[str, ...]) -> str:
         needle = (topic or "").strip().lower()
         if not needle:
             continue
-        if needle in hay:
+        if re.search(r"(?<![0-9a-zA-Zа-яА-ЯёЁ_])" + re.escape(needle), hay):
             return needle
     return ""
 
@@ -100,7 +100,8 @@ def evaluate_auto_merge_eligibility(
     for alias, files in sorted(patch.files_by_repo.items()):
         for rel in sorted(files):
             qpath = f"{alias}/{rel}"
-            if _is_test_path(rel):
+            is_test = _is_test_path(rel)
+            if is_test:
                 test_files += 1
             else:
                 prod_files += 1
@@ -109,8 +110,9 @@ def evaluate_auto_merge_eligibility(
                 or path_matches_any(qpath, profile.autonomy.require_human_merge_paths)
             ):
                 human_hits.append(qpath)
-            if path_matches_any(rel, DEFAULT_HIGH_RISK_MERGE_PATTERNS) or path_matches_any(
-                qpath, DEFAULT_HIGH_RISK_MERGE_PATTERNS
+            if not is_test and (
+                path_matches_any(rel, DEFAULT_HIGH_RISK_MERGE_PATTERNS)
+                or path_matches_any(qpath, DEFAULT_HIGH_RISK_MERGE_PATTERNS)
             ):
                 high_risk_hits.append(qpath)
             if profile.mode == "self_repair" and path_matches_any(rel, FROZEN_SAFETY_PATTERNS):
@@ -365,16 +367,58 @@ def create_revert_pr_chain(
             base_ref = resolve_base_ref(repo_cfg.base, repo_root)
             git_run(repo_root, "worktree", "add", "--detach", str(wt_dir), base_ref)
             git_run(wt_dir, "checkout", "-B", revert_branch)
-            git_run(
-                wt_dir,
-                "-c",
-                "user.name=Autofixer",
-                "-c",
-                "user.email=autofixer@local",
-                "revert",
-                "--no-edit",
-                orig_sha,
-            )
+            reverted_ok = False
+            try:
+                parents_raw = git_run(wt_dir, "rev-list", "--parents", "-n", "1", orig_sha)
+                parents_txt = (
+                    parents_raw.decode("utf-8", errors="replace") if isinstance(parents_raw, bytes) else str(parents_raw)
+                ).strip()
+                revert_args = ["revert", "--no-edit"]
+                if len(parents_txt.split()) > 2:
+                    revert_args.extend(["-m", "1"])
+                revert_args.append(orig_sha)
+                git_run(
+                    wt_dir,
+                    "-c",
+                    "user.name=Autofixer",
+                    "-c",
+                    "user.email=autofixer@local",
+                    *revert_args,
+                )
+                reverted_ok = True
+            except Exception as rev_exc:
+                try:
+                    git_run(wt_dir, "revert", "--abort")
+                except Exception:
+                    pass
+                # Fallback for squash-merged PRs: reverse-apply stored unified diff if available.
+                diff_text = str(run.get("diff_text") or "")
+                if diff_text.strip():
+                    patch_file = wt_dir / ".autofixer-revert.patch"
+                    try:
+                        # Filter unified diff chunks belonging to this repo when multi-repo prefixed.
+                        patch_file.write_text(diff_text, encoding="utf-8")
+                        git_run(wt_dir, "apply", "-R", "--3way", str(patch_file))
+                        patch_file.unlink(missing_ok=True)
+                        git_run(wt_dir, "add", "-A")
+                        git_run(
+                            wt_dir,
+                            "-c",
+                            "user.name=Autofixer",
+                            "-c",
+                            "user.email=autofixer@local",
+                            "commit",
+                            "-m",
+                            f"Revert {task_key} ({orig_sha[:8]})",
+                        )
+                        reverted_ok = True
+                    except Exception:
+                        patch_file.unlink(missing_ok=True)
+                        raise rev_exc
+                else:
+                    raise rev_exc
+            if not reverted_ok:
+                raise RuntimeError("revert produced no commit")
             rev_raw = git_run(wt_dir, "rev-parse", "HEAD")
             rev_sha = (rev_raw.decode("utf-8", errors="replace") if isinstance(rev_raw, bytes) else str(rev_raw)).strip()
             reverted_commits[alias] = rev_sha

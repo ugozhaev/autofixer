@@ -260,7 +260,17 @@ class SupervisorEngine:
                 except sqlite3.OperationalError:
                     latest_runs = []
                 latest_st = str(latest_runs[0].get("status") or "").lower() if latest_runs else ""
-                is_active = latest_st in ("running", "in_progress", "in_review", "fixing", "paused")
+                it_stage = ""
+                if hasattr(self.store, "find_internal_task_by_key"):
+                    try:
+                        it_row = self.store.find_internal_task_by_key(t_key, project_id=t_pid)
+                        it_stage = str(it_row.get("stage") or "").lower() if it_row else ""
+                    except sqlite3.OperationalError:
+                        it_stage = ""
+                is_active = (
+                    latest_st in ("running", "in_progress", "in_review", "fixing", "paused")
+                    or it_stage in ("unlabeled", "ready", "in_progress", "in_review", "fixing")
+                )
                 if is_active:
                     continue
                 is_done = latest_st in DONE_STATUSES or latest_st in ("done", "merged", "already_done", "obsolete", "closed_externally")
@@ -943,6 +953,7 @@ class SupervisorEngine:
                 )
                 self.store.set_flag(check_flag, "ok" if hook_res.ok else "fail")
                 revert_info: dict[str, Any] = {}
+                rework_action = ""
                 if not hook_res.ok:
                     self.store.set_flag(f"auto_merge_paused:{pid}", f"{tk}: {hook_res.summary}"[:240])
                     if prof.autonomy.auto_revert_on_post_merge_failure:
@@ -955,6 +966,35 @@ class SupervisorEngine:
                             )
                         except Exception as exc:
                             revert_info = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
+                    # Bounded single auto-requeue for rework with the prod failure report attached to task_context.
+                    requeue_flag = f"supervisor:post_merge_requeue:{pid}:{tk}"
+                    bid = str(run.get("board_id") or prof.tracker.board_id)
+                    prod_feedback = (
+                        f"Пост-проверка прода (+{window_min} мин) выявила регрессию после мерджа: {hook_res.summary}"
+                        + (f"\nДетали: {hook_res.details[:600]}" if hook_res.details else "")
+                    )
+                    if hasattr(self.store, "upsert_task_context"):
+                        try:
+                            prev_ctx = self.store.get_task_context(pid, tk) or {}
+                            prev_handoff = str(prev_ctx.get("handoff_summary") or "").strip()
+                            combined_handoff = (f"{prev_handoff}\n\n{prod_feedback}" if prev_handoff else prod_feedback)[:3000]
+                            self.store.upsert_task_context(
+                                pid,
+                                tk,
+                                handoff_summary=combined_handoff,
+                            )
+                        except Exception:
+                            pass
+                    if self.store.get_flag(requeue_flag) is None:
+                        self.store.set_flag(requeue_flag, "1")
+                        rework_action = "requeued"
+                        if hasattr(self.store, "set_internal_task_stage"):
+                            self.store.set_internal_task_stage(bid, tk, "ready", project_id=pid)
+                    else:
+                        rework_action = "escalated"
+                        if hasattr(self.store, "set_internal_task_stage"):
+                            self.store.set_internal_task_stage(bid, tk, "needs_attention", project_id=pid)
+
                     type_suffix, problem_line = self._task_notification_context(run)
                     rev_prs = revert_info.get("pr_urls") if isinstance(revert_info.get("pr_urls"), dict) else {}
                     rev_block = (
@@ -962,12 +1002,17 @@ class SupervisorEngine:
                         if rev_prs
                         else ""
                     )
+                    rework_note = (
+                        "\nЗадача возвращена в очередь на доработку с текстом ошибки."
+                        if rework_action == "requeued"
+                        else "\nЗадача переведена в «Требует внимания» (лимит автоповторов исчерпан)."
+                    )
                     self._notify_once(
                         f"supervisor:post_merge_alert:{rid}:{window_min}",
                         f"[Autofixer · Ошибка в проде] {pid} · {tk}{type_suffix}\n"
                         f"{problem_line}"
                         f"Пост-проверка (+{window_min} мин) провалена: {hook_res.summary}\n"
-                        f"Авто-мердж проекта «{pid}» поставлен на паузу.{rev_block}",
+                        f"Авто-мердж проекта «{pid}» поставлен на паузу.{rework_note}{rev_block}",
                         apply=True,
                     )
                 self.journal.emit(
@@ -980,6 +1025,7 @@ class SupervisorEngine:
                         "summary": hook_res.summary,
                         "details": hook_res.details[:1000],
                         "timed_out": hook_res.timed_out,
+                        **({"rework_action": rework_action} if rework_action else {}),
                         **({"revert": revert_info} if revert_info else {}),
                     },
                     project_id=pid,
@@ -995,6 +1041,7 @@ class SupervisorEngine:
                         "window_min": window_min,
                         "ok": hook_res.ok,
                         "summary": hook_res.summary,
+                        **({"rework_action": rework_action} if rework_action else {}),
                         **({"revert": revert_info} if revert_info else {}),
                     }
                 )

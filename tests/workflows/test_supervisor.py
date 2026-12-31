@@ -465,11 +465,19 @@ class TestSupervisor(unittest.TestCase):
                 self.assertFalse(by_key["APP-BAD"]["ok"])
                 self.assertTrue(by_key["APP-BAD"]["revert"]["ok"])
 
-                # Circuit breaker tripped & alert fired ONLY for regression (not for APP-OK)
+                # Circuit breaker tripped, task requeued once with prod feedback in handoff, and alert fired ONLY for regression
                 self.assertIsNotNone(store.get_flag("auto_merge_paused:app"))
+                self.assertEqual(by_key["APP-BAD"]["rework_action"], "requeued")
+                it_bad = store.get_internal_task("b1", "APP-BAD")
+                assert it_bad is not None
+                self.assertEqual(it_bad["stage"], "ready")
+                tctx_bad = store.get_task_context("app", "APP-BAD")
+                assert tctx_bad is not None
+                self.assertIn("PHP Fatal in src/a.py", tctx_bad["handoff_summary"])
                 self.assertEqual(len(alerts), 1)
                 self.assertIn("Ошибка в проде", alerts[0])
                 self.assertIn("PHP Fatal", alerts[0])
+                self.assertIn("возвращена в очередь на доработку", alerts[0])
                 self.assertEqual(store.count_post_merge_checks(project_id="app"), {"passed": 1, "failed": 1, "total": 2})
 
                 # Second sweep deduplicates already-checked windows

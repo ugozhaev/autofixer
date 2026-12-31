@@ -1016,6 +1016,72 @@ class TestWorkflowEngine(unittest.TestCase):
                 self.assertEqual(len(opened_prs), 1)
                 reverted_content = git_run(repo, "show", f"{rev['branch']}:src/app.py").decode("utf-8")
                 self.assertEqual(reverted_content, "X = 1\n")
+
+                # 5) Word-start topic matching avoids substring false positives & test .sql fixtures do not block safe merge
+                from autofixer.vcs.merge import match_forbidden_topic
+
+                self.assertEqual(match_forbidden_topic("Fix display layout", ("pay",)), "")
+                self.assertEqual(match_forbidden_topic("Ошибка оплаты картой", ("оплат",)), "оплат")
+                p_test_sql = PatchSet(
+                    files_by_repo={"app": {"src/app.py": "X = 2\n", "tests/fixtures/sample.sql": "SELECT 1;\n"}},
+                    unified_diff="",
+                )
+                d_tsql = evaluate_auto_merge_eligibility(
+                    prof, patch=p_test_sql, work_type="bug", verify_passed=True, review_approved=True,
+                    pr_urls={"app": "https://github.com/org/app/pull/10"},
+                )
+                self.assertTrue(d_tsql.eligible)
+
+                # 6) Staging failure inside attempt loop triggers rework with staging feedback, without publishing broken PR first
+                (repo / "src/app.py").write_text("X = 1\n", encoding="utf-8")
+                git_run(repo, "add", "src/app.py")
+                git_run(repo, "commit", "-m", "reset X=1")
+                stage_cmd = (
+                    'python3 -c \'import json,sys; d=json.load(sys.stdin); '
+                    'ok = ("X = 42" in d.get("unified_diff", "")); '
+                    'print(json.dumps({"ok": ok, "summary": "staging green" if ok else "staging expected X=42"}))\''
+                )
+                prof_stage = ProjectProfile(
+                    id="stgproj",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={
+                        "app": RepoConfig(
+                            alias="app",
+                            path=repo,
+                            base="main",
+                            read_paths=("src/**", "tests/**"),
+                            verify_commands=("python3 -m unittest discover -s tests",),
+                        )
+                    },
+                    models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=3),
+                    autonomy=AutonomyPolicy(auto_merge="off", stage_verify_cmd=stage_cmd, stage_verify_timeout_s=15),
+                )
+                seen_edit_prompts: list[str] = []
+
+                class _StageReworkRouter(ModelRouter):
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nClean."}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                        assert agentic is not None
+                        seen_edit_prompts.append(prompt)
+                        val = "42" if len(seen_edit_prompts) >= 2 else "7"
+                        (agentic.workspace_dir / "app/src/app.py").write_text(f"X = {val}\n", encoding="utf-8")
+                        return ProviderResult(reply={"text": f"Set X={val}"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
+
+                eng2 = WorkflowEngine(
+                    router=_StageReworkRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out2 = eng2.execute(
+                    prof_stage,
+                    Task(board_id="b1", key="STG-1", version=1, title="Set X to 42", description="Need 42", status="TO DO"),
+                )
+                self.assertEqual(out2.status, "published")
+                self.assertEqual(out2.attempts, 2)
+                self.assertIn("staging expected X=42", seen_edit_prompts[1])
             finally:
                 store.close()
 
