@@ -768,7 +768,6 @@ class WorkflowEngine:
         total_cost = 0.0
         history: list[dict[str, Any]] = []
         last_error = ""
-        stage_failures = 0
         tctx = self.store.get_task_context(profile.id, task.key) if hasattr(self.store, "get_task_context") else None
         tctx = tctx or {}
         task_root = self._task_dir_for(profile.id, task.key)
@@ -1149,12 +1148,14 @@ class WorkflowEngine:
                                     _save_task_ctx(bases=ws.bases)
                                     raw_triage = agent_meta.get("triage")
                                     triage_meta: dict[str, Any] = raw_triage if isinstance(raw_triage, dict) else {}
-                                    if agent_meta.get("action") == "already_done" and patch is None:
+                                    if agent_meta.get("action") in ("already_done", "obsolete") and patch is None:
+                                        act_status = str(agent_meta.get("action"))
                                         if not triage_applied and any(triage_meta.get(k) for k in ("title", "type", "labels", "priority", "summary")):
                                             _apply_triage(triage_meta, defer=False, suffix=f"triage-{attempt}")
                                             triage_applied = True
-                                        _sync_stage("done", f"already-done-{attempt}")
-                                        done_summary = str(agent_meta.get("summary") or "Уже реализовано в коде").strip()
+                                        _sync_stage("done", f"{act_status}-{attempt}")
+                                        default_done = "Неактуально / не требует правок в коде" if act_status == "obsolete" else "Уже реализовано в коде"
+                                        done_summary = str(agent_meta.get("summary") or default_done).strip()
                                         self.store.upsert_run(
                                             run_id=run_id,
                                             project_id=profile.id,
@@ -1163,7 +1164,7 @@ class WorkflowEngine:
                                             task_version=task.version,
                                             work_type=work_type,
                                             complexity=complexity,
-                                            status="already_done",
+                                            status=act_status,
                                             task_title=task.title,
                                             summary=done_summary,
                                             tokens_used=total_tokens,
@@ -1172,14 +1173,15 @@ class WorkflowEngine:
                                         )
                                         self.journal.emit(
                                             run_id, "triage", "confirmed",
-                                            {"model": model_used, "summary": done_summary, "action": "already_done"},
+                                            {"model": model_used, "summary": done_summary, "action": act_status},
                                             project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                                         )
                                         if hasattr(self.store, "delete_task_context"):
                                             cleanup_task_workspace_dir(self.store.delete_task_context(profile.id, task.key))
+                                        terminal_done = True
                                         return WorkflowOutcome(
                                             run_id=run_id,
-                                            status="already_done",
+                                            status=act_status,
                                             summary=done_summary,
                                             attempts=attempt,
                                             tokens_used=total_tokens,
@@ -1612,7 +1614,6 @@ class WorkflowEngine:
                                 attempt=attempt,
                             )
                             if not hook_res.ok:
-                                stage_failures += 1
                                 last_patch = patch
                                 stage_feedback = (
                                     f"{hook_res.summary}\n{hook_res.details[:800]}"
@@ -1638,7 +1639,7 @@ class WorkflowEngine:
                                     "failure": stage_feedback,
                                     "files_edited": changed_qpaths,
                                 })
-                                if attempt < max_attempts and stage_failures < 2:
+                                if attempt < max_attempts:
                                     self.store.upsert_run(
                                         run_id=run_id, project_id=profile.id, board_id=task.board_id,
                                         task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
@@ -1667,20 +1668,35 @@ class WorkflowEngine:
                             if "base branch drifted" not in str(pub_exc):
                                 raise
                             drift_msg = str(pub_exc)
+                            if conflict_plan is None:
+                                self._persist_checkpoint(profile, task.key, patch)
+                            handoff_summary = build_handoff_summary(
+                                task_key=task.key,
+                                cause=last_cause,
+                                edited_files=changed_qpaths,
+                                verify_summary=last_verify_summary,
+                                review_summary=last_review_summary,
+                                review_findings=last_review_findings,
+                                last_error=f"Target branch moved during publish ({drift_msg}); re-apply cleanly on fresh base.",
+                                previous_handoff=handoff_summary,
+                            )
+                            _save_task_ctx(bases=ws.bases)
                             self.journal.emit(
-                                run_id, "conflict", "rejected", {"reason": "base_drifted", "error": drift_msg},
+                                run_id, "conflict", "deferred", {"reason": "base_drifted", "error": drift_msg},
                                 project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                             )
-                            drift_summary = f"Не удалось опубликовать патч: базовая ветка обновилась ({drift_msg}). Требуется повтор."
+                            drift_summary = f"Базовая ветка обновилась во время публикации ({drift_msg}); возвращено в очередь на повтор."
                             self.store.upsert_run(
                                 run_id=run_id, project_id=profile.id, board_id=task.board_id,
                                 task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
-                                status="failed", summary=drift_summary, tokens_used=total_tokens, cost_usd=total_cost,
-                                is_backlog=is_backlog,
+                                status="deferred_infra", summary=drift_summary, task_title=task.title,
+                                tokens_used=total_tokens, cost_usd=total_cost, is_backlog=is_backlog,
                             )
+                            _sync_stage("ready", f"base-drifted-{attempt}")
                             return WorkflowOutcome(
-                                run_id=run_id, status="failed", summary=drift_summary,
+                                run_id=run_id, status="deferred_infra", summary=drift_summary,
                                 attempts=attempt, tokens_used=total_tokens, cost_usd=total_cost,
+                                final_task=task,
                             )
 
                         self._clear_checkpoint(profile, task.key)

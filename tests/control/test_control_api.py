@@ -2710,6 +2710,56 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(t3["delivery_status"]["badge_tone"], "attention")
             store.close()
 
+    def test_rejecting_task_approval_closes_as_obsolete_and_drift_reason(self):
+        from autofixer.control.service import AuthContext
+        from autofixer.core.models import ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            prof = ProjectProfile(
+                id="p-app",
+                tracker=TrackerConfig(board_id="b-app", type="memory"),
+                repos={"r": RepoConfig(alias="r", path=repo, base="main")},
+            )
+            service = ControlService(store=store, journal=journal, budgets=budgets, profiles=[prof])
+            ctrl = AuthContext(actor="op", scope="control")
+            read = AuthContext(actor="op", scope="read")
+
+            # 1) Manual rejection of a task approval closes task cleanly as obsolete/done (not stuck in needs_attention)
+            store.upsert_run(
+                run_id="r-ap1", project_id="p-app", board_id="b-app", task_key="AP-1",
+                task_version=1, work_type="feature", status="awaiting_approval", summary="Plan",
+            )
+            store.set_internal_task_stage("b-app", "AP-1", "ready_to_merge", project_id="p-app")
+            store.create_approval(
+                approval_id="ap-1", project_id="p-app", run_id="r-ap1",
+                kind="feature_plan", payload={"task_key": "AP-1"},
+            )
+            service.decide_approval(ctrl, "ap-1", decision="rejected")
+            run_after = store.get_run("r-ap1")
+            assert run_after is not None
+            self.assertEqual(run_after["status"], "obsolete")
+            it_after = store.get_internal_task("b-app", "AP-1")
+            assert it_after is not None
+            self.assertEqual(it_after["stage"], "done")
+
+            # 2) deferred_infra caused by base branch drift shows clear reason in feed
+            store.upsert_run(
+                run_id="r-drf", project_id="p-app", board_id="b-app", task_key="DRF-2",
+                task_version=1, work_type="bug", status="deferred_infra",
+                summary="Базовая ветка обновилась во время публикации (repo web: base branch drifted); возвращено в очередь.",
+            )
+            feed = {t["task_key"]: t for t in service.list_tasks(read, limit=20)["tasks"]}
+            self.assertEqual(feed["AP-1"]["simple_status"], "done")
+            self.assertEqual(feed["DRF-2"]["simple_status"], "ready")
+            self.assertEqual(feed["DRF-2"]["status_reason"], "Обновилась базовая ветка")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

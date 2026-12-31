@@ -2974,6 +2974,7 @@ class ControlService:
             run = self.store.get_run(updated["run_id"])
             if run is not None:
                 ticket_note = f" (follow-up {followup['ticket_key']})" if followup.get("ticket_key") else ""
+                is_rejected = decision != "approved"
                 self.store.upsert_run(
                     run_id=run["run_id"],
                     project_id=run["project_id"],
@@ -2982,9 +2983,23 @@ class ControlService:
                     task_version=run["task_version"],
                     work_type=run["work_type"],
                     complexity=run["complexity"],
-                    status="approved" if decision == "approved" else "rejected",
-                    summary=f"Approval {decision} by {auth.actor}{ticket_note}",
+                    status="approved" if not is_rejected else "obsolete",
+                    summary=(
+                        f"Отклонено оператором ({auth.actor}){ticket_note}"
+                        if is_rejected
+                        else f"Approval approved by {auth.actor}{ticket_note}"
+                    ),
                 )
+                if is_rejected and existing.get("kind") != "intake_routing" and hasattr(self.store, "set_internal_task_stage"):
+                    run_bid = str(run.get("board_id") or "")
+                    run_tk = str(run.get("task_key") or "")
+                    if run_bid and run_tk:
+                        self.store.set_internal_task_stage(
+                            run_bid,
+                            run_tk,
+                            "done",
+                            project_id=str(run.get("project_id") or ""),
+                        )
             self.journal.emit(
                 str(uuid4()),
                 "approval_" + decision,

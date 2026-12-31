@@ -321,6 +321,8 @@ def format_status_reason(
     gate = (gate_reason or "").strip()
 
     if last == "deferred_infra" or eff == "deferred_infra":
+        if "базовая ветка обновилась" in sum_low or "base branch drifted" in sum_low:
+            return "Обновилась базовая ветка"
         return "Ожидает сервис / VPN"
 
     if ss == "ready_to_merge" or eff in ("published", "ready_to_merge"):

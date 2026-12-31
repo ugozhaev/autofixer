@@ -1189,6 +1189,137 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_base_drift_requeues_stage_retries_to_max_and_triage_obsolete(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            _init_repo(
+                repo,
+                {
+                    "src/app.py": "X = 1\n",
+                    "tests/test_app.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                catalog = ModelCatalog(tiers={"w1": TierSpec("w1", "fake", "m-w")}, network=NetworkConfig())
+                base_repo = RepoConfig(
+                    alias="app",
+                    path=repo,
+                    base="main",
+                    read_paths=("src/**", "tests/**"),
+                    verify_commands=("python3 -m unittest discover -s tests",),
+                )
+
+                # 1) base branch drifted during publish -> deferred_infra (requeues cleanly, preserves checkpoint)
+                prof_drift = ProjectProfile(
+                    id="p-fix",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={"app": base_repo},
+                    models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=3),
+                )
+
+                class _EditOkRouter(ModelRouter):
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nClean."}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                        assert agentic is not None
+                        (agentic.workspace_dir / "app/src/app.py").write_text("X = 9\n", encoding="utf-8")
+                        return ProviderResult(reply={"text": "Set X=9"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
+
+                eng_d = WorkflowEngine(
+                    router=_EditOkRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                with patch.object(
+                    eng_d,
+                    "_publish_and_open_prs",
+                    side_effect=ValueError("repo app: base branch drifted from aaa111 to bbb222"),
+                ):
+                    out_d = eng_d.execute(
+                        prof_drift,
+                        Task(board_id="b1", key="DRF-1", version=1, title="Drift test", description="Fix", status="TO DO"),
+                    )
+                self.assertEqual(out_d.status, "deferred_infra")
+                self.assertIn("базовая ветка обновилась", out_d.summary.lower())
+                self.assertIsNotNone(store.get_flag("checkpoint:p-fix:DRF-1"))
+
+                # 2) stage_verify fails on attempts 1 and 2, succeeds on attempt 3 (no early cutoff at stage_failures < 2)
+                stage_cmd = (
+                    'python3 -c \'import json,sys; d=json.load(sys.stdin); '
+                    'ok = ("X = 33" in d.get("unified_diff", "")); '
+                    'print(json.dumps({"ok": ok, "summary": "ok" if ok else "expected X=33"})); '
+                    'sys.exit(0 if ok else 1)\''
+                )
+                prof_stg = ProjectProfile(
+                    id="p-fix",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={"app": base_repo},
+                    models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=3),
+                    autonomy=AutonomyPolicy(auto_merge="off", stage_verify_cmd=stage_cmd, stage_verify_timeout_s=15),
+                )
+                stg_edits = {"n": 0}
+
+                class _ThirdTimeCharmRouter(ModelRouter):
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nClean."}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                        assert agentic is not None
+                        stg_edits["n"] += 1
+                        val = "33" if stg_edits["n"] >= 3 else str(stg_edits["n"] + 10)
+                        (agentic.workspace_dir / "app/src/app.py").write_text(f"X = {val}\n", encoding="utf-8")
+                        return ProviderResult(reply={"text": f"Set X={val}"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
+
+                eng_s = WorkflowEngine(
+                    router=_ThirdTimeCharmRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out_s = eng_s.execute(
+                    prof_stg,
+                    Task(board_id="b1", key="STG-3", version=1, title="Need 33", description="Fix", status="TO DO"),
+                )
+                self.assertEqual(out_s.status, "published")
+                self.assertEqual(out_s.attempts, 3)
+
+                # 3) TICKET_ACTION: obsolete closes non-code remark cleanly as obsolete/done
+                class _ObsoleteRouter(ModelRouter):
+                    def invoke(self, **_kw):
+                        reply = (
+                            "TICKET_TITLE: Примечание из чата\n"
+                            "TICKET_TYPE: Task\n"
+                            "TICKET_ACTION: obsolete\n"
+                            "TICKET_SUMMARY: Это случайная реплика из треда, дефекта в коде нет.\n"
+                        )
+                        return ProviderResult(reply={"text": reply}, metadata={}, input_tokens=15, output_tokens=10), 0.01
+
+                eng_o = WorkflowEngine(
+                    router=_ObsoleteRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out_o = eng_o.execute(
+                    prof_drift,
+                    Task(board_id="b1", key="OBS-1", version=1, title="Не забыть сместить дату", description="Чат", status="TO DO"),
+                )
+                self.assertEqual(out_o.status, "obsolete")
+                it_obs = store.get_internal_task("b1", "OBS-1")
+                assert it_obs is not None
+                self.assertEqual(it_obs["stage"], "done")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
