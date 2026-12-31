@@ -3130,10 +3130,14 @@ class StateStore:
         *,
         project_id: str = "",
         title: str | None = None,
+        description: str | None = None,
         work_type: str | None = None,
         board_status: str | None = None,
     ) -> dict[str, Any] | None:
         now = _now_iso()
+        clean_desc = ""
+        if description is not None and description.strip() and not contains_secrets(description):
+            clean_desc = redact_text(description)[:10000]
         with self._lock:
             existing = self._conn.execute(
                 "SELECT * FROM internal_tasks WHERE board_id = ? AND task_key = ?",
@@ -3142,14 +3146,15 @@ class StateStore:
             if existing is None:
                 self._conn.execute(
                     "INSERT INTO internal_tasks("
-                    "board_id, task_key, project_id, stage, title, work_type, board_status, created_at, updated_at, synced_at"
-                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "board_id, task_key, project_id, stage, title, description, work_type, board_status, created_at, updated_at, synced_at"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         board_id,
                         task_key,
                         project_id,
                         stage,
                         self._sanitize_title(title or ""),
+                        clean_desc,
                         work_type or "bug",
                         board_status or "",
                         now,
@@ -3161,12 +3166,13 @@ class StateStore:
                 ex = dict(existing)
                 eff_pid = project_id or str(ex.get("project_id") or "")
                 eff_title = self._sanitize_title(title) if title is not None and title.strip() else str(ex.get("title") or "")
+                eff_desc = clean_desc or str(ex.get("description") or "")
                 eff_wt = work_type if work_type else str(ex.get("work_type") or "bug")
                 eff_bs = board_status if board_status is not None else str(ex.get("board_status") or "")
                 self._conn.execute(
-                    "UPDATE internal_tasks SET project_id=?, stage=?, title=?, work_type=?, board_status=?, updated_at=? "
+                    "UPDATE internal_tasks SET project_id=?, stage=?, title=?, description=?, work_type=?, board_status=?, updated_at=? "
                     "WHERE board_id=? AND task_key=?",
-                    (eff_pid, stage, eff_title, eff_wt, eff_bs, now, board_id, task_key),
+                    (eff_pid, stage, eff_title, eff_desc, eff_wt, eff_bs, now, board_id, task_key),
                 )
             self._conn.commit()
             row = self._conn.execute(

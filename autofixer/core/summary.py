@@ -1,6 +1,7 @@
 """Plain-language summaries for runs, approvals, notifications, and board comments."""
 from __future__ import annotations
 
+import html
 import re
 from typing import Any
 
@@ -265,23 +266,38 @@ def format_work_type_label(work_type: Any = "", task_type: Any = "") -> str:
     return ""
 
 
-def format_problem_brief(title: Any = "", description: Any = "", *, max_chars: int = 240) -> str:
-    """Return a concise single-line plain-text summary of the task problem for notifications."""
-    clean_title = _clean_text(_HTML_TAG_RE.sub(" ", str(title or "")))
-    clean_desc = _clean_text(_HTML_TAG_RE.sub(" ", str(description or "")))
-    if clean_desc.startswith("--- Исходное описание ---"):
-        clean_desc = clean_desc[len("--- Исходное описание ---") :].strip()
-    if clean_title and clean_desc:
-        if len(clean_title) < 40 and clean_title.lower() not in clean_desc.lower()[:80]:
-            combined = f"{clean_title} — {clean_desc}"
-        else:
-            combined = clean_title
-    else:
-        combined = clean_title or clean_desc
-    if len(combined) <= max_chars:
-        return combined
-    cut = combined[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
-    return (cut or combined[:max_chars]) + "…"
+def format_problem_brief(
+    title: Any = "",
+    description: Any = "",
+    *,
+    max_title_chars: int = 180,
+    max_desc_chars: int = 240,
+) -> str:
+    """Return concise plain-text lines describing the original task (title + brief original description)."""
+    clean_title = _clean_text(html.unescape(_HTML_TAG_RE.sub(" ", str(title or ""))))
+    raw_desc = html.unescape(_HTML_TAG_RE.sub(" ", str(description or "")))
+    raw_desc = _MD_NOISE_RE.sub("", raw_desc)
+    raw_desc = _FILE_LINK_RE.sub(r"\1", raw_desc).replace("**", "")
+    clean_desc = _clean_text(raw_desc)
+    if "--- Исходное описание ---" in clean_desc:
+        clean_desc = clean_desc.split("--- Исходное описание ---", 1)[1].strip()
+
+    def _cap(text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        return (cut or text[:limit]) + "…"
+
+    lines: list[str] = []
+    if clean_title:
+        lines.append(f"Задача: {_cap(clean_title, max_title_chars)}")
+    if clean_desc:
+        # Skip description line only if it is verbatim/almost identical to title
+        t_norm = clean_title.lower().rstrip(" .!?")
+        d_norm = clean_desc.lower().rstrip(" .!?")
+        if not t_norm or (d_norm != t_norm and not (len(d_norm) <= len(t_norm) + 8 and t_norm in d_norm)):
+            lines.append(f"Описание: {_cap(clean_desc, max_desc_chars)}")
+    return "\n".join(lines)
 
 
 def format_status_reason(

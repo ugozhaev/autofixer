@@ -53,7 +53,17 @@ class TestSupervisor(unittest.TestCase):
                 store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'run-live'", (old_ts,))
                 store._conn.commit()
 
-                # Published PR ready for manual merge
+                # Published PR ready for manual merge (description fetched lazily from tracker when absent in DB)
+                tracker.seed(
+                    Task(
+                        board_id="b1",
+                        key="APP-3",
+                        version=1,
+                        title="Фильтр профилей падает на пустой дате",
+                        description="<p>Пользователь выбирает фильтр по возрасту &gt; 18 и получает 500 при пустом поле даты рождения.</p>",
+                        status="TO DO",
+                    )
+                )
                 store.upsert_run(
                     run_id="run-pub",
                     project_id="app",
@@ -85,7 +95,8 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual(len(merges), 1)
                 self.assertEqual(merges[0][0], "run-pub")
                 self.assertIn("· Баг", merges[0][1])
-                self.assertIn("Проблема: Фильтр профилей падает на пустой дате", merges[0][1])
+                self.assertIn("Задача: Фильтр профилей падает на пустой дате", merges[0][1])
+                self.assertIn("Описание: Пользователь выбирает фильтр по возрасту > 18", merges[0][1])
 
                 # Second sweep must not duplicate notifications
                 r2 = sup.sweep(apply=True, stale_run_minutes=45)

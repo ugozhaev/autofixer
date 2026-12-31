@@ -487,6 +487,7 @@ def _run_poll_cycle(
                                 tk,
                                 project_id=pid,
                                 title=task_obj.title,
+                                description=task_obj.description,
                                 ticket_url=task_obj.url,
                                 task_type=task_obj.task_type,
                                 labels=task_obj.labels,
@@ -516,6 +517,7 @@ def _run_poll_cycle(
                             tk,
                             project_id=pid,
                             title=task_obj.title,
+                            description=task_obj.description,
                             ticket_url=task_obj.url,
                             task_type=task_obj.task_type,
                             labels=task_obj.labels,
@@ -750,7 +752,14 @@ def _run_poll_cycle(
             if claimed_tuple is None:
                 continue
             claimed, lease, _ = claimed_tuple
-            store.set_internal_task_stage(bid, claimed.key, "in_progress", project_id=profile.id)
+            store.set_internal_task_stage(
+                bid,
+                claimed.key,
+                "in_progress",
+                project_id=profile.id,
+                title=claimed.title or None,
+                description=claimed.description or None,
+            )
             try:
                 def _worker_merge_post_hook(
                     project_id: str, task_key: str, pr_urls: dict[str, str], actor: str

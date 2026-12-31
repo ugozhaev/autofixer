@@ -154,7 +154,7 @@ class SupervisorEngine:
         return True
 
     def _task_notification_context(self, run: dict[str, Any]) -> tuple[str, str]:
-        """Return (type_suffix, problem_line) for task-scoped Telegram notifications."""
+        """Return (type_suffix, task_brief_block) for task-scoped Telegram notifications."""
         bid = str(run.get("board_id") or "")
         tk = str(run.get("task_key") or "")
         it_row = (
@@ -162,16 +162,33 @@ class SupervisorEngine:
             if (bid and tk and hasattr(self.store, "get_internal_task"))
             else None
         )
+        title = str(run.get("task_title") or (it_row.get("title") if it_row else "") or "")
+        desc = str((it_row.get("description") if it_row else "") or "")
+        if not desc and bid and tk and bid in self.trackers_by_board:
+            try:
+                ext_task = self.trackers_by_board[bid].get_task(tk)
+                if ext_task is not None:
+                    title = title or str(getattr(ext_task, "title", "") or "")
+                    desc = str(getattr(ext_task, "description", "") or "")
+                    if desc and hasattr(self.store, "set_internal_task_stage") and it_row is not None:
+                        self.store.set_internal_task_stage(
+                            bid,
+                            tk,
+                            str(it_row.get("stage") or "ready_to_merge"),
+                            project_id=str(run.get("project_id") or it_row.get("project_id") or ""),
+                            title=title or None,
+                            description=desc,
+                        )
+            except Exception:
+                pass
         wt_label = format_work_type_label(
             run.get("work_type") or (it_row.get("work_type") if it_row else ""),
             it_row.get("task_type") if it_row else "",
         )
         type_suffix = f" · {wt_label}" if wt_label else ""
-        title = str(run.get("task_title") or (it_row.get("title") if it_row else "") or "")
-        desc = str((it_row.get("description") if it_row else "") or "")
         brief = format_problem_brief(title, desc)
-        problem_line = f"Проблема: {brief}\n" if brief else ""
-        return type_suffix, problem_line
+        problem_block = f"{brief}\n" if brief else ""
+        return type_suffix, problem_block
 
     def _safe_notify_once(self, flag_key: str, message: str, *, apply: bool) -> bool:
         """Send a deduplicated alert, falling back to direct notification if SQLite is unwritable (e.g. ENOSPC)."""
