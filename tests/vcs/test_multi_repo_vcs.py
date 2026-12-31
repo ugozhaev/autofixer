@@ -429,6 +429,53 @@ class TestMultiRepoVcs(unittest.TestCase):
                 check_repo_clean(missing_cfg)
             self.assertIn("refs/heads/team/does-not-exist", str(cm.exception))
 
+    def test_publish_multi_repo_picks_next_unused_branch_suffix_on_rework(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_a = root / "a"
+            repo_b = root / "b"
+            _init_repo(repo_a, {"src/a.py": "A = 1\n"})
+            _init_repo(repo_b, {"src/b.py": "B = 1\n"})
+            profile = ProjectProfile(
+                id="rework",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "a": RepoConfig(alias="a", path=repo_a, base="main", read_paths=("src/**",)),
+                    "b": RepoConfig(alias="b", path=repo_b, base="main", read_paths=("src/**",)),
+                },
+            )
+            with open_multi_repo_workspace(profile, "RW-96", 4) as ws1:
+                p1 = apply_edits(
+                    profile,
+                    ws1.files_by_repo(),
+                    [
+                        FileEdit("a", "src/a.py", "A = 1", "A = 2"),
+                        FileEdit("b", "src/b.py", "B = 1", "B = 2"),
+                    ],
+                )
+                pub1 = publish_multi_repo(profile, ws1.bases, p1, "RW-96", 4)
+            self.assertEqual(pub1.branch, "repair/rw-96-v4")
+
+            # Rework with same task_version=4 must NOT fail with git update-ref exit 128
+            with open_multi_repo_workspace(profile, "RW-96", 4) as ws2:
+                p2 = apply_edits(
+                    profile,
+                    ws2.files_by_repo(),
+                    [
+                        FileEdit("a", "src/a.py", "A = 1", "A = 3"),
+                        FileEdit("b", "src/b.py", "B = 1", "B = 3"),
+                    ],
+                )
+                pub2 = publish_multi_repo(profile, ws2.bases, p2, "RW-96", 4)
+            self.assertEqual(pub2.branch, "repair/rw-96-v4-r2")
+            self.assertNotEqual(pub2.commits["a"], pub1.commits["a"])
+            self.assertNotEqual(pub2.commits["b"], pub1.commits["b"])
+            # Original branch must remain untouched
+            old_a = git_run(repo_a, "rev-parse", "refs/heads/repair/rw-96-v4").decode().strip()
+            self.assertEqual(old_a, pub1.commits["a"])
+            new_b = git_run(repo_b, "rev-parse", "refs/heads/repair/rw-96-v4-r2").decode().strip()
+            self.assertEqual(new_b, pub2.commits["b"])
+
 
 if __name__ == "__main__":
     unittest.main()

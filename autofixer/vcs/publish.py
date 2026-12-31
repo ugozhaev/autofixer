@@ -502,6 +502,31 @@ def _verify_prepared_commit(
     return changed.issubset(set(expected_hashes))
 
 
+def _branch_ref_exists_in_repo(repo: RepoConfig, branch: str) -> bool:
+    """Return True if `branch` already exists locally or as a remote-tracking ref in `repo`."""
+    root = repo.path.resolve()
+    remote = repo.delivery.remote or "origin"
+    refs = (f"refs/heads/{branch}", f"refs/remotes/{remote}/{branch}")
+    out = git_run(root, "for-each-ref", "--format=%(refname)", *refs).decode().strip()
+    return bool(out)
+
+
+def _choose_unused_repair_branch(
+    profile: ProjectProfile,
+    affected: tuple[str, ...],
+    task_key: str,
+    task_version: int,
+) -> str:
+    """Pick `repair/<key>-v<version>` if unused across all affected repos, else `-r2`, `-r3`, ..."""
+    base_branch = repair_branch_name(task_key, task_version)
+    candidate = base_branch
+    for rev in range(2, 1000):
+        if not any(_branch_ref_exists_in_repo(profile.repos[alias], candidate) for alias in affected):
+            return candidate
+        candidate = f"{base_branch}-r{rev}"
+    raise RuntimeError(f"could not allocate unused repair branch for {task_key} v{task_version}")
+
+
 def publish_multi_repo(
     profile: ProjectProfile,
     bases: dict[str, str],
@@ -516,10 +541,10 @@ def publish_multi_repo(
     fail_after_repo: str | None = None,
 ) -> PublishResult:
     """Two-phase publish across all modified repos with durable recovery receipt."""
-    branch = repair_branch_name(task_key, task_version)
     affected = patch.affected_repos
     if not affected:
         raise ValueError("no modified repositories to publish")
+    branch = _choose_unused_repair_branch(profile, affected, task_key, task_version)
 
     # Phase 1: create commit objects in every affected repository (no ref mutations yet).
     prepared_commits: dict[str, str] = {}
