@@ -497,6 +497,30 @@ class StateStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def count_post_merge_checks(self, *, project_id: str | None = None) -> dict[str, int]:
+        """Return passed/failed/total counts of post_merge_check events."""
+        clauses = ["stage = 'post_merge_check'"]
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT state, COUNT(*) AS cnt FROM events WHERE {where} GROUP BY state",
+                params,
+            ).fetchall()
+        passed = 0
+        failed = 0
+        for row in rows:
+            st = str(row["state"] or "")
+            cnt = int(row["cnt"] or 0)
+            if st == "confirmed":
+                passed += cnt
+            elif st in ("rejected", "failed"):
+                failed += cnt
+        return {"passed": passed, "failed": failed, "total": passed + failed}
+
     def get_model_override(self, project_id: str | None = None) -> dict[str, str]:
         key = f"model_override:project:{project_id}" if project_id else "model_override:global"
         raw = self.get_flag(key)

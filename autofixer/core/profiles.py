@@ -28,7 +28,7 @@ VALID_RUNNER_KINDS = frozenset({"docker"})
 VALID_DELIVERY_MODES = frozenset({"local_only", "draft_pr"})
 VALID_DELIVERY_PROVIDERS = frozenset({"", "github", "forgejo", "bitbucket"})
 VALID_PROJECT_MODES = frozenset({"standard", "self_repair"})
-VALID_AUTO_MERGE_MODES = frozenset({"off", "all"})
+VALID_AUTO_MERGE_MODES = frozenset({"off", "safe", "all"})
 
 
 def _check_glob_list(
@@ -94,9 +94,54 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         "project.autonomy.require_human_merge_paths",
         allow_empty=True,
     )
+    raw_forbidden_topics = aut_raw.get("forbidden_topics", [])
+    if not isinstance(raw_forbidden_topics, list) or any(
+        not isinstance(x, str) or not x.strip() for x in raw_forbidden_topics
+    ):
+        raise ValueError("project.autonomy.forbidden_topics must be a list of non-empty strings")
+    forbidden_topics = tuple(dict.fromkeys(x.strip().lower() for x in raw_forbidden_topics))
+
+    raw_stage_cmd = aut_raw.get("stage_verify_cmd", "")
+    if not isinstance(raw_stage_cmd, str):
+        raise ValueError("project.autonomy.stage_verify_cmd must be a string")
+    stage_verify_timeout_s = _check_positive_int(
+        aut_raw.get("stage_verify_timeout_s", 300),
+        "project.autonomy.stage_verify_timeout_s",
+    )
+    if stage_verify_timeout_s > 1800:
+        raise ValueError("project.autonomy.stage_verify_timeout_s must be <= 1800")
+
+    raw_post_cmd = aut_raw.get("post_merge_check_cmd", "")
+    if not isinstance(raw_post_cmd, str):
+        raise ValueError("project.autonomy.post_merge_check_cmd must be a string")
+    raw_delays = aut_raw.get("post_merge_check_delays_min", [15, 60])
+    if not isinstance(raw_delays, list) or not raw_delays:
+        raise ValueError("project.autonomy.post_merge_check_delays_min must be a non-empty list of positive ints")
+    parsed_delays = tuple(
+        sorted(
+            {
+                _check_positive_int(d, "project.autonomy.post_merge_check_delays_min")
+                for d in raw_delays
+            }
+        )
+    )
+    auto_revert_fail = aut_raw.get("auto_revert_on_post_merge_failure", True)
+    if not isinstance(auto_revert_fail, bool):
+        raise ValueError("project.autonomy.auto_revert_on_post_merge_failure must be a boolean")
+    quiet_auto_merge = aut_raw.get("quiet_auto_merge_notifications", False)
+    if not isinstance(quiet_auto_merge, bool):
+        raise ValueError("project.autonomy.quiet_auto_merge_notifications must be a boolean")
+
     autonomy = AutonomyPolicy(
         auto_merge=auto_merge_mode,  # type: ignore[arg-type]
         require_human_merge_paths=req_human_paths,
+        forbidden_topics=forbidden_topics,
+        stage_verify_cmd=raw_stage_cmd.strip(),
+        stage_verify_timeout_s=stage_verify_timeout_s,
+        post_merge_check_cmd=raw_post_cmd.strip(),
+        post_merge_check_delays_min=parsed_delays,
+        auto_revert_on_post_merge_failure=auto_revert_fail,
+        quiet_auto_merge_notifications=quiet_auto_merge,
         report_language=str(aut_raw.get("report_language", "")).strip(),
     )
 

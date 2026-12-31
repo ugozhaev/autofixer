@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import tomllib
 from typing import Any
@@ -25,7 +26,7 @@ from .core.runtime_deploy import (
     get_runtime_deploy_status,
     load_runtime_deploy_config,
 )
-from .core.security import contains_secrets
+from .core.security import contains_secrets, redact_text
 from .llm.executor import AuthorExecutor, ContainerLLMProvider
 from .llm.router import ModelCatalog, ModelRouter, TierSpec
 from .observability.journal import EventJournal
@@ -337,6 +338,40 @@ def _apply_outcome_to_board(
                     )
             else:
                 adapter.transition(effective_task, done_col, idempotency_key=t_idem)
+
+
+def _classify_shared_board_candidate(
+    classifier: TaskClassifier,
+    candidate: Any,
+    board_profiles: list[ProjectProfile],
+    *,
+    journal: EventJournal,
+    board_id: str,
+) -> Any | None:
+    """Classify an unbound shared-board task without crashing the worker cycle on transient provider errors."""
+    run_id = str(uuid4())
+    try:
+        return classifier.classify(candidate, board_profiles, run_id=run_id)
+    except Exception as exc:
+        err_msg = redact_text(f"{type(exc).__name__}: {exc}")[:400]
+        try:
+            journal.emit(
+                run_id,
+                "classify",
+                "rejected",
+                {"board_id": board_id, "error": err_msg},
+                project_id=board_profiles[0].id if board_profiles else "",
+                run_id=run_id,
+                task_key=str(getattr(candidate, "key", "")),
+                task_version=int(getattr(candidate, "version", 1) or 1),
+            )
+        except Exception:
+            pass
+        print(
+            f"[autofixer] classifier failed for {board_id}/{getattr(candidate, 'key', '?')}: {err_msg}",
+            file=sys.stderr,
+        )
+        return None
 
 
 def _run_poll_cycle(
@@ -726,7 +761,15 @@ def _run_poll_cycle(
                     cached_skip = store.get_flag(skip_flag_key) or ""
                     if cached_skip.startswith(f"{candidate.version}:"):
                         continue
-                    decision = classifier.classify(candidate, board_profiles, run_id=str(uuid4()))
+                    decision = _classify_shared_board_candidate(
+                        classifier,
+                        candidate,
+                        board_profiles,
+                        journal=journal,
+                        board_id=bid,
+                    )
+                    if decision is None:
+                        continue
                     if decision.skip:
                         store.set_flag(skip_flag_key, f"{candidate.version}:{(decision.rationale or 'skipped')[:160]}")
                         store.set_internal_task_stage(bid, candidate.key, "deferred")
@@ -1651,6 +1694,7 @@ def main(argv: list[str] | None = None) -> int:
                 is_run_active_fn=_is_run_active,
                 state_dir=sdir,
                 lease_factory=lambda: LocalLease(sdir / "leases"),
+                hosting_factory=_hosting_factory,
                 runtime_deploy_hook=(
                     lambda sr_pid, sr_key: _runtime_deploy_call(
                         dry_run=False,

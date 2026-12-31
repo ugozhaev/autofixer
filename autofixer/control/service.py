@@ -424,10 +424,24 @@ class ControlService:
         eff_pol = self.budgets.effective_policy(p.id, p.budgets)
         eff_conc = self.budgets.effective_concurrency(p.id, p.max_concurrency)
         overrides = self.budgets.get_project_limit_overrides(p.id)
+        cb_reason = self.store.get_flag(f"auto_merge_paused:{p.id}") or ""
+        pm_stats = (
+            self.store.count_post_merge_checks(project_id=p.id)
+            if hasattr(self.store, "count_post_merge_checks")
+            else {"passed": 0, "failed": 0, "total": 0}
+        )
         item: dict[str, Any] = {
             "id": p.id,
             "mode": p.mode,
             "paused": self.budgets.is_paused(p.id),
+            "autonomy": {
+                "auto_merge": p.autonomy.auto_merge,
+                "auto_merge_paused": bool(cb_reason),
+                "auto_merge_pause_reason": cb_reason,
+                "stage_verify_enabled": bool(p.autonomy.stage_verify_cmd),
+                "post_merge_check_enabled": bool(p.autonomy.post_merge_check_cmd),
+                "post_merge_stats": pm_stats,
+            },
             "workspace_root": self._workspace_root(p),
             "repos": {
                 alias: {
@@ -621,6 +635,36 @@ class ControlService:
         return self._serialize_project(
             prof, day=day, active_by_project=active_by_project, polls=polls, msg_counts=msg_counts, include_detail=True
         )
+
+    def resume_project_auto_merge(
+        self,
+        auth: AuthContext,
+        project_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Reset a project's auto-merge circuit breaker after operator review of a post-merge regression."""
+        self._require_scope(auth, "control")
+        if project_id not in self.profiles:
+            raise NotFoundError(f"project not found: {project_id}")
+
+        def _do() -> dict[str, Any]:
+            was_paused = self.store.delete_flag(f"auto_merge_paused:{project_id}")
+            self.journal.emit(
+                str(uuid4()),
+                "auto_merge_resumed",
+                "confirmed",
+                {"project_id": project_id, "was_paused": was_paused, "actor": auth.actor},
+                project_id=project_id,
+            )
+            return {
+                "ok": True,
+                "project_id": project_id,
+                "was_paused": was_paused,
+                "project": self.get_project_detail(auth, project_id),
+            }
+
+        return self._run_idempotent(f"resume_auto_merge:{project_id}", idempotency_key, _do)
 
     def _compact_approval(self, ap: dict[str, Any]) -> dict[str, Any]:
         return {

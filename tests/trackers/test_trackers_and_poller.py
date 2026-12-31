@@ -777,6 +777,44 @@ class TestTrackersAndPoller(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_shared_board_classifier_timeout_does_not_crash_poll_cycle(self):
+        from autofixer.cli import _classify_shared_board_candidate
+        from autofixer.core.models import ProjectProfile, RepoConfig
+        from autofixer.observability.journal import EventJournal
+        from autofixer.observability.store import StateStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                p1 = ProjectProfile(
+                    id="p1",
+                    tracker=TrackerConfig(board_id="b-shared", type="memory"),
+                    repos={"app": RepoConfig("app", Path(tmp))},
+                )
+
+                class _TimeoutClassifier:
+                    def classify(self, task, profiles, *, run_id=""):
+                        raise OSError("provider request failed: <urlopen error [Errno 110] Connection timed out>")
+
+                cand = Task(board_id="b-shared", key="SH-1", version=2, title="Unbound task", description="", status="TO DO")
+                res = _classify_shared_board_candidate(
+                    _TimeoutClassifier(),  # type: ignore[arg-type]
+                    cand,
+                    [p1],
+                    journal=journal,
+                    board_id="b-shared",
+                )
+                self.assertIsNone(res)
+                events = store.list_events(limit=5)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["stage"], "classify")
+                self.assertEqual(events[0]["state"], "rejected")
+                self.assertEqual(events[0]["task_key"], "SH-1")
+                self.assertIn("Connection timed out", str(events[0]["details"]))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

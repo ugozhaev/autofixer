@@ -2449,6 +2449,21 @@ class TestControlApi(unittest.TestCase):
             feed3 = {t["task_key"]: t for t in service.list_tasks(auth, limit=20)["tasks"]}
             self.assertEqual(feed3["PM-4"]["simple_status"], "unlabeled")
             self.assertEqual(service.get_task_detail(auth, "p-meta", "PM-4")["task"]["simple_status"], "unlabeled")
+
+            # Project autonomy exposes circuit breaker & post_merge_stats, and resume endpoint resets it
+            store.set_flag("auto_merge_paused:p-meta", "PM-9: fatal error")
+            journal.emit(str(uuid4()), "post_merge_check", "confirmed", {"ok": True}, project_id="p-meta")
+            journal.emit(str(uuid4()), "post_merge_check", "rejected", {"ok": False}, project_id="p-meta")
+            pdet = service.get_project_detail(auth, "p-meta")
+            self.assertTrue(pdet["autonomy"]["auto_merge_paused"])
+            self.assertIn("PM-9", pdet["autonomy"]["auto_merge_pause_reason"])
+            self.assertEqual(pdet["autonomy"]["post_merge_stats"], {"passed": 1, "failed": 1, "total": 2})
+
+            ctrl_auth = AuthContext(actor="op", scope="control")
+            resumed = service.resume_project_auto_merge(ctrl_auth, "p-meta")
+            self.assertTrue(resumed["ok"])
+            self.assertTrue(resumed["was_paused"])
+            self.assertFalse(resumed["project"]["autonomy"]["auto_merge_paused"])
             store.close()
 
 

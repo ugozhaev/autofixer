@@ -435,6 +435,57 @@ edit_paths = ["src/**"]
             finally:
                 store.close()
 
+    def test_autonomy_safe_mode_forbidden_topics_and_hooks_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            valid = root / "valid.toml"
+            valid.write_text(
+                'schema_version = 1\n'
+                '[project]\nid = "safe-app"\n'
+                '[project.autonomy]\n'
+                'auto_merge = "safe"\n'
+                'forbidden_topics = ["Billing", "payment", "billing"]\n'
+                'require_human_merge_paths = ["**/tariffs/**", "**/auth/**"]\n'
+                'stage_verify_cmd = "/opt/checks/stage.sh"\n'
+                'stage_verify_timeout_s = 180\n'
+                'post_merge_check_cmd = "/opt/checks/prod.sh"\n'
+                'post_merge_check_delays_min = [60, 15, 15]\n'
+                'auto_revert_on_post_merge_failure = true\n'
+                'quiet_auto_merge_notifications = true\n'
+                '[tracker]\nboard_id = "b1"\ntype = "local"\n'
+                f'[repos.app]\npath = "{repo_dir}"\n',
+                encoding="utf-8",
+            )
+            prof = load_profile(valid)
+            self.assertEqual(prof.autonomy.auto_merge, "safe")
+            self.assertEqual(prof.autonomy.forbidden_topics, ("billing", "payment"))
+            self.assertEqual(prof.autonomy.require_human_merge_paths, ("**/tariffs/**", "**/auth/**"))
+            self.assertEqual(prof.autonomy.stage_verify_cmd, "/opt/checks/stage.sh")
+            self.assertEqual(prof.autonomy.stage_verify_timeout_s, 180)
+            self.assertEqual(prof.autonomy.post_merge_check_cmd, "/opt/checks/prod.sh")
+            self.assertEqual(prof.autonomy.post_merge_check_delays_min, (15, 60))
+            self.assertTrue(prof.autonomy.auto_revert_on_post_merge_failure)
+            self.assertTrue(prof.autonomy.quiet_auto_merge_notifications)
+
+            for bad_name, snippet in [
+                ("bad_mode.toml", 'auto_merge = "always"\n'),
+                ("bad_timeout.toml", 'stage_verify_timeout_s = 0\n'),
+                ("huge_timeout.toml", 'stage_verify_timeout_s = 9999\n'),
+                ("bad_delay.toml", 'post_merge_check_delays_min = [-5]\n'),
+                ("empty_delay.toml", 'post_merge_check_delays_min = []\n'),
+            ]:
+                bad = root / bad_name
+                bad.write_text(
+                    'schema_version = 1\n[project]\nid = "bad-app"\n[project.autonomy]\n'
+                    + snippet
+                    + f'[repos.app]\npath = "{repo_dir}"\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError, msg=bad_name):
+                    load_profile(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

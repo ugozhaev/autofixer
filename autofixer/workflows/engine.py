@@ -19,7 +19,7 @@ from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..runners.base import VerificationRunner
 from ..vcs.hosting.base import push_branch_for_pr
-from ..vcs.merge import evaluate_auto_merge_eligibility, execute_run_merge_chain
+from ..vcs.merge import evaluate_auto_merge_eligibility, execute_run_merge_chain, match_forbidden_topic
 from ..vcs.patch import collect_patch_from_dir, validate_edit_path
 from ..vcs.publish import (
     ConflictResolutionSeed,
@@ -30,6 +30,7 @@ from ..vcs.publish import (
     publish_multi_repo,
 )
 from ..vcs.workspace import MultiRepoWorkspace, open_multi_repo_workspace
+from .hooks import run_external_check_hook
 from .reviewer import IndependentReviewer, MAX_REVIEWER_SESSION_TURNS
 from .stages import (
     MAX_WORKER_SESSION_TURNS,
@@ -346,6 +347,47 @@ class WorkflowEngine:
             cost_usd=total_cost,
             is_backlog=is_backlog,
         )
+        staging_passed = True
+        staging_summary = ""
+        if profile.autonomy.stage_verify_cmd and pr_urls:
+            stage_payload = {
+                "project_id": profile.id,
+                "board_id": task.board_id,
+                "task_key": task.key,
+                "task_title": task.title,
+                "run_id": run_id,
+                "branch": branch,
+                "commits": commits,
+                "pr_urls": pr_urls,
+                "files": {a: sorted(fs) for a, fs in sorted(patch.files_by_repo.items())},
+            }
+            hook_res = run_external_check_hook(
+                profile.autonomy.stage_verify_cmd,
+                stage_payload,
+                timeout_s=profile.autonomy.stage_verify_timeout_s,
+            )
+            staging_passed = hook_res.ok
+            staging_summary = hook_res.summary
+            self.journal.emit(
+                str(uuid4()),
+                "stage_verify",
+                "confirmed" if hook_res.ok else "rejected",
+                {
+                    "ok": hook_res.ok,
+                    "summary": hook_res.summary,
+                    "details": hook_res.details[:1000],
+                    "returncode": hook_res.returncode,
+                    "timed_out": hook_res.timed_out,
+                    "branch": branch,
+                },
+                project_id=profile.id,
+                run_id=run_id,
+                task_key=task.key,
+                task_version=task.version,
+                attempt=attempt,
+            )
+
+        circuit_breaker_tripped = bool(self.store.get_flag(f"auto_merge_paused:{profile.id}"))
         decision = evaluate_auto_merge_eligibility(
             profile,
             patch=patch,
@@ -353,6 +395,8 @@ class WorkflowEngine:
             verify_passed=True,
             review_approved=True,
             pr_urls=pr_urls,
+            staging_passed=staging_passed,
+            circuit_breaker_tripped=circuit_breaker_tripped,
         )
         if not decision.eligible or self.hosting_factory is None:
             if profile.autonomy.auto_merge != "off" and pr_urls:
@@ -360,7 +404,16 @@ class WorkflowEngine:
                     run_id,
                     "auto_merge",
                     "info",
-                    {"eligible": False, "reason": decision.reason, "matched_paths": list(decision.matched_paths)},
+                    {
+                        "eligible": False,
+                        "reason": decision.reason,
+                        "matched_paths": list(decision.matched_paths),
+                        "prod_files_count": decision.prod_files_count,
+                        "test_files_count": decision.test_files_count,
+                        "staging_passed": staging_passed,
+                        "staging_summary": staging_summary,
+                        "circuit_breaker_tripped": circuit_breaker_tripped,
+                    },
                     project_id=profile.id,
                     run_id=run_id,
                     task_key=task.key,
@@ -620,6 +673,55 @@ class WorkflowEngine:
     ) -> WorkflowOutcome:
         raw_original_description = task.description
         task = self._prepare_ticket_context(profile, task)
+        matched_forbidden = match_forbidden_topic(
+            f"{task.title}\n{raw_original_description}\n{task.description}",
+            profile.autonomy.forbidden_topics,
+        )
+        if matched_forbidden:
+            excl_summary = f"Задача исключена политикой проекта (запрещённая тема: «{matched_forbidden}»)."
+            self.store.upsert_run(
+                run_id=run_id,
+                project_id=profile.id,
+                board_id=task.board_id,
+                task_key=task.key,
+                task_version=task.version,
+                work_type=work_type,
+                complexity=complexity,
+                status="deferred",
+                summary=excl_summary,
+                task_title=task.title,
+                ticket_url=task.url,
+                sprint_id=task.sprint_id,
+                is_backlog=is_backlog,
+            )
+            if hasattr(self.store, "set_internal_task_stage"):
+                try:
+                    self.store.set_internal_task_stage(
+                        task.board_id,
+                        task.key,
+                        "deferred",
+                        project_id=profile.id,
+                        title=task.title or None,
+                    )
+                except Exception:
+                    pass
+            self.journal.emit(
+                str(uuid4()),
+                "triage",
+                "rejected",
+                {"forbidden_topic": matched_forbidden, "summary": excl_summary},
+                project_id=profile.id,
+                run_id=run_id,
+                task_key=task.key,
+                task_version=task.version,
+            )
+            return WorkflowOutcome(
+                run_id=run_id,
+                status="deferred",
+                summary=excl_summary,
+                attempts=0,
+                final_task=task,
+            )
         self.store.upsert_run(
             run_id=run_id,
             project_id=profile.id,

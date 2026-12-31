@@ -160,6 +160,7 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/v1/projects": {"get": {"summary": "List configured projects with daily usage and last poll", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/projects/{project_id}": {"get": {"summary": "Get detailed project configuration, usage, repos, and recent events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/projects/{project_id}/limits": {"post": {"summary": "Set or reset runtime project budget and concurrency limit overrides", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/projects/{project_id}/autonomy/resume-auto-merge": {"post": {"summary": "Reset a tripped auto-merge circuit breaker for a project", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/models": {
                 "get": {"summary": "List catalog model tiers, global defaults, and active runtime model overrides", "responses": {"200": {"description": "OK"}}},
                 "post": {"summary": "Set or reset global runtime model overrides (worker, reviewer, fast)", "responses": {"200": {"description": "OK"}}},
@@ -872,6 +873,16 @@ class ControlHttpServer:
                             project_id,
                             limits={k: v for k, v in body.items() if k != "reset"} if not body.get("reset") else None,
                             reset=bool(body.get("reset", False)),
+                            idempotency_key=idem,
+                        )
+                        self._send_json(200, res)
+                    elif path.startswith("/api/v1/projects/") and path.endswith("/autonomy/resume-auto-merge"):
+                        project_id = urllib.parse.unquote(
+                            path[len("/api/v1/projects/") : -len("/autonomy/resume-auto-merge")]
+                        )
+                        res = outer.service.resume_project_auto_merge(
+                            auth,
+                            project_id,
                             idempotency_key=idem,
                         )
                         self._send_json(200, res)

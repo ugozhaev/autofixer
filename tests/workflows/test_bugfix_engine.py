@@ -866,6 +866,159 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_safe_auto_merge_blacklist_forbidden_topics_staging_hook_and_revert_chain(self):
+        from autofixer.vcs.merge import create_revert_pr_chain
+        from autofixer.workflows.hooks import run_external_check_hook
+
+        # 1) External check hook: JSON pass/fail, non-JSON fallback, timeout
+        ok_res = run_external_check_hook(
+            'python3 -c \'import json,sys; d=json.load(sys.stdin); print(json.dumps({"ok": True, "summary": "ok " + d["task_key"]}))\'',
+            {"task_key": "T-1"},
+            timeout_s=10,
+        )
+        self.assertTrue(ok_res.ok)
+        self.assertEqual(ok_res.summary, "ok T-1")
+
+        fail_res = run_external_check_hook(
+            'python3 -c \'import json; print(json.dumps({"ok": False, "summary": "500 on /api"}))\'',
+            {"task_key": "T-1"},
+            timeout_s=10,
+        )
+        self.assertFalse(fail_res.ok)
+        self.assertIn("500 on /api", fail_res.summary)
+
+        to_res = run_external_check_hook("sleep 2", {}, timeout_s=1)
+        self.assertFalse(to_res.ok)
+        self.assertTrue(to_res.timed_out)
+
+        # 2) Safe auto-merge eligibility: allows routine prod+test, blocks migrations, sensitive paths, staging fail, circuit breaker
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            _init_repo(
+                repo,
+                {
+                    "src/app.py": "X = 1\n",
+                    "src/tariffs/calc.py": "RATE = 10\n",
+                    "db/migrations/001.sql": "SELECT 1;\n",
+                    "tests/test_app.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            prof = ProjectProfile(
+                id="safeproj",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "app": RepoConfig(
+                        alias="app",
+                        path=repo,
+                        base="main",
+                        delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/app", target_branch="main"),
+                    )
+                },
+                autonomy=AutonomyPolicy(
+                    auto_merge="safe",
+                    forbidden_topics=("биллинг", "billing"),
+                    require_human_merge_paths=("**/tariffs/**",),
+                ),
+            )
+            p_routine = PatchSet(
+                files_by_repo={"app": {"src/app.py": "X = 2\n", "tests/test_app.py": "# ok\n"}},
+                unified_diff="",
+            )
+            d_ok = evaluate_auto_merge_eligibility(
+                prof, patch=p_routine, work_type="bug", verify_passed=True, review_approved=True,
+                pr_urls={"app": "https://github.com/org/app/pull/1"}, staging_passed=True,
+            )
+            self.assertTrue(d_ok.eligible)
+            self.assertEqual(d_ok.prod_files_count, 1)
+            self.assertEqual(d_ok.test_files_count, 1)
+
+            d_stg = evaluate_auto_merge_eligibility(
+                prof, patch=p_routine, work_type="bug", verify_passed=True, review_approved=True,
+                pr_urls={"app": "https://github.com/org/app/pull/1"}, staging_passed=False,
+            )
+            self.assertFalse(d_stg.eligible)
+            self.assertIn("staging", d_stg.reason)
+
+            d_cb = evaluate_auto_merge_eligibility(
+                prof, patch=p_routine, work_type="bug", verify_passed=True, review_approved=True,
+                pr_urls={"app": "https://github.com/org/app/pull/1"}, circuit_breaker_tripped=True,
+            )
+            self.assertFalse(d_cb.eligible)
+            self.assertIn("circuit breaker", d_cb.reason)
+
+            p_tariff = PatchSet(files_by_repo={"app": {"src/tariffs/calc.py": "RATE = 11\n"}}, unified_diff="")
+            d_tar = evaluate_auto_merge_eligibility(
+                prof, patch=p_tariff, work_type="bug", verify_passed=True, review_approved=True,
+                pr_urls={"app": "https://github.com/org/app/pull/2"},
+            )
+            self.assertFalse(d_tar.eligible)
+            self.assertIn("app/src/tariffs/calc.py", d_tar.matched_paths)
+
+            p_mig = PatchSet(files_by_repo={"app": {"db/migrations/001.sql": "SELECT 2;\n"}}, unified_diff="")
+            d_mig = evaluate_auto_merge_eligibility(
+                prof, patch=p_mig, work_type="bug", verify_passed=True, review_approved=True,
+                pr_urls={"app": "https://github.com/org/app/pull/3"},
+            )
+            self.assertFalse(d_mig.eligible)
+            self.assertIn("app/db/migrations/001.sql", d_mig.matched_paths)
+
+            # 3) Forbidden topic pre-check defers task before LLM invocation
+            llm_called = [False]
+            catalog = ModelCatalog(tiers={"w1": TierSpec("w1", "fake", "m-w")}, network=NetworkConfig())
+
+            class _FailIfCalledRouter(ModelRouter):
+                def invoke(self, **_kw):
+                    llm_called[0] = True
+                    raise AssertionError("LLM must not be called for forbidden topic")
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                engine = WorkflowEngine(
+                    router=_FailIfCalledRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out = engine.execute(
+                    prof,
+                    Task(board_id="b1", key="BILL-1", version=1, title="Ошибка биллинга при оплате", description="Списывает дважды", status="TO DO"),
+                )
+                self.assertEqual(out.status, "deferred")
+                self.assertFalse(llm_called[0])
+                self.assertIn("биллинг", out.summary)
+
+                # 4) create_revert_pr_chain creates a clean revert branch & PR without touching main worktree
+                (repo / "src/app.py").write_text("X = 999\n", encoding="utf-8")
+                git_run(repo, "add", "src/app.py")
+                git_run(repo, "commit", "-m", "bad fix")
+                bad_sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+                opened_prs: list[tuple[str, str]] = []
+
+                class _FakeHost:
+                    def open_draft_pr(self, *, repo_cfg, branch, title, body, sibling_prs=None, merge_order=()):
+                        opened_prs.append((branch, title))
+                        return "https://github.com/org/app/pull/99"
+
+                rev = create_revert_pr_chain(
+                    prof,
+                    run={"run_id": "run12345678", "task_key": "SAFE-7", "repos": {"app": bad_sha}},
+                    reason="500 spike on /app",
+                    hosting_factory=lambda _p: _FakeHost(),
+                    push_remote=False,
+                )
+                self.assertTrue(rev["ok"], rev)
+                self.assertEqual(rev["pr_urls"], {"app": "https://github.com/org/app/pull/99"})
+                self.assertEqual(len(opened_prs), 1)
+                reverted_content = git_run(repo, "show", f"{rev['branch']}:src/app.py").decode("utf-8")
+                self.assertEqual(reverted_content, "X = 1\n")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,11 @@
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `140/140 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Docker suite (`bash check.sh all`):** `144/144 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Автономная проверка на стенде, безопасный авто-мердж и пост-контроль прода (`vcs/merge.py`, `workflows/hooks.py`, `workflows/engine.py`, `workflows/supervisor.py`, `core/profiles.py`, `control/service.py`, `cli.py`):**
+  - В `[project.autonomy]` добавлены `auto_merge = "safe"`, `forbidden_topics` (жёсткое исключение тем до редактирования), `stage_verify_cmd` (внешний пре-мердж хук стенда JSON→JSON), `post_merge_check_cmd` + `post_merge_check_delays_min`, `auto_revert_on_post_merge_failure` и `quiet_auto_merge_notifications`.
+  - В режиме `auto_merge = "safe"` автоматически мерджатся проверенные PR вне чёрного списка (`require_human_merge_paths` + миграции БД, SQL и конфиги деплоя/CI). При провале пост-проверки прода супервайзер ставит авто-мердж проекта на паузу (`auto_merge_paused:<project>`), создаёт `revert`-PR (`create_revert_pr_chain`) и шлёт алерт; в Control API добавлены `post_merge_stats` и `POST /api/v1/projects/{id}/autonomy/resume-auto-merge`.
+  - Классификация общих досок в `cli.py` защищена от таймаутов провайдера: единичный сбой не роняет цикл воркера.
 - **Разметка типов, причины статусов и детекция `already_done` (`core/summary.py`, `workflows/stages.py`, `workflows/engine.py`, `control/service.py`, `control/web/`, `clients/herdr-mod/main.js`):**
   - В single-pass триаж добавлено действие `TICKET_ACTION: already_done`: если задача уже реализована в коде, воркер переводит её в `done` (`runs.status = "already_done"`) без правок и без ложного откладывания.
   - В API (`/api/v1/tasks`, `/api/v1/tasks/{project}/{key}`), Web UI и панель Herdr добавлены бейджи типа (`Баг`/`Фича`/`Задача`…) и короткие причины для статусов `Готово`, `Отложено` и `Требует внимания` (`Уже реализовано в коде`, `PR смерджен`, `Закрыто на доске`, `Отложено: фича`, `Ошибка выполнения` и т.д.).

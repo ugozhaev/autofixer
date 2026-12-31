@@ -6,7 +6,7 @@ from typing import Any, Literal
 WorkType = Literal["bug", "feature", "chore", "research", "needs_info", "manual"]
 ComplexityTier = Literal["low", "medium", "high"]
 DeliveryMode = Literal["local_only", "draft_pr"]
-AutoMergeMode = Literal["off", "all"]
+AutoMergeMode = Literal["off", "safe", "all"]
 RunnerKind = Literal["docker"]
 ProjectMode = Literal["standard", "self_repair"]
 
@@ -29,6 +29,13 @@ QUEUE_COLUMN_NAMES: frozenset[str] = frozenset({"Не размечено", "В �
 class AutonomyPolicy:
     auto_merge: AutoMergeMode = "off"
     require_human_merge_paths: tuple[str, ...] = ()
+    forbidden_topics: tuple[str, ...] = ()
+    stage_verify_cmd: str = ""
+    stage_verify_timeout_s: int = 300
+    post_merge_check_cmd: str = ""
+    post_merge_check_delays_min: tuple[int, ...] = (15, 60)
+    auto_revert_on_post_merge_failure: bool = True
+    quiet_auto_merge_notifications: bool = False
     report_language: str = ""
 
 

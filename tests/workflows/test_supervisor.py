@@ -395,6 +395,89 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_post_merge_check_pass_and_regression_trips_circuit_breaker_and_alerts(self):
+        from autofixer.core.models import AutonomyPolicy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+            (repo / "src/a.py").write_text("X = 2\n", encoding="utf-8")
+            git_run(repo, "add", "src/a.py")
+            git_run(repo, "commit", "-m", "bad merged change")
+            bad_sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP"))
+                # Command returns ok=True for APP-OK and ok=False for APP-BAD
+                check_cmd = (
+                    'python3 -c \'import json,sys; d=json.load(sys.stdin); '
+                    'ok = (d["task_key"] == "APP-OK"); '
+                    'print(json.dumps({"ok": ok, "summary": "0 errors" if ok else "PHP Fatal in src/a.py"}))\''
+                )
+                profile = ProjectProfile(
+                    id="app",
+                    tracker=tracker.config,
+                    repos={"svc": RepoConfig("svc", repo, base="main")},
+                    autonomy=AutonomyPolicy(
+                        auto_merge="safe",
+                        post_merge_check_cmd=check_cmd,
+                        post_merge_check_delays_min=(15,),
+                        auto_revert_on_post_merge_failure=True,
+                        quiet_auto_merge_notifications=True,
+                    ),
+                )
+                old_ts = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat().replace("+00:00", "Z")
+                store.upsert_run(
+                    run_id="r-ok", project_id="app", board_id="b1", task_key="APP-OK", task_version=1,
+                    status="merged", branch="repair/app-ok-v1", repos={"svc": bad_sha},
+                    task_title="Clean fix",
+                )
+                store.upsert_run(
+                    run_id="r-bad", project_id="app", board_id="b1", task_key="APP-BAD", task_version=1,
+                    status="merged", branch="repair/app-bad-v1", repos={"svc": bad_sha},
+                    task_title="Broken fix",
+                )
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id IN ('r-ok', 'r-bad')", (old_ts,))
+                store._conn.commit()
+
+                alerts: list[str] = []
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[profile],
+                    trackers_by_board={"b1": tracker},
+                    notify_fn=alerts.append,
+                )
+                rep = sup.sweep(apply=True)
+                self.assertEqual(len(rep["post_merge_checks"]), 2)
+                by_key = {x["task_key"]: x for x in rep["post_merge_checks"]}
+                self.assertTrue(by_key["APP-OK"]["ok"])
+                self.assertFalse(by_key["APP-BAD"]["ok"])
+                self.assertTrue(by_key["APP-BAD"]["revert"]["ok"])
+
+                # Circuit breaker tripped & alert fired ONLY for regression (not for APP-OK)
+                self.assertIsNotNone(store.get_flag("auto_merge_paused:app"))
+                self.assertEqual(len(alerts), 1)
+                self.assertIn("Ошибка в проде", alerts[0])
+                self.assertIn("PHP Fatal", alerts[0])
+                self.assertEqual(store.count_post_merge_checks(project_id="app"), {"passed": 1, "failed": 1, "total": 2})
+
+                # Second sweep deduplicates already-checked windows
+                rep2 = sup.sweep(apply=True)
+                self.assertEqual(rep2["post_merge_checks"], [])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

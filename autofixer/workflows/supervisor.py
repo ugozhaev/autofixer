@@ -23,8 +23,10 @@ from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
 from ..trackers.outbox import flush_tracker_outbox, safe_post_comment, safe_transition
+from ..vcs.merge import create_revert_pr_chain
 from ..vcs.publish import check_merge_conflicts, recover_interrupted_publications
 from ..vcs.workspace import git_run
+from .hooks import run_external_check_hook
 from .stages import cleanup_task_workspace_dir
 
 DONE_STATUSES = frozenset({"done", "closed", "resolved", "готово", "закрыта", "закрыт", "выполнено"})
@@ -110,6 +112,7 @@ class SupervisorEngine:
         max_crash_requeues: int = 2,
         temp_dir: Path | None = None,
         disk_check_fn: Callable[[], dict[str, Any]] | None = None,
+        hosting_factory: Callable[[str], Any] | None = None,
     ):
         self.store = store
         self.journal = journal
@@ -130,6 +133,7 @@ class SupervisorEngine:
         self.max_crash_requeues = max(0, int(max_crash_requeues))
         self.temp_dir = Path(temp_dir) if temp_dir is not None else None
         self.disk_check_fn = disk_check_fn
+        self.hosting_factory = hosting_factory
 
     def _notify_once(
         self,
@@ -403,6 +407,7 @@ class SupervisorEngine:
             "stale_sessions": [],
             "merged_prs": [],
             "pr_conflicts": [],
+            "post_merge_checks": [],
             "runtime_deploy": [],
             "notifications": [],
             "errors": [],
@@ -855,7 +860,25 @@ class SupervisorEngine:
                 else ""
             )
             type_suffix, problem_line = self._task_notification_context(run)
-            msg = f"[Autofixer · На мердж] {run['project_id']} · {run['task_key']}{type_suffix}\n{problem_line}{human}{pr_block}"
+            gate_note = ""
+            try:
+                run_evs = self.store.list_events(run_id=rid, limit=15)
+                for ev in run_evs:
+                    if ev.get("stage") == "stage_verify" and ev.get("state") == "rejected":
+                        det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                        s_sum = str(det.get("summary") or "").strip()
+                        if s_sum:
+                            gate_note = f"Стенд: {s_sum}\n"
+                            break
+                    if ev.get("stage") == "auto_merge":
+                        det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                        r_txt = str(det.get("reason") or "").strip()
+                        if r_txt and det.get("eligible") is False:
+                            gate_note = f"Ручной мердж: {r_txt}\n"
+                            break
+            except Exception:
+                pass
+            msg = f"[Autofixer · На мердж] {run['project_id']} · {run['task_key']}{type_suffix}\n{problem_line}{gate_note}{human}{pr_block}"
             if self._notify_once(flag, msg, apply=apply, merge_run_id=(rid if pr_map else "")):
                 report["notifications"].append({
                     "type": "published",
@@ -865,6 +888,116 @@ class SupervisorEngine:
                     "branch": run["branch"],
                     "pr_urls": pr_map,
                 })
+
+        # 3b. Post-merge production verification, trust telemetry, circuit breaker, and auto-revert.
+        for run in self.store.list_runs(limit=40):
+            if run.get("status") != "merged":
+                continue
+            pid = str(run.get("project_id") or "")
+            prof = self.profiles.get(pid)
+            if prof is None or not prof.autonomy.post_merge_check_cmd:
+                continue
+            merged_dt = _parse_iso(str(run.get("updated_at") or ""))
+            if merged_dt is None:
+                continue
+            elapsed_min = (now - merged_dt).total_seconds() / 60.0
+            if elapsed_min > 7 * 24 * 60:
+                continue
+            rid = str(run["run_id"])
+            tk = str(run.get("task_key") or "")
+            diff_files = sorted(
+                {
+                    ln[6:].strip()
+                    for ln in str(run.get("diff_text") or "").splitlines()
+                    if ln.startswith("+++ b/")
+                }
+            )
+            for window_min in prof.autonomy.post_merge_check_delays_min:
+                if elapsed_min < window_min:
+                    continue
+                check_flag = f"supervisor:post_merge:{rid}:{window_min}"
+                if self.store.get_flag(check_flag) is not None:
+                    continue
+                if not apply:
+                    report["post_merge_checks"].append(
+                        {"project_id": pid, "task_key": tk, "run_id": rid, "window_min": window_min, "status": "due"}
+                    )
+                    continue
+                payload = {
+                    "project_id": pid,
+                    "board_id": str(run.get("board_id") or ""),
+                    "task_key": tk,
+                    "task_title": str(run.get("task_title") or ""),
+                    "run_id": rid,
+                    "branch": str(run.get("branch") or ""),
+                    "commits": run.get("repos") or {},
+                    "pr_urls": run.get("pr_urls") or {},
+                    "files": diff_files,
+                    "merged_at": str(run.get("updated_at") or ""),
+                    "window_min": window_min,
+                }
+                hook_res = run_external_check_hook(
+                    prof.autonomy.post_merge_check_cmd,
+                    payload,
+                    timeout_s=prof.autonomy.stage_verify_timeout_s,
+                )
+                self.store.set_flag(check_flag, "ok" if hook_res.ok else "fail")
+                revert_info: dict[str, Any] = {}
+                if not hook_res.ok:
+                    self.store.set_flag(f"auto_merge_paused:{pid}", f"{tk}: {hook_res.summary}"[:240])
+                    if prof.autonomy.auto_revert_on_post_merge_failure:
+                        try:
+                            revert_info = create_revert_pr_chain(
+                                prof,
+                                run=run,
+                                reason=hook_res.summary,
+                                hosting_factory=self.hosting_factory,
+                            )
+                        except Exception as exc:
+                            revert_info = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
+                    type_suffix, problem_line = self._task_notification_context(run)
+                    rev_prs = revert_info.get("pr_urls") if isinstance(revert_info.get("pr_urls"), dict) else {}
+                    rev_block = (
+                        "\nRevert PR:\n" + "\n".join(f"- {a}: {u}" for a, u in sorted(rev_prs.items()))
+                        if rev_prs
+                        else ""
+                    )
+                    self._notify_once(
+                        f"supervisor:post_merge_alert:{rid}:{window_min}",
+                        f"[Autofixer · Ошибка в проде] {pid} · {tk}{type_suffix}\n"
+                        f"{problem_line}"
+                        f"Пост-проверка (+{window_min} мин) провалена: {hook_res.summary}\n"
+                        f"Авто-мердж проекта «{pid}» поставлен на паузу.{rev_block}",
+                        apply=True,
+                    )
+                self.journal.emit(
+                    str(uuid4()),
+                    "post_merge_check",
+                    "confirmed" if hook_res.ok else "rejected",
+                    {
+                        "window_min": window_min,
+                        "ok": hook_res.ok,
+                        "summary": hook_res.summary,
+                        "details": hook_res.details[:1000],
+                        "timed_out": hook_res.timed_out,
+                        **({"revert": revert_info} if revert_info else {}),
+                    },
+                    project_id=pid,
+                    run_id=rid,
+                    task_key=tk,
+                    task_version=int(run.get("task_version") or 1),
+                )
+                report["post_merge_checks"].append(
+                    {
+                        "project_id": pid,
+                        "task_key": tk,
+                        "run_id": rid,
+                        "window_min": window_min,
+                        "ok": hook_res.ok,
+                        "summary": hook_res.summary,
+                        **({"revert": revert_info} if revert_info else {}),
+                    }
+                )
 
         # 4. Cleanup persistent ticket workspaces, expired /tmp orphans, and stale Git worktrees.
         if apply:
