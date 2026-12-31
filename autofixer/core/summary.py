@@ -359,6 +359,12 @@ def format_status_reason(
             return "Исключено политикой"
         if wt == "feature":
             return "Отложено: фича"
+        if wt == "research":
+            return "Отложено: исследование"
+        if wt == "manual":
+            return "Отложено: ручная задача"
+        if wt == "chore":
+            return "Отложено: не задача на код"
         return "Отложено после разбора"
 
     if ss == "needs_attention" or eff in (

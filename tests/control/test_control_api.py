@@ -2760,6 +2760,48 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(feed["DRF-2"]["status_reason"], "Обновилась базовая ветка")
             store.close()
 
+    def test_shared_board_unbound_tasks_prefer_standard_project_and_deferred_work_type_reasons(self):
+        from autofixer.control.service import AuthContext
+        from autofixer.core.models import ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            tcfg = TrackerConfig(board_id="b-shared", type="memory")
+            prof_self = ProjectProfile(
+                id="autofixer-self",
+                mode="self_repair",
+                tracker=tcfg,
+                repos={"r": RepoConfig(alias="r", path=repo, base="main")},
+            )
+            prof_prod = ProjectProfile(
+                id="th-parser",
+                mode="standard",
+                tracker=tcfg,
+                repos={"r": RepoConfig(alias="r", path=repo, base="main")},
+            )
+            # Intentionally pass self_repair first (alphabetical order)
+            service = ControlService(store=store, journal=journal, budgets=budgets, profiles=[prof_self, prof_prod])
+            read = AuthContext(actor="op", scope="read")
+
+            store.sync_external_task("b-shared", "SH-1", title="Research spike", task_type="Task")
+            store.set_internal_task_stage("b-shared", "SH-1", "deferred", work_type="research")
+            store.sync_external_task("b-shared", "SH-2", title="Manual QA", task_type="Task")
+            store.set_internal_task_stage("b-shared", "SH-2", "deferred", work_type="manual")
+
+            feed = {t["task_key"]: t for t in service.list_tasks(read, limit=20)["tasks"]}
+            self.assertEqual(feed["SH-1"]["project_id"], "th-parser")
+            self.assertEqual(feed["SH-1"]["work_type_label"], "Исследование")
+            self.assertEqual(feed["SH-1"]["status_reason"], "Отложено: исследование")
+            self.assertEqual(feed["SH-2"]["project_id"], "th-parser")
+            self.assertEqual(feed["SH-2"]["work_type_label"], "Ручная")
+            self.assertEqual(feed["SH-2"]["status_reason"], "Отложено: ручная задача")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

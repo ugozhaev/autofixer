@@ -117,7 +117,7 @@ class TaskClassifier:
             "Never skip a real bug, feature, or code task just because the ticket is brief — the coding agent can inspect the codebase itself.\n"
             "Reply in plain text with these lines:\n"
             "project: <project_id or skip>\n"
-            "type: bug|feature|chore\n"
+            "type: bug|feature|chore|research|manual\n"
             "confidence: <0.0..1.0>\n"
             "reason: <one short sentence>\n\n"
             f"Projects:\n{_format_projects_text(candidate_profiles)}\n\n"
@@ -131,9 +131,15 @@ class TaskClassifier:
             confidence = _parse_float(kv.get("confidence", ""), default=0.85)
             rationale = (kv.get("reason") or kv.get("rationale") or "").strip()
             if raw_project.lower() in ("skip", "none", "ignore", "null", "-"):
+                raw_skip_wt = (kv.get("type") or kv.get("work_type") or "").strip().lower()
+                skip_wt: WorkType = (
+                    raw_skip_wt  # type: ignore[assignment]
+                    if raw_skip_wt in ("research", "manual", "chore", "feature")
+                    else "manual"
+                )
                 return True, TriageDecision(
                     project_id="",
-                    work_type="manual",
+                    work_type=skip_wt,
                     complexity="low",
                     confidence=confidence,
                     rationale=rationale or "skipped by model",

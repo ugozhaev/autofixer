@@ -802,7 +802,23 @@ def _run_poll_cycle(
                         continue
                     if decision.skip:
                         store.set_flag(skip_flag_key, f"{candidate.version}:{(decision.rationale or 'skipped')[:160]}")
-                        store.set_internal_task_stage(bid, candidate.key, "deferred")
+                        fallback_profs = sorted(
+                            board_profiles,
+                            key=lambda p: (1 if p.mode == "self_repair" else 0, -len(p.repos), p.id),
+                        )
+                        skip_pid = decision.project_id or fallback_profs[0].id
+                        skip_wt = (
+                            decision.work_type
+                            if decision.work_type in ("research", "manual", "chore", "feature")
+                            else "manual"
+                        )
+                        store.set_internal_task_stage(
+                            bid,
+                            candidate.key,
+                            "deferred",
+                            project_id=skip_pid,
+                            work_type=skip_wt,
+                        )
                         continue
                     if not decision.project_id:
                         continue

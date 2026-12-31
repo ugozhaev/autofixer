@@ -816,7 +816,10 @@ class ControlService:
                 run_board_keys.add((bid, tk))
 
         board_primary_profile: dict[str, ProjectProfile] = {}
-        for p in self.profiles.values():
+        for p in sorted(
+            self.profiles.values(),
+            key=lambda prof: (1 if prof.mode == "self_repair" else 0, -len(prof.repos), prof.id),
+        ):
             for tcfg in p.all_trackers:
                 board_primary_profile.setdefault(tcfg.board_id, p)
         if project_id and project_id in self.profiles:

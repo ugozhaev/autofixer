@@ -224,6 +224,69 @@ class TestCliWiring(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_shared_board_skip_saves_work_type_and_product_project_and_sync_maps_task_types(self):
+        from autofixer.core.models import TriageDecision
+
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            store = StateStore(tmp_p / "state.db")
+            try:
+                # 1) sync_external_task derives initial work_type from task_type instead of always defaulting to 'bug'
+                r_story = store.sync_external_task("b1", "T-1", title="New feature", task_type="Story")
+                r_task = store.sync_external_task("b1", "T-2", title="Checklist", task_type="Task")
+                r_bug = store.sync_external_task("b1", "T-3", title="Crash", task_type="Bug")
+                self.assertEqual(r_story["work_type"], "feature")
+                self.assertEqual(r_task["work_type"], "chore")
+                self.assertEqual(r_bug["work_type"], "bug")
+
+                # 2) Shared board classifier skip persists work_type (e.g. research) and non-self_repair project_id
+                journal = EventJournal(store)
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b-shared", type="memory", project="THP"))
+                tracker.seed(
+                    Task(board_id="b-shared", key="THP-764", version=1, title="Исследовать ошибки", description="", status="TO DO", task_type="Task")
+                )
+                prof_self = ProjectProfile(
+                    id="autofixer-self",
+                    mode="self_repair",
+                    tracker=tracker.config,
+                    repos={"core": RepoConfig("core", tmp_p)},
+                )
+                prof_prod = ProjectProfile(
+                    id="th-parser",
+                    mode="standard",
+                    tracker=tracker.config,
+                    repos={"web": RepoConfig("web", tmp_p)},
+                )
+                poller = MultiBoardPoller([tracker])
+                catalog = ModelCatalog.load(root / "examples/models.toml")
+                skip_dec = TriageDecision(
+                    project_id="",
+                    work_type="research",
+                    complexity="low",
+                    confidence=0.95,
+                    rationale="Research spike, no code change",
+                    needs_confirmation=False,
+                    skip=True,
+                )
+                with (
+                    patch("autofixer.cli.check_disk_space", return_value={"ok": True, "checks": []}),
+                    patch("autofixer.cli.AuthorExecutor.preflight", return_value=None),
+                    patch("autofixer.cli._classify_shared_board_candidate", return_value=skip_dec),
+                ):
+                    _run_poll_cycle(
+                        profiles=[prof_self, prof_prod], poller=poller, store=store, journal=journal,
+                        budgets=budgets, state_dir=tmp_p, apply=True, catalog=catalog,
+                    )
+                it = store.get_internal_task("b-shared", "THP-764")
+                assert it is not None
+                self.assertEqual(it["stage"], "deferred")
+                self.assertEqual(it["work_type"], "research")
+                self.assertEqual(it["project_id"], "th-parser")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

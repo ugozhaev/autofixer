@@ -3172,7 +3172,17 @@ class StateStore:
                 else:
                     init_stage = "unlabeled"
                     init_pid = project_id
-                    init_wtype = "feature" if task_type.lower() == "feature" else "bug"
+                    tt_low = (task_type or "").strip().lower()
+                    if tt_low in ("feature", "story"):
+                        init_wtype = "feature"
+                    elif tt_low in ("task", "chore"):
+                        init_wtype = "chore"
+                    elif tt_low == "research":
+                        init_wtype = "research"
+                    elif tt_low == "manual":
+                        init_wtype = "manual"
+                    else:
+                        init_wtype = "bug"
                 self._conn.execute(
                     "INSERT INTO internal_tasks("
                     "board_id, task_key, project_id, stage, title, description, ticket_url, task_type, work_type, "
