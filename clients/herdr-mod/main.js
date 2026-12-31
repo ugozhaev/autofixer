@@ -2711,6 +2711,16 @@ export default class AutofixerPanel extends View {
           const preview = reasonText
             ? (!previewBase ? reasonText : (previewBase.toLowerCase().startsWith(reasonText.toLowerCase()) ? previewBase : `${reasonText} — ${previewBase}`))
             : previewBase;
+          const dsBadge = String(task.delivery_status?.badge || "").trim();
+          const dsTone = String(task.delivery_status?.badge_tone || "queued");
+          const dsCol =
+            dsTone === "done"
+              ? t.done
+              : dsTone === "problem"
+                ? t.blocked
+                : dsTone === "attention"
+                  ? (t.accent || t.working)
+                  : t.muted;
           const cardId = `af-task-${task.project_id}-${task.task_key}`;
 
           return v_flex()
@@ -2800,6 +2810,22 @@ export default class AutofixerPanel extends View {
                     .font_medium()
                     .text_color(col)
                     .child(badge)
+                )
+                .when(Boolean(dsBadge), (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .px(4)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(9.5)
+                      .font_semibold()
+                      .text_color(dsCol)
+                      .child(dsBadge)
+                  )
                 )
                 .child(div().flex_1().min_w(0))
                 .when(msgCount > 0, (el) =>
@@ -3133,6 +3159,99 @@ export default class AutofixerPanel extends View {
         const detWtLabel = String(task.work_type_label || detWtFallback || "").trim();
         const detWtCol = detWtRaw === "bug" ? t.working : detWtRaw === "feature" ? (t.accent || t.working) : t.muted;
         const detReason = String(task.status_reason || "").trim();
+        const detDs = task.delivery_status || null;
+        const detDsSteps = detDs
+          ? (() => {
+              const sv = detDs.stage_verify || {};
+              const pr = detDs.pr || {};
+              const mg = detDs.merge || {};
+              const pm = detDs.post_merge || {};
+              const pmExp = Number(pm.expected || 0);
+              const pmPass = Number(pm.passed || 0);
+              const toneCol = (st) =>
+                st === "done" ? t.done : st === "problem" ? t.blocked : st === "attention" ? (t.accent || t.working) : t.muted;
+              return [
+                {
+                  label: sv.status === "passed" ? "Стенд ✓" : sv.status === "failed" ? "Стенд ✗" : "Стенд —",
+                  col: toneCol(sv.status === "passed" ? "done" : sv.status === "failed" ? "problem" : "muted"),
+                },
+                {
+                  label: pr.status === "merged" ? `PR ✓ (${pr.count || 0})` : pr.status === "open" ? `PR (${pr.count || 0})` : "PR —",
+                  col: toneCol(pr.status === "merged" ? "done" : pr.status === "open" ? "attention" : "problem"),
+                },
+                {
+                  label:
+                    mg.status === "auto_merged"
+                      ? "Автомердж ✓"
+                      : mg.status === "merged"
+                        ? "Мердж ✓"
+                        : mg.status === "paused"
+                          ? "Мердж ⏸"
+                          : mg.status === "manual"
+                            ? "Ручной мердж"
+                            : mg.status === "blocked"
+                              ? "Мердж ✗"
+                              : "Ждёт мерджа",
+                  col: toneCol(
+                    mg.status === "auto_merged" || mg.status === "merged"
+                      ? "done"
+                      : mg.status === "paused" || mg.status === "blocked"
+                        ? "problem"
+                        : mg.status === "manual"
+                          ? "attention"
+                          : "muted"
+                  ),
+                },
+                {
+                  label:
+                    pm.status === "passed"
+                      ? `Прод ✓ ${pmExp ? `${pmPass}/${pmExp}` : ""}`.trim()
+                      : pm.status === "failed"
+                        ? "Прод ✗"
+                        : pm.status === "partial"
+                          ? `Прод ✓ ${pmPass}/${pmExp}`
+                          : pm.status === "pending"
+                            ? `Прод ⏳ 0/${pmExp}`
+                            : "Прод —",
+                  col: toneCol(
+                    pm.status === "passed"
+                      ? "done"
+                      : pm.status === "failed"
+                        ? "problem"
+                        : pm.status === "partial" || pm.status === "pending"
+                          ? "attention"
+                          : "muted"
+                  ),
+                },
+              ];
+            })()
+          : [];
+        const detDsNotes = detDs
+          ? (() => {
+              const out = [];
+              if (detDs.stage_verify?.summary) out.push(`Стенд: ${detDs.stage_verify.summary}`);
+              if (detDs.merge?.reason && detDs.merge?.status !== "merged" && detDs.merge?.status !== "auto_merged") {
+                out.push(`Гейт: ${detDs.merge.reason}`);
+              }
+              const pm = detDs.post_merge || {};
+              const checks = Array.isArray(pm.checks) ? pm.checks : [];
+              const byWin = new Map(checks.map((c) => [Number(c.window_min || 0), c]));
+              const wins = Array.isArray(pm.windows) && pm.windows.length ? pm.windows : [...byWin.keys()];
+              if (pm.status && pm.status !== "none" && wins.length) {
+                const parts = wins.map((w) => {
+                  const c = byWin.get(Number(w));
+                  if (!c) return `+${w}м ⏳`;
+                  return `+${w}м ${c.ok ? "✓" : "✗"}${c.summary ? ` (${c.summary})` : ""}`;
+                });
+                out.push(`Прод: ${parts.join(" · ")}`);
+              }
+              const rev = detDs.revert_pr_urls && typeof detDs.revert_pr_urls === "object" ? Object.entries(detDs.revert_pr_urls) : [];
+              if (rev.length) {
+                out.push(`Откат PR: ${rev.map(([a, u]) => `${a}: ${u}`).join(", ")}`);
+              }
+              return out;
+            })()
+          : [];
         return el
           .child(
             v_flex()
@@ -3226,6 +3345,57 @@ export default class AutofixerPanel extends View {
                     .text_size(10.5)
                     .text_color(t.foreground)
                     .child(`Причина: ${detReason}`)
+                )
+              )
+              .when(detDsSteps.length > 0, (b) =>
+                b.child(
+                  v_flex()
+                    .w_full()
+                    .min_w(0)
+                    .gap(4)
+                    .px(6)
+                    .py(5)
+                    .rounded(4)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(4)
+                        .children(
+                          detDsSteps.flatMap((st, idx) => {
+                            const chip = div()
+                              .flex_none()
+                              .px(5)
+                              .py(1)
+                              .rounded(4)
+                              .bg(t.raised)
+                              .border_1()
+                              .border_color(t.border)
+                              .text_size(9.5)
+                              .font_semibold()
+                              .text_color(st.col)
+                              .child(st.label);
+                            return idx > 0
+                              ? [div().flex_none().text_size(9.5).text_color(t.dim).child("→"), chip]
+                              : [chip];
+                          })
+                        )
+                    )
+                    .children(
+                      detDsNotes.map((line) =>
+                        div()
+                          .w_full()
+                          .min_w(0)
+                          .whitespace_normal()
+                          .text_size(10)
+                          .text_color(t.muted)
+                          .child(line)
+                      )
+                    )
                 )
               )
               .when(Array.isArray(task.blocked_by) && task.blocked_by.length > 0, (b) =>

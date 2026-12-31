@@ -383,6 +383,203 @@ def format_status_reason(
     return ""
 
 
+def build_delivery_status(
+    *,
+    events: list[dict[str, Any]],
+    run_status: str = "",
+    simple_status: str = "",
+    pr_urls: dict[str, str] | None = None,
+    expected_post_merge_windows: tuple[int, ...] = (),
+    stage_verify_enabled: bool = False,
+    post_merge_enabled: bool = False,
+    auto_merge_mode: str = "off",
+    auto_merge_paused: bool = False,
+) -> dict[str, Any] | None:
+    """Summarize staging, PR, merge gate, post-merge prod checks, and auto-revert state for a run."""
+    pr_map = dict(pr_urls or {})
+    r_st = (run_status or "").strip().lower()
+    s_st = (simple_status or "").strip().lower()
+    has_delivery_context = (
+        bool(events)
+        or bool(pr_map)
+        or r_st in ("published", "ready_to_merge", "merged")
+        or s_st == "ready_to_merge"
+    )
+    if not has_delivery_context:
+        return None
+
+    stage_status = "none"
+    stage_summary = ""
+    stage_at = ""
+
+    gate_reason = ""
+    gate_eligible: bool | None = None
+    merge_at = ""
+    merged_actor = ""
+    is_merged = r_st == "merged"
+
+    post_checks_by_win: dict[int, dict[str, Any]] = {}
+    post_checks_unkeyed: list[dict[str, Any]] = []
+    revert_pr_urls: dict[str, str] = {}
+
+    for ev in events:
+        st = str(ev.get("stage") or "")
+        state = str(ev.get("state") or "")
+        at = str(ev.get("occurred_at") or "")
+        raw_det = ev.get("details")
+        det: dict[str, Any] = raw_det if isinstance(raw_det, dict) else {}
+
+        if st == "stage_verify":
+            ok_val = bool(det.get("ok")) if "ok" in det else (state == "confirmed")
+            stage_status = "passed" if ok_val else "failed"
+            stage_summary = str(det.get("summary") or "")[:240]
+            stage_at = at
+        elif st == "auto_merge":
+            if state == "rejected":
+                gate_eligible = False
+                blockers = det.get("blockers")
+                if isinstance(blockers, list) and blockers:
+                    gate_reason = "; ".join(str(b) for b in blockers[:3])[:240]
+                elif det.get("reason"):
+                    gate_reason = str(det.get("reason"))[:240]
+            elif "eligible" in det:
+                gate_eligible = bool(det.get("eligible"))
+                if not gate_eligible:
+                    gate_reason = str(det.get("reason") or "")[:240]
+                else:
+                    gate_reason = ""
+        elif st == "pr_merged" and state == "confirmed":
+            is_merged = True
+            merge_at = at
+            merged_actor = str(det.get("actor") or "")
+        elif st == "post_merge_check":
+            ok_val = bool(det.get("ok")) if "ok" in det else (state == "confirmed")
+            win_raw = det.get("window_min")
+            win = int(win_raw) if isinstance(win_raw, int) else (int(win_raw) if isinstance(win_raw, str) and win_raw.isdigit() else 0)
+            entry = {
+                "window_min": win,
+                "ok": ok_val,
+                "summary": str(det.get("summary") or "")[:240],
+                "at": at,
+            }
+            if win > 0:
+                post_checks_by_win[win] = entry
+            else:
+                post_checks_unkeyed.append(entry)
+        elif st == "auto_revert":
+            raw_rev = det.get("revert_pr_urls")
+            if isinstance(raw_rev, dict):
+                for alias, url in raw_rev.items():
+                    if url:
+                        revert_pr_urls[str(alias)] = str(url)
+
+    checks = [post_checks_by_win[w] for w in sorted(post_checks_by_win)] + post_checks_unkeyed
+    passed_cnt = sum(1 for c in checks if c["ok"])
+    failed_cnt = sum(1 for c in checks if not c["ok"])
+    expected_cnt = len(expected_post_merge_windows) if post_merge_enabled else 0
+
+    if is_merged:
+        merge_status = "auto_merged" if merged_actor == "autofixer:auto_merge" else "merged"
+    elif auto_merge_paused and auto_merge_mode != "off":
+        merge_status = "paused"
+    elif gate_eligible is False:
+        g_low = gate_reason.lower()
+        if any(tok in g_low for tok in ("require_human", "high-risk", "migration", "deploy", "manual", "policy")):
+            merge_status = "manual"
+        else:
+            merge_status = "blocked"
+    elif auto_merge_mode == "off":
+        merge_status = "manual"
+    else:
+        merge_status = "ready"
+
+    if not is_merged and not checks:
+        pm_status = "none"
+    elif failed_cnt > 0:
+        pm_status = "failed"
+    elif expected_cnt > 0:
+        if passed_cnt >= expected_cnt:
+            pm_status = "passed"
+        elif passed_cnt > 0:
+            pm_status = "partial"
+        else:
+            pm_status = "pending"
+    elif passed_cnt > 0:
+        pm_status = "passed"
+    else:
+        pm_status = "none"
+
+    pr_status = "merged" if is_merged else ("open" if pr_map else "missing")
+
+    # Determine concise Russian badge + semantic tone for feed card
+    badge = ""
+    badge_tone = "queued"
+    if revert_pr_urls or pm_status == "failed":
+        badge = "Прод ✗ · откат" if revert_pr_urls else "Прод ✗"
+        badge_tone = "problem"
+    elif is_merged:
+        if pm_status == "passed":
+            badge = f"Прод ✓ {passed_cnt}/{expected_cnt}" if expected_cnt > 0 else "Прод ✓"
+            badge_tone = "done"
+        elif pm_status == "partial":
+            badge = f"Прод ✓ {passed_cnt}/{expected_cnt}"
+            badge_tone = "attention"
+        elif pm_status == "pending":
+            badge = f"Прод ⏳ 0/{expected_cnt}"
+            badge_tone = "attention"
+        else:
+            badge = "Автосмерджено" if merge_status == "auto_merged" else "Смерджено"
+            badge_tone = "done"
+    else:
+        if stage_status == "failed":
+            badge = "Стенд ✗"
+            badge_tone = "problem"
+        elif merge_status == "paused":
+            badge = "Пауза авто-мерджа"
+            badge_tone = "problem"
+        elif merge_status == "manual" and gate_reason:
+            badge = "Ручной мердж"
+            badge_tone = "attention"
+        elif pr_status == "missing" and s_st == "ready_to_merge":
+            badge = "Нет PR"
+            badge_tone = "problem"
+        elif stage_status == "passed":
+            badge = "Стенд ✓"
+            badge_tone = "done"
+        elif stage_verify_enabled and s_st == "ready_to_merge":
+            badge = "Без стенда"
+            badge_tone = "queued"
+
+    return {
+        "stage_verify": {
+            "status": stage_status,
+            "summary": stage_summary,
+            "at": stage_at,
+        },
+        "pr": {
+            "status": pr_status,
+            "count": len(pr_map),
+        },
+        "merge": {
+            "status": merge_status,
+            "reason": gate_reason,
+            "at": merge_at,
+        },
+        "post_merge": {
+            "status": pm_status,
+            "passed": passed_cnt,
+            "failed": failed_cnt,
+            "expected": expected_cnt,
+            "windows": list(expected_post_merge_windows),
+            "checks": checks,
+        },
+        "revert_pr_urls": revert_pr_urls,
+        "badge": badge,
+        "badge_tone": badge_tone,
+        "gate_reason": gate_reason,
+    }
+
+
 def format_run_summary(run: dict[str, Any]) -> str:
     """Render a run row into a clean, concise plain-language Russian summary."""
     status = str(run.get("status") or "")

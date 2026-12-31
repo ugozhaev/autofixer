@@ -2503,6 +2503,123 @@ class TestControlApi(unittest.TestCase):
             self.assertFalse(resumed["project"]["autonomy"]["auto_merge_paused"])
             store.close()
 
+    def test_delivery_status_surfaces_staging_merge_and_post_merge_windows(self):
+        from autofixer.control.service import AuthContext
+        from autofixer.core.models import AutonomyPolicy, ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            prof = ProjectProfile(
+                id="p-deliv",
+                tracker=TrackerConfig(board_id="b-deliv", type="memory"),
+                repos={"r": RepoConfig(alias="r", path=repo, base="main")},
+                autonomy=AutonomyPolicy(
+                    auto_merge="safe",
+                    stage_verify_cmd="echo ok",
+                    post_merge_check_cmd="echo ok",
+                    post_merge_check_delays_min=(5, 30),
+                ),
+            )
+            service = ControlService(store=store, journal=journal, budgets=budgets, profiles=[prof])
+            auth = AuthContext(actor="op", scope="read")
+
+            # 1) On merge: auto_merge rejected (manual), then stage_verify passed later -> still keeps manual gate reason
+            store.upsert_run(
+                run_id="r-m1", project_id="p-deliv", board_id="b-deliv", task_key="DLV-1",
+                task_version=1, work_type="bug", status="published",
+                pr_urls={"r": "https://example/pr/1"}, summary="Fix tariff check",
+            )
+            journal.emit(
+                str(uuid4()), "auto_merge", "info",
+                {"eligible": False, "reason": "touches require_human_merge_paths"},
+                project_id="p-deliv", run_id="r-m1", task_key="DLV-1",
+            )
+            journal.emit(
+                str(uuid4()), "stage_verify", "confirmed",
+                {"ok": True, "summary": "php7.4 ok; phpunit ok"},
+                project_id="p-deliv", run_id="r-m1", task_key="DLV-1",
+            )
+
+            # 2) Auto-merged: +5m passed, +30m still pending -> partial 1/2
+            store.upsert_run(
+                run_id="r-m2", project_id="p-deliv", board_id="b-deliv", task_key="DLV-2",
+                task_version=1, work_type="bug", status="merged",
+                pr_urls={"r": "https://example/pr/2"}, summary="[Автосмерджено] Fix bug",
+            )
+            journal.emit(
+                str(uuid4()), "stage_verify", "confirmed",
+                {"ok": True, "summary": "php7.4 ok"},
+                project_id="p-deliv", run_id="r-m2", task_key="DLV-2",
+            )
+            journal.emit(
+                str(uuid4()), "pr_merged", "confirmed",
+                {"actor": "autofixer:auto_merge", "auto_merge": "safe"},
+                project_id="p-deliv", run_id="r-m2", task_key="DLV-2",
+            )
+            journal.emit(
+                str(uuid4()), "post_merge_check", "confirmed",
+                {"ok": True, "window_min": 5, "summary": "Prod OK"},
+                project_id="p-deliv", run_id="r-m2", task_key="DLV-2",
+            )
+
+            # 3) Merged then failed prod check + auto_revert PR
+            store.upsert_run(
+                run_id="r-m3", project_id="p-deliv", board_id="b-deliv", task_key="DLV-3",
+                task_version=1, work_type="bug", status="merged",
+                pr_urls={"r": "https://example/pr/3"}, summary="[Автосмерджено] Risky bug",
+            )
+            journal.emit(
+                str(uuid4()), "post_merge_check", "rejected",
+                {"ok": False, "window_min": 5, "summary": "PHP Fatal error"},
+                project_id="p-deliv", run_id="r-m3", task_key="DLV-3",
+            )
+            journal.emit(
+                str(uuid4()), "auto_revert", "confirmed",
+                {"revert_pr_urls": {"r": "https://example/pr/99"}},
+                project_id="p-deliv", run_id="r-m3", task_key="DLV-3",
+            )
+
+            feed = {t["task_key"]: t for t in service.list_tasks(auth, limit=20)["tasks"]}
+
+            ds1 = feed["DLV-1"]["delivery_status"]
+            self.assertEqual(ds1["stage_verify"]["status"], "passed")
+            self.assertEqual(ds1["merge"]["status"], "manual")
+            self.assertEqual(ds1["badge"], "Ручной мердж")
+            self.assertEqual(feed["DLV-1"]["status_reason"], "Ручной мердж: чувствительные пути")
+
+            ds2 = feed["DLV-2"]["delivery_status"]
+            self.assertEqual(ds2["merge"]["status"], "auto_merged")
+            self.assertEqual(ds2["post_merge"]["status"], "partial")
+            self.assertEqual(ds2["post_merge"]["passed"], 1)
+            self.assertEqual(ds2["post_merge"]["expected"], 2)
+            self.assertEqual(ds2["badge"], "Прод ✓ 1/2")
+
+            ds3 = feed["DLV-3"]["delivery_status"]
+            self.assertEqual(ds3["post_merge"]["status"], "failed")
+            self.assertEqual(ds3["revert_pr_urls"], {"r": "https://example/pr/99"})
+            self.assertEqual(ds3["badge"], "Прод ✗ · откат")
+
+            # Detail endpoint returns the same delivery_status contract
+            det2 = service.get_task_detail(auth, "p-deliv", "DLV-2")["task"]
+            self.assertEqual(det2["delivery_status"]["badge"], "Прод ✓ 1/2")
+            self.assertEqual(len(det2["delivery_status"]["post_merge"]["checks"]), 1)
+
+            # After +30m check also passes, DLV-2 moves to passed 2/2
+            journal.emit(
+                str(uuid4()), "post_merge_check", "confirmed",
+                {"ok": True, "window_min": 30, "summary": "Prod OK 30m"},
+                project_id="p-deliv", run_id="r-m2", task_key="DLV-2",
+            )
+            det2_after = service.get_task_detail(auth, "p-deliv", "DLV-2")["task"]
+            self.assertEqual(det2_after["delivery_status"]["post_merge"]["status"], "passed")
+            self.assertEqual(det2_after["delivery_status"]["badge"], "Прод ✓ 2/2")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

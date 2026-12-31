@@ -1047,6 +1047,43 @@ class StateStore:
                 }
         return latest
 
+    def get_delivery_events_for_runs(self, run_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Return chronological delivery/verification events (stage_verify, auto_merge, pr_merged, post_merge_check, auto_revert) per run."""
+        unique_ids = [rid for rid in dict.fromkeys(run_ids) if rid]
+        if not unique_ids:
+            return {}
+        out: dict[str, list[dict[str, Any]]] = {}
+        stages = ("stage_verify", "auto_merge", "pr_merged", "post_merge_check", "auto_revert")
+        stage_ph = ",".join("?" for _ in stages)
+        with self._lock:
+            for i in range(0, len(unique_ids), 400):
+                chunk = unique_ids[i : i + 400]
+                run_ph = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT run_id, stage, state, occurred_at, details_json FROM events "
+                    f"WHERE run_id IN ({run_ph}) AND stage IN ({stage_ph}) "
+                    f"ORDER BY occurred_at ASC, rowid ASC",
+                    [*chunk, *stages],
+                ).fetchall()
+                for r in rows:
+                    rid = str(r["run_id"])
+                    raw_det = r["details_json"]
+                    try:
+                        det = json.loads(raw_det) if raw_det else {}
+                        if not isinstance(det, dict):
+                            det = {}
+                    except Exception:
+                        det = {}
+                    out.setdefault(rid, []).append(
+                        {
+                            "stage": str(r["stage"]),
+                            "state": str(r["state"]),
+                            "occurred_at": str(r["occurred_at"]),
+                            "details": det,
+                        }
+                    )
+        return out
+
     def record_board_poll(self, project_id: str, *, board_id: str, pending: int, keys: list[str], state: str = "confirmed") -> None:
         """Persist latest board poll snapshot in runtime_flags (avoiding append-only events table bloat)."""
         payload = {

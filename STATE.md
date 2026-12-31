@@ -6,11 +6,14 @@
 
 ## Текущий этап
 
-**Внедрена единая внутренняя очередь `internal_tasks` в SQLite, минимальный контракт внешних досок (`TODO` / `DONE` + ссылка на PR без шума в тикетах), поддержка мульти-досок и проектов без внешней доски (`local`), резолвинг `assignee = "me"` в GitHub/Forgejo и подгрузка проектных инструкций и скиллов. Авто-мердж отключён (`auto_merge = "off"`).**
+**Внедрены единая внутренняя очередь `internal_tasks`, безопасный авто-мердж (`auto_merge = "safe"`) с пре-мердж стендом (`stage_verify_cmd`) и пост-контролем прода (`post_merge_check_cmd` + авто-откат), жёсткий Docker-гейт (`ruff` + `mypy` + `unittest`) и прозрачная визуализация цепочки выкладки (`delivery_status`) в API, Web UI и Herdr.**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `144/144 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Docker suite (`bash check.sh all`):** `ruff`: OK, `mypy`: 63 файла без ошибок, `unittest`: `145/145 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Видимость этапов выкладки и приоритет внутренних статусов (`observability/store.py`, `core/summary.py`, `control/service.py`, `control/web/`, `clients/herdr-mod/main.js`):**
+  - Добавлен батч-сборщик событий выкладки `get_delivery_events_for_runs` и `delivery_status` в `/api/v1/tasks` и `/api/v1/tasks/{project}/{key}`: бейдж в ленте (`Стенд ✓/✗`, `Ручной мердж`, `Прод ⏳ 0/2`, `Прод ✓ 1/2`, `Прод ✓ 2/2`, `Прод ✗ · откат`) и 4-шаговая полоска `Стенд → PR → Мердж → Прод` с итогами окон и ссылками на revert-PR в карточке задачи (Web UI + Herdr).
+  - В `canonical_task_status` явный внутренний статус (`ready`, `done`, `deferred`, …) получил строгий приоритет над устаревшей колонкой внешней доски (`board_status`).
 - **Автономная проверка на стенде, безопасный авто-мердж и пост-контроль прода (`vcs/merge.py`, `workflows/hooks.py`, `workflows/engine.py`, `workflows/supervisor.py`, `core/profiles.py`, `control/service.py`, `cli.py`):**
   - В `[project.autonomy]` добавлены `auto_merge = "safe"`, `forbidden_topics` (жёсткое исключение тем до редактирования), `stage_verify_cmd` (внешний пре-мердж хук стенда JSON→JSON), `post_merge_check_cmd` + `post_merge_check_delays_min`, `auto_revert_on_post_merge_failure` и `quiet_auto_merge_notifications`.
   - В режиме `auto_merge = "safe"` автоматически мерджатся проверенные PR вне чёрного списка (`require_human_merge_paths` + миграции БД, SQL и конфиги деплоя/CI). При провале пост-проверки прода супервайзер ставит авто-мердж проекта на паузу (`auto_merge_paused:<project>`), создаёт `revert`-PR (`create_revert_pr_chain`) и шлёт алерт; в Control API добавлены `post_merge_stats` и `POST /api/v1/projects/{id}/autonomy/resume-auto-merge`.

@@ -14,6 +14,7 @@ from ..core.models import BudgetPolicy, ProjectProfile, Task
 from ..core.receipts import ReceiptStore
 from ..core.security import contains_secrets, redact_text
 from ..core.summary import (
+    build_delivery_status,
     format_approval_summary,
     format_run_summary,
     format_status_reason,
@@ -768,6 +769,20 @@ class ControlService:
                     entry["sprint_id"] = str(r["sprint_id"])
 
         latest_events = self.store.get_latest_events_for_runs(active_run_ids)
+        delivery_run_ids = [
+            str(e["latest"]["run_id"])
+            for e in grouped.values()
+            if e["latest"].get("run_id")
+        ]
+        delivery_events_by_run = (
+            self.store.get_delivery_events_for_runs(delivery_run_ids)
+            if hasattr(self.store, "get_delivery_events_for_runs")
+            else {}
+        )
+        cb_paused_projects = {
+            pid_k: bool(self.store.get_flag(f"auto_merge_paused:{pid_k}"))
+            for pid_k in self.profiles
+        }
         msg_counts = self.store.count_dialog_messages(project_id=project_id or None)
         dlg_usage = self.store.sum_dialog_usage_by_task(project_id=project_id or None)
         all_controls = self.store.list_all_queue_controls()
@@ -938,6 +953,19 @@ class ControlService:
                 ev_det: dict[str, Any] = raw_ev_det if isinstance(raw_ev_det, dict) else {}
                 if ev_det.get("eligible") is False:
                     gate_reason = str(ev_det.get("reason") or "")
+            delivery_st = build_delivery_status(
+                events=delivery_events_by_run.get(run_id, []),
+                run_status=st,
+                simple_status=simple_st_val,
+                pr_urls=latest.get("pr_urls") or {},
+                expected_post_merge_windows=prof_obj.autonomy.post_merge_check_delays_min if prof_obj is not None else (),
+                stage_verify_enabled=bool(prof_obj.autonomy.stage_verify_cmd) if prof_obj is not None else False,
+                post_merge_enabled=bool(prof_obj.autonomy.post_merge_check_cmd) if prof_obj is not None else False,
+                auto_merge_mode=prof_obj.autonomy.auto_merge if prof_obj is not None else "off",
+                auto_merge_paused=cb_paused_projects.get(pid, False),
+            )
+            if not gate_reason and delivery_st is not None:
+                gate_reason = str(delivery_st.get("gate_reason") or "")
             items.append(
                 {
                     "project_id": pid,
@@ -955,6 +983,7 @@ class ControlService:
                     "last_run_status": st,
                     "effective_status": eff_status,
                     "simple_status": simple_st_val,
+                    "delivery_status": delivery_st,
                     "status_reason": format_status_reason(
                         simple_status=simple_st_val,
                         effective_status=eff_status,
@@ -1045,6 +1074,7 @@ class ControlService:
                     "last_run_status": "",
                     "effective_status": eff_status,
                     "simple_status": simple_st,
+                    "delivery_status": None,
                     "status_reason": format_status_reason(
                         simple_status=simple_st,
                         effective_status=eff_status,
@@ -1457,6 +1487,24 @@ class ControlService:
                     if ev_det2.get("eligible") is False:
                         det_gate_reason = str(ev_det2.get("reason") or "")
                         break
+        det_delivery_events = (
+            self.store.get_delivery_events_for_runs([str(latest["run_id"])]).get(str(latest["run_id"]), [])
+            if hasattr(self.store, "get_delivery_events_for_runs")
+            else []
+        )
+        det_delivery_st = build_delivery_status(
+            events=det_delivery_events,
+            run_status=str(latest.get("status") or ""),
+            simple_status=det_simple,
+            pr_urls=latest.get("pr_urls") or {},
+            expected_post_merge_windows=prof.autonomy.post_merge_check_delays_min if prof is not None else (),
+            stage_verify_enabled=bool(prof.autonomy.stage_verify_cmd) if prof is not None else False,
+            post_merge_enabled=bool(prof.autonomy.post_merge_check_cmd) if prof is not None else False,
+            auto_merge_mode=prof.autonomy.auto_merge if prof is not None else "off",
+            auto_merge_paused=bool(self.store.get_flag(f"auto_merge_paused:{project_id}")),
+        )
+        if not det_gate_reason and det_delivery_st is not None:
+            det_gate_reason = str(det_delivery_st.get("gate_reason") or "")
         return {
             "task": {
                 "project_id": project_id,
@@ -1474,6 +1522,7 @@ class ControlService:
                 "last_run_status": str(latest.get("status") or ""),
                 "effective_status": eff_status,
                 "simple_status": det_simple,
+                "delivery_status": det_delivery_st,
                 "status_reason": format_status_reason(
                     simple_status=det_simple,
                     effective_status=eff_status,

@@ -171,6 +171,38 @@ body.tg-webapp .auth-bar { display: none !important; }
   background: var(--bg);
   border: 1px solid var(--border);
 }
+.delivery-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.delivery-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.delivery-step {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface, #111820);
+  color: var(--muted);
+}
+.delivery-step.step-done { color: #4ade80; border-color: rgba(34, 197, 94, 0.45); }
+.delivery-step.step-attention { color: #60a5fa; border-color: rgba(59, 130, 246, 0.5); }
+.delivery-step.step-problem { color: #f87171; border-color: rgba(239, 68, 68, 0.5); }
+.delivery-step.step-muted { color: var(--muted); }
+.delivery-arrow { color: var(--dim); font-size: 11px; }
+.delivery-note { font-size: 11px; color: var(--muted); line-height: 1.35; word-break: break-word; }
+.delivery-note-problem { color: #f87171; }
+.delivery-note a { color: #60a5fa; text-decoration: underline; }
 
 /* Inputs & Buttons */
 input, textarea, select {

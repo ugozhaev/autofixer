@@ -720,6 +720,148 @@
     return { label, cls };
   }
 
+  function deliveryBadgeInfo(task) {
+    const ds = task?.delivery_status;
+    if (!ds || !ds.badge) return null;
+    const tone = String(ds.badge_tone || "queued");
+    const cls =
+      tone === "done"
+        ? "pill pill-done"
+        : tone === "problem"
+          ? "pill pill-problem"
+          : tone === "attention"
+            ? "pill pill-attention"
+            : "pill pill-queued";
+    const tips = [];
+    if (ds.stage_verify?.summary) tips.push(`Стенд: ${ds.stage_verify.summary}`);
+    if (ds.merge?.reason) tips.push(`Мердж: ${ds.merge.reason}`);
+    if (Array.isArray(ds.post_merge?.checks)) {
+      for (const c of ds.post_merge.checks) {
+        tips.push(`Прод +${c.window_min || "?"}м: ${c.ok ? "OK" : "FAIL"}${c.summary ? ` — ${c.summary}` : ""}`);
+      }
+    }
+    return { label: String(ds.badge), cls, title: tips.join("\n") || String(ds.badge) };
+  }
+
+  function renderDeliveryStrip(ds) {
+    if (!ds) return null;
+    const sv = ds.stage_verify || {};
+    const pr = ds.pr || {};
+    const mg = ds.merge || {};
+    const pm = ds.post_merge || {};
+
+    const stepClass = (state) => {
+      if (state === "passed" || state === "done") return "delivery-step step-done";
+      if (state === "failed" || state === "problem") return "delivery-step step-problem";
+      if (state === "pending" || state === "attention") return "delivery-step step-attention";
+      return "delivery-step step-muted";
+    };
+
+    const svState = sv.status === "passed" ? "done" : sv.status === "failed" ? "problem" : "muted";
+    const svLabel = sv.status === "passed" ? "Стенд ✓" : sv.status === "failed" ? "Стенд ✗" : "Стенд —";
+
+    const prState = pr.status === "merged" ? "done" : pr.status === "open" ? "attention" : "problem";
+    const prLabel = pr.status === "merged" ? `PR ✓ (${pr.count || 0})` : pr.status === "open" ? `PR (${pr.count || 0})` : "PR —";
+
+    const mgState =
+      mg.status === "auto_merged" || mg.status === "merged"
+        ? "done"
+        : mg.status === "paused" || mg.status === "blocked"
+          ? "problem"
+          : mg.status === "manual"
+            ? "attention"
+            : "muted";
+    const mgLabel =
+      mg.status === "auto_merged"
+        ? "Автомердж ✓"
+        : mg.status === "merged"
+          ? "Мердж ✓"
+          : mg.status === "paused"
+            ? "Мердж ⏸"
+            : mg.status === "manual"
+              ? "Ручной мердж"
+              : mg.status === "blocked"
+                ? "Мердж ✗"
+                : "Ждёт мерджа";
+
+    const pmExp = Number(pm.expected || 0);
+    const pmPass = Number(pm.passed || 0);
+    const pmState =
+      pm.status === "passed"
+        ? "done"
+        : pm.status === "failed"
+          ? "problem"
+          : pm.status === "partial" || pm.status === "pending"
+            ? "attention"
+            : "muted";
+    const pmLabel =
+      pm.status === "passed"
+        ? `Прод ✓ ${pmExp ? `${pmPass}/${pmExp}` : ""}`.trim()
+        : pm.status === "failed"
+          ? "Прод ✗"
+          : pm.status === "partial"
+            ? `Прод ✓ ${pmPass}/${pmExp}`
+            : pm.status === "pending"
+              ? `Прод ⏳ 0/${pmExp}`
+              : "Прод —";
+
+    const notes = [];
+    if (sv.summary) {
+      notes.push(h("div", { class: "delivery-note" }, `Стенд: ${sv.summary}`));
+    }
+    if (mg.reason && mg.status !== "merged" && mg.status !== "auto_merged") {
+      notes.push(h("div", { class: "delivery-note" }, `Гейт мерджа: ${mg.reason}`));
+    }
+    const winMap = new Map();
+    for (const c of Array.isArray(pm.checks) ? pm.checks : []) {
+      winMap.set(Number(c.window_min || 0), c);
+    }
+    const windows = Array.isArray(pm.windows) && pm.windows.length ? pm.windows : [...winMap.keys()];
+    if (pm.status !== "none" && windows.length) {
+      const winParts = windows.map((w) => {
+        const c = winMap.get(Number(w));
+        if (!c) return `+${w}м ⏳`;
+        return `+${w}м ${c.ok ? "✓" : "✗"}${c.summary ? ` (${c.summary})` : ""}`;
+      });
+      notes.push(h("div", { class: "delivery-note" }, `Прод: ${winParts.join(" · ")}`));
+    }
+    const revUrls = ds.revert_pr_urls && typeof ds.revert_pr_urls === "object" ? Object.entries(ds.revert_pr_urls) : [];
+    if (revUrls.length) {
+      notes.push(
+        h(
+          "div",
+          { class: "delivery-note delivery-note-problem" },
+          "Откат: ",
+          ...revUrls.map(([alias, url], idx) =>
+            h(
+              "span",
+              {},
+              idx > 0 ? ", " : "",
+              h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, `${alias} revert PR`)
+            )
+          )
+        )
+      );
+    }
+
+    return h(
+      "div",
+      { class: "delivery-box" },
+      h(
+        "div",
+        { class: "delivery-strip" },
+        h("span", { class: stepClass(svState), title: sv.summary || "" }, svLabel),
+        h("span", { class: "delivery-arrow" }, "→"),
+        h("span", { class: stepClass(prState) }, prLabel),
+        h("span", { class: "delivery-arrow" }, "→"),
+        h("span", { class: stepClass(mgState), title: mg.reason || "" }, mgLabel),
+        h("span", { class: "delivery-arrow" }, "→"),
+        h("span", { class: stepClass(pmState) }, pmLabel)
+      ),
+      ...notes
+    );
+  }
+
   function formatPreviewWithReason(task, rawPreview) {
     const reason = String(task?.status_reason || "").trim();
     const body = String(rawPreview || "").trim();
@@ -841,6 +983,10 @@
             h("span", { class: "card-key" }, task.task_key),
             wtBadge ? h("span", { class: wtBadge.cls }, wtBadge.label) : null,
             h("span", { class: isHeld ? "pill pill-held" : groupPillClass(task.status_group) }, statusBadgeText(task)),
+            (() => {
+              const db = deliveryBadgeInfo(task);
+              return db ? h("span", { class: db.cls, title: db.title }, db.label) : null;
+            })(),
             h("span", { class: "card-spacer" }),
             task.messages_count > 0 ? h("span", { class: "pill" }, `💬 ${task.messages_count}`) : null,
             prCount > 0 ? h("span", { class: "pill pill-attention" }, `PR:${prCount}`) : null,
@@ -1015,6 +1161,7 @@
         ),
         task.task_title ? h("div", { class: "detail-title" }, task.task_title) : null,
         task.status_reason ? h("div", { class: "status-reason-line" }, `Причина: ${task.status_reason}`) : null,
+        renderDeliveryStrip(task.delivery_status),
         blockers.length
           ? h(
               "div",
