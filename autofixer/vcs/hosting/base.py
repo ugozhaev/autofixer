@@ -6,6 +6,7 @@ import shlex
 from typing import Any, Protocol
 
 from ...core.models import RepoConfig
+from ...core.resilience import retry_transient
 from ..workspace import git_run, resolve_target_branch_name
 
 _PR_NUM_RE = re.compile(r"/(?:pull-requests|pulls|pull)/(\d+)(?:[/?#]|$)")
@@ -76,10 +77,19 @@ def lookup_netrc_credentials(host_hint: str) -> tuple[str, str] | None:
     return None
 
 
-def push_branch_for_pr(repo_cfg: RepoConfig, branch: str) -> None:
+def push_branch_for_pr(
+    repo_cfg: RepoConfig,
+    branch: str,
+    *,
+    retry_delays: tuple[float, ...] = (2.0, 5.0),
+) -> None:
     """Push a locally published repair branch (strictly non-force) to the configured remote before opening a PR."""
     remote = repo_cfg.delivery.remote or "origin"
-    git_run(repo_cfg.path.resolve(), "push", "-u", remote, branch, timeout=60)
+    retry_transient(
+        lambda: git_run(repo_cfg.path.resolve(), "push", "-u", remote, branch, timeout=60),
+        max_attempts=len(retry_delays) + 1,
+        delays=retry_delays,
+    )
 
 
 def format_pr_body(

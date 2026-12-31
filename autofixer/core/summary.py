@@ -5,6 +5,8 @@ import html
 import re
 from typing import Any
 
+from .resilience import classify_error
+
 _WS_RE = re.compile(r"[ \t]+")
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
 _MD_NOISE_RE = re.compile(r"^\s*#{1,6}\s+", re.MULTILINE)
@@ -20,6 +22,7 @@ _STATUS_LABELS: dict[str, str] = {
     "feature": "Отложено",
     "ready": "В очереди",
     "bug": "В очереди",
+    "deferred_infra": "Ожидает сервис",
     "in_progress": "В работе",
     "running": "В работе",
     "in_review": "На ревью",
@@ -317,10 +320,15 @@ def format_status_reason(
     sum_low = (summary or "").strip().lower()
     gate = (gate_reason or "").strip()
 
+    if last == "deferred_infra" or eff == "deferred_infra":
+        return "Ожидает сервис / VPN"
+
     if ss == "ready_to_merge" or eff in ("published", "ready_to_merge"):
         g_low = gate.lower()
         if not gate:
             return ""
+        if classify_error(text=gate) == "transient_infra":
+            return "Ожидает автомерджа (сервис)"
         if "circuit breaker" in g_low:
             return "Авто-мердж на паузе"
         if "require_human_merge_paths" in g_low:
@@ -430,8 +438,11 @@ def build_delivery_status(
         det: dict[str, Any] = raw_det if isinstance(raw_det, dict) else {}
 
         if st == "stage_verify":
-            ok_val = bool(det.get("ok")) if "ok" in det else (state == "confirmed")
-            stage_status = "passed" if ok_val else "failed"
+            if state == "deferred":
+                stage_status = "deferred"
+            else:
+                ok_val = bool(det.get("ok")) if "ok" in det else (state == "confirmed")
+                stage_status = "passed" if ok_val else "failed"
             stage_summary = str(det.get("summary") or "")[:240]
             stage_at = at
         elif st == "auto_merge":
@@ -453,12 +464,14 @@ def build_delivery_status(
             merge_at = at
             merged_actor = str(det.get("actor") or "")
         elif st == "post_merge_check":
-            ok_val = bool(det.get("ok")) if "ok" in det else (state == "confirmed")
+            is_deferred = state == "deferred"
+            ok_val = False if is_deferred else (bool(det.get("ok")) if "ok" in det else (state == "confirmed"))
             win_raw = det.get("window_min")
             win = int(win_raw) if isinstance(win_raw, int) else (int(win_raw) if isinstance(win_raw, str) and win_raw.isdigit() else 0)
             entry = {
                 "window_min": win,
                 "ok": ok_val,
+                "deferred": is_deferred,
                 "summary": str(det.get("summary") or "")[:240],
                 "at": at,
             }
@@ -479,20 +492,32 @@ def build_delivery_status(
                 for alias, url in raw_rev.items():
                     if url:
                         revert_pr_urls[str(alias)] = str(url)
+            nested_rev2 = det.get("revert")
+            if isinstance(nested_rev2, dict):
+                raw_nested_urls2 = nested_rev2.get("pr_urls")
+                if isinstance(raw_nested_urls2, dict):
+                    for alias, url in raw_nested_urls2.items():
+                        if url:
+                            revert_pr_urls[str(alias)] = str(url)
 
     checks = [post_checks_by_win[w] for w in sorted(post_checks_by_win)] + post_checks_unkeyed
     passed_cnt = sum(1 for c in checks if c["ok"])
-    failed_cnt = sum(1 for c in checks if not c["ok"])
+    failed_cnt = sum(1 for c in checks if not c["ok"] and not c.get("deferred"))
+    deferred_cnt = sum(1 for c in checks if c.get("deferred"))
     expected_cnt = len(expected_post_merge_windows) if post_merge_enabled else 0
 
     if is_merged:
-        merge_status = "auto_merged" if merged_actor == "autofixer:auto_merge" else "merged"
+        merge_status = (
+            "auto_merged" if merged_actor in ("autofixer:auto_merge", "supervisor:auto_merge") else "merged"
+        )
     elif auto_merge_paused and auto_merge_mode != "off":
         merge_status = "paused"
     elif gate_eligible is False:
         g_low = gate_reason.lower()
         if any(tok in g_low for tok in ("require_human", "high-risk", "migration", "deploy", "manual", "policy")):
             merge_status = "manual"
+        elif classify_error(text=gate_reason) == "transient_infra":
+            merge_status = "retrying"
         else:
             merge_status = "blocked"
     elif auto_merge_mode == "off":
@@ -504,6 +529,8 @@ def build_delivery_status(
         pm_status = "none"
     elif failed_cnt > 0:
         pm_status = "failed"
+    elif deferred_cnt > 0:
+        pm_status = "deferred"
     elif expected_cnt > 0:
         if passed_cnt >= expected_cnt:
             pm_status = "passed"
@@ -528,6 +555,9 @@ def build_delivery_status(
         if pm_status == "passed":
             badge = f"Прод ✓ {passed_cnt}/{expected_cnt}" if expected_cnt > 0 else "Прод ✓"
             badge_tone = "done"
+        elif pm_status == "deferred":
+            badge = "Прод ⏳ (сервис)"
+            badge_tone = "attention"
         elif pm_status == "partial":
             badge = f"Прод ✓ {passed_cnt}/{expected_cnt}"
             badge_tone = "attention"
@@ -541,9 +571,15 @@ def build_delivery_status(
         if stage_status == "failed":
             badge = "Стенд ✗"
             badge_tone = "problem"
+        elif stage_status == "deferred":
+            badge = "Стенд ⏳"
+            badge_tone = "attention"
         elif merge_status == "paused":
             badge = "Пауза авто-мерджа"
             badge_tone = "problem"
+        elif merge_status == "retrying":
+            badge = "Ждёт автомерджа"
+            badge_tone = "attention"
         elif merge_status == "manual" and gate_reason:
             badge = "Ручной мердж"
             badge_tone = "attention"

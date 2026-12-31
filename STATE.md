@@ -6,11 +6,16 @@
 
 ## Текущий этап
 
-**Внедрены единая внутренняя очередь `internal_tasks`, безопасный авто-мердж (`auto_merge = "safe"`) с пре-мердж стендом (`stage_verify_cmd`) и пост-контролем прода (`post_merge_check_cmd` + авто-откат), жёсткий Docker-гейт (`ruff` + `mypy` + `unittest`) и прозрачная визуализация цепочки выкладки (`delivery_status`) в API, Web UI и Herdr.**
+**Внедрена сквозная устойчивость к простоям сервисов, VPN и ИИ-провайдеров (`service-outage-resilience`) на всех этапах — от префлайта и LLM-вызовов до пре-мердж стенда, PR-хостинга, авто-мерджа, пост-проверок прода и авто-откатов — поверх внутренней очереди `internal_tasks` и безопасного авто-мерджа (`auto_merge = "safe"`).**
 
 ### Что реализовано и проверено
 
-- **Docker suite (`bash check.sh all`):** `ruff`: OK, `mypy`: 63 файла без ошибок, `unittest`: `145/145 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек.
+- **Docker suite (`bash check.sh all`):** `ruff`: OK, `mypy`: 64 файла без ошибок, `unittest`: `163/163 OK`, `docker compose config`: `OK`, `test_repo_hygiene.py`: `0` утечек; `node --check` для `app.js` и `clients/herdr-mod/main.js`: OK.
+- **Сквозная устойчивость к простоям сервисов, VPN и ИИ (`core/resilience.py`, `workflows/hooks.py`, `vcs/hosting/`, `workflows/engine.py`, `workflows/supervisor.py`, `cli.py`, `control/service.py`, `core/summary.py`, Web UI + Herdr):**
+  - Единый классификатор `classify_error` (`transient_infra` / `auth_expired` / `permanent`), короткие ретраи `retry_transient` для Git push и Bitbucket/Forgejo/GitHub API (с идемпотентным поиском открытого PR в `open_draft_pr`) и экспоненциальный backoff в `runtime_flags` (`2м → 5м → 15м → 30м` без жёсткого лимита повторов).
+  - Мягкая обработка `VpnPreflightError` в воркере без падения таймера; отложенный статус `deferred_infra` при сбоях Git/LLM/стенда (с сохранением правок и `task_context`, без сжигания попыток и без карантина) + глобальный `infra_backoff:llm` и дедуплицированный алерт при истечении авторизации ИИ.
+  - В супервайзере добавлены авто-досоздание пропущенных PR (Step 2a), авто-довершение зависших на сетевом сбое безопасных авто-мерджей с проверкой всех политик (Step 2b), неразрушающее откладывание `post_merge_check_cmd` при `infra_error=true` (без ложной паузы авто-мерджа и ложных откатов, до 24ч) и ретрай `pending_revert:<run_id>` (Step 3c); очистка рабочих директорий защищает `deferred_infra`.
+  - В Control API, Web UI и Herdr `deferred_infra` отображается в очереди с причиной «Ожидает сервис / VPN», а `delivery_status` показывает `Стенд ⏳`, `Ждёт автомерджа` / `Автомердж ⏳` и `Прод ⏳ (сервис)` без искажения счётчиков провалов прода.
 - **Видимость этапов выкладки и приоритет внутренних статусов (`observability/store.py`, `core/summary.py`, `control/service.py`, `control/web/`, `clients/herdr-mod/main.js`):**
   - Добавлен батч-сборщик событий выкладки `get_delivery_events_for_runs` и `delivery_status` в `/api/v1/tasks` и `/api/v1/tasks/{project}/{key}`: бейдж в ленте (`Стенд ✓/✗`, `Ручной мердж`, `Прод ⏳ 0/2`, `Прод ✓ 1/2`, `Прод ✓ 2/2`, `Прод ✗ · откат`) и 4-шаговая полоска `Стенд → PR → Мердж → Прод` с итогами окон и ссылками на revert-PR в карточке задачи (Web UI + Herdr).
   - В `canonical_task_status` явный внутренний статус (`ready`, `done`, `deferred`, …) получил строгий приоритет над устаревшей колонкой внешней доски (`board_status`).

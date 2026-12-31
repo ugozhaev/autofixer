@@ -62,6 +62,7 @@ const STATUS_LABELS = {
   feature: "отложено",
   ready: "в очереди",
   bug: "в очереди",
+  deferred_infra: "ожидает сервис",
   in_progress: "в работе",
   running: "в работе",
   in_review: "на ревью",
@@ -3172,8 +3173,23 @@ export default class AutofixerPanel extends View {
                 st === "done" ? t.done : st === "problem" ? t.blocked : st === "attention" ? (t.accent || t.working) : t.muted;
               return [
                 {
-                  label: sv.status === "passed" ? "Стенд ✓" : sv.status === "failed" ? "Стенд ✗" : "Стенд —",
-                  col: toneCol(sv.status === "passed" ? "done" : sv.status === "failed" ? "problem" : "muted"),
+                  label:
+                    sv.status === "passed"
+                      ? "Стенд ✓"
+                      : sv.status === "failed"
+                        ? "Стенд ✗"
+                        : sv.status === "deferred"
+                          ? "Стенд ⏳"
+                          : "Стенд —",
+                  col: toneCol(
+                    sv.status === "passed"
+                      ? "done"
+                      : sv.status === "failed"
+                        ? "problem"
+                        : sv.status === "deferred"
+                          ? "attention"
+                          : "muted"
+                  ),
                 },
                 {
                   label: pr.status === "merged" ? `PR ✓ (${pr.count || 0})` : pr.status === "open" ? `PR (${pr.count || 0})` : "PR —",
@@ -3187,17 +3203,19 @@ export default class AutofixerPanel extends View {
                         ? "Мердж ✓"
                         : mg.status === "paused"
                           ? "Мердж ⏸"
-                          : mg.status === "manual"
-                            ? "Ручной мердж"
-                            : mg.status === "blocked"
-                              ? "Мердж ✗"
-                              : "Ждёт мерджа",
+                          : mg.status === "retrying"
+                            ? "Автомердж ⏳"
+                            : mg.status === "manual"
+                              ? "Ручной мердж"
+                              : mg.status === "blocked"
+                                ? "Мердж ✗"
+                                : "Ждёт мерджа",
                   col: toneCol(
                     mg.status === "auto_merged" || mg.status === "merged"
                       ? "done"
                       : mg.status === "paused" || mg.status === "blocked"
                         ? "problem"
-                        : mg.status === "manual"
+                        : mg.status === "manual" || mg.status === "retrying"
                           ? "attention"
                           : "muted"
                   ),
@@ -3208,17 +3226,19 @@ export default class AutofixerPanel extends View {
                       ? `Прод ✓ ${pmExp ? `${pmPass}/${pmExp}` : ""}`.trim()
                       : pm.status === "failed"
                         ? "Прод ✗"
-                        : pm.status === "partial"
-                          ? `Прод ✓ ${pmPass}/${pmExp}`
-                          : pm.status === "pending"
-                            ? `Прод ⏳ 0/${pmExp}`
-                            : "Прод —",
+                        : pm.status === "deferred"
+                          ? "Прод ⏳"
+                          : pm.status === "partial"
+                            ? `Прод ✓ ${pmPass}/${pmExp}`
+                            : pm.status === "pending"
+                              ? `Прод ⏳ 0/${pmExp}`
+                              : "Прод —",
                   col: toneCol(
                     pm.status === "passed"
                       ? "done"
                       : pm.status === "failed"
                         ? "problem"
-                        : pm.status === "partial" || pm.status === "pending"
+                        : pm.status === "partial" || pm.status === "pending" || pm.status === "deferred"
                           ? "attention"
                           : "muted"
                   ),
@@ -3241,7 +3261,8 @@ export default class AutofixerPanel extends View {
                 const parts = wins.map((w) => {
                   const c = byWin.get(Number(w));
                   if (!c) return `+${w}м ⏳`;
-                  return `+${w}м ${c.ok ? "✓" : "✗"}${c.summary ? ` (${c.summary})` : ""}`;
+                  const mark = c.deferred ? "⏳" : c.ok ? "✓" : "✗";
+                  return `+${w}м ${mark}${c.summary ? ` (${c.summary})` : ""}`;
                 });
                 out.push(`Прод: ${parts.join(" · ")}`);
               }

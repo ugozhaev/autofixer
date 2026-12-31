@@ -1,17 +1,24 @@
 """Compact autonomous background supervisor: outbox replay, stale run recovery, PR merge/conflict sync, runtime sync, and alerts."""
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any, Callable, cast
 from uuid import uuid4
 
 from ..core.budgets import BudgetManager, check_disk_space
-from ..core.models import ProjectProfile
+from ..core.models import PatchSet, ProjectProfile, WorkType
+from ..core.resilience import (
+    classify_error,
+    clear_backoff_flag,
+    is_backoff_active,
+    record_backoff_failure,
+)
 from ..core.security import redact_text
 from ..core.summary import (
     format_approval_summary,
@@ -23,7 +30,11 @@ from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
 from ..trackers.outbox import flush_tracker_outbox, safe_transition
-from ..vcs.merge import create_revert_pr_chain
+from ..vcs.merge import (
+    create_revert_pr_chain,
+    evaluate_auto_merge_eligibility,
+    execute_run_merge_chain,
+)
 from ..vcs.publish import check_merge_conflicts, recover_interrupted_publications
 from ..vcs.workspace import git_run
 from .hooks import run_external_check_hook
@@ -87,6 +98,70 @@ def _parse_iso(raw: str) -> datetime | None:
     except ValueError:
         return None
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _has_local_branch(repo_path: Path, branch: str) -> bool:
+    try:
+        git_run(repo_path.resolve(), "rev-parse", "--verify", f"refs/heads/{branch}", timeout=10)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _patch_from_run(prof: ProjectProfile, run: dict[str, Any]) -> PatchSet:
+    """Reconstruct a PatchSet of touched paths per repo for policy evaluation during supervisor auto-merge."""
+    raw_repos = run.get("repos")
+    repos_map: dict[str, Any] = raw_repos if isinstance(raw_repos, dict) else {}
+    diff_text = str(run.get("diff_text") or "")
+    files_by_repo: dict[str, dict[str, str]] = {}
+    for alias, sha in sorted(repos_map.items()):
+        repo_cfg = prof.repos.get(alias)
+        if repo_cfg is None or not sha:
+            continue
+        rpath = repo_cfg.path.expanduser()
+        if not (rpath / ".git").exists():
+            continue
+        try:
+            raw = git_run(
+                rpath.resolve(),
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                str(sha),
+                timeout=15,
+            )
+            paths = [ln.strip() for ln in raw.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            if paths:
+                files_by_repo[alias] = {p: "" for p in paths}
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    if not files_by_repo and diff_text:
+        diff_paths = sorted(
+            {
+                ln[6:].strip()
+                for ln in diff_text.splitlines()
+                if ln.startswith("+++ b/") and ln[6:].strip() != "/dev/null"
+            }
+        )
+        aliases = sorted(repos_map) or sorted(run.get("pr_urls") or {}) or sorted(prof.repos)
+        if diff_paths and aliases:
+            for alias in aliases:
+                files_by_repo[alias] = {p: "" for p in diff_paths}
+    return PatchSet(files_by_repo=files_by_repo, unified_diff=diff_text)
+
+
+def _draft_pr_aliases(prof: ProjectProfile, repos_map: dict[str, Any]) -> list[str]:
+    ordered = [a for a in prof.cross_repo.merge_order if a in repos_map] + [
+        a for a in sorted(repos_map) if a not in prof.cross_repo.merge_order
+    ]
+    out: list[str] = []
+    for alias in ordered:
+        repo_cfg = prof.repos.get(alias)
+        if repo_cfg is not None and repo_cfg.delivery.mode == "draft_pr" and repo_cfg.delivery.provider:
+            out.append(alias)
+    return out
 
 
 class SupervisorEngine:
@@ -268,7 +343,7 @@ class SupervisorEngine:
                     except sqlite3.OperationalError:
                         it_stage = ""
                 is_active = (
-                    latest_st in ("running", "in_progress", "in_review", "fixing", "paused")
+                    latest_st in ("running", "in_progress", "in_review", "fixing", "paused", "deferred_infra")
                     or it_stage in ("unlabeled", "ready", "in_progress", "in_review", "fixing")
                 )
                 if is_active:
@@ -415,9 +490,12 @@ class SupervisorEngine:
             "publication_recoveries": [],
             "stale_runs": [],
             "stale_sessions": [],
+            "pr_backfills": [],
+            "auto_merges": [],
             "merged_prs": [],
             "pr_conflicts": [],
             "post_merge_checks": [],
+            "pending_reverts": [],
             "runtime_deploy": [],
             "notifications": [],
             "errors": [],
@@ -447,6 +525,19 @@ class SupervisorEngine:
         # 0a. Replay queued outbound tracker ops once boards are reachable again.
         if apply and self.trackers_by_board:
             report["outbox"] = flush_tracker_outbox(self.store, self.trackers_by_board, journal=self.journal)
+
+        # 0a1. Deduplicated operator alert if LLM provider credentials expired.
+        llm_auth_err = self.store.get_flag("outage_alert:llm_auth")
+        if llm_auth_err:
+            if self._notify_once(
+                "supervisor:notified:llm_auth",
+                f"[Autofixer · Авторизация ИИ] Провайдер ИИ вернул ошибку авторизации: {redact_text(llm_auth_err)[:220]}\n"
+                "Новые задачи на ИИ временно отложены до восстановления доступа; доставка готовых PR продолжается.",
+                apply=apply,
+            ):
+                report["notifications"].append({"type": "llm_auth", "detail": redact_text(llm_auth_err)[:220]})
+        elif apply and hasattr(self.store, "delete_flag"):
+            self.store.delete_flag("supervisor:notified:llm_auth")
 
         # 0a2. Recover interrupted two-phase multi-repo publications before normal sweep work.
         if apply and self.state_dir is not None:
@@ -680,18 +771,143 @@ class SupervisorEngine:
 
             if run_status != "published" or not run.get("branch"):
                 continue
+            rid = str(run["run_id"])
             raw_prs = run.get("pr_urls")
-            pr_map = raw_prs if isinstance(raw_prs, dict) and raw_prs else {}
-            if not pr_map or prof is None:
+            pr_map: dict[str, str] = dict(raw_prs) if isinstance(raw_prs, dict) and raw_prs else {}
+            if prof is None:
+                continue
+
+            # 2a. Backfill missing draft PRs for published runs whose push/PR failed during a prior outage.
+            raw_repos = run.get("repos")
+            repos_map: dict[str, Any] = raw_repos if isinstance(raw_repos, dict) else {}
+            draft_aliases = _draft_pr_aliases(prof, repos_map)
+            missing_aliases = [a for a in draft_aliases if a not in pr_map]
+            pr_just_backfilled = False
+            if missing_aliases and self.hosting_factory is not None:
+                pr_backoff_key = f"delivery_backoff:pr:{rid}"
+                if not is_backoff_active(self.store, pr_backoff_key, now=now):
+                    branch_name = str(run["branch"])
+                    new_prs: dict[str, str] = {}
+                    pr_failed = False
+                    for alias in missing_aliases:
+                        repo_cfg = prof.repos[alias]
+                        if not _has_local_branch(repo_cfg.path, branch_name):
+                            continue
+                        if not apply:
+                            report["pr_backfills"].append(
+                                {"run_id": rid, "project_id": pid, "task_key": tk, "repo": alias, "status": "due"}
+                            )
+                            continue
+                        try:
+                            provider = self.hosting_factory(repo_cfg.delivery.provider)
+                            title_txt = str(run.get("task_title") or tk).strip()
+                            body_txt = f"Automated PR for {tk}.\n\n{str(run.get('summary') or '').strip()}"
+                            pr_url = provider.open_draft_pr(
+                                repo_cfg=repo_cfg,
+                                branch=branch_name,
+                                title=f"[{tk}] {title_txt}",
+                                body=body_txt,
+                                sibling_prs=dict(pr_map),
+                                merge_order=prof.cross_repo.merge_order,
+                            )
+                            pr_map[alias] = pr_url
+                            new_prs[alias] = pr_url
+                            self.journal.emit(
+                                str(uuid4()),
+                                "publish_pr",
+                                "confirmed",
+                                {"repo": alias, "branch": branch_name, "pr_url": pr_url, "backfilled": True},
+                                project_id=pid,
+                                run_id=rid,
+                                task_key=tk,
+                                task_version=int(run.get("task_version") or 1),
+                            )
+                            report["pr_backfills"].append(
+                                {
+                                    "run_id": rid,
+                                    "project_id": pid,
+                                    "task_key": tk,
+                                    "repo": alias,
+                                    "pr_url": pr_url,
+                                    "status": "backfilled",
+                                }
+                            )
+                        except Exception as exc:
+                            pr_failed = True
+                            err_s = redact_text(str(exc))[:240]
+                            err_kind = classify_error(exc, text=err_s)
+                            if err_kind == "transient_infra":
+                                record_backoff_failure(
+                                    self.store,
+                                    pr_backoff_key,
+                                    reason=err_s,
+                                    kind=err_kind,
+                                    now=now,
+                                )
+                            self.journal.emit(
+                                str(uuid4()),
+                                "publish_pr",
+                                "rejected",
+                                {
+                                    "repo": alias,
+                                    "branch": branch_name,
+                                    "error": err_s,
+                                    "transient": err_kind == "transient_infra",
+                                    "source": "supervisor",
+                                },
+                                project_id=pid,
+                                run_id=rid,
+                                task_key=tk,
+                                task_version=int(run.get("task_version") or 1),
+                            )
+                            report["pr_backfills"].append(
+                                {
+                                    "run_id": rid,
+                                    "project_id": pid,
+                                    "task_key": tk,
+                                    "repo": alias,
+                                    "status": "deferred" if err_kind == "transient_infra" else "failed",
+                                    "error": err_s,
+                                }
+                            )
+                            break
+                    if apply and new_prs:
+                        self.store.upsert_run(
+                            run_id=rid,
+                            project_id=pid,
+                            board_id=run["board_id"],
+                            task_key=tk,
+                            task_version=run["task_version"],
+                            work_type=run["work_type"],
+                            complexity=run["complexity"],
+                            status="published",
+                            branch=branch_name,
+                            repos=repos_map,
+                            pr_urls=pr_map,
+                            diff_text=run.get("diff_text") or "",
+                            summary=run.get("summary") or "",
+                            task_title=run.get("task_title") or "",
+                            ticket_url=run.get("ticket_url") or "",
+                            sprint_id=run.get("sprint_id") or "",
+                            tokens_used=int(run.get("tokens_used", 0)),
+                            cost_usd=float(run.get("cost_usd", 0.0)),
+                            is_backlog=bool(run.get("is_backlog", False)),
+                        )
+                    if apply and not pr_failed and all(a in pr_map for a in draft_aliases):
+                        clear_backoff_flag(self.store, pr_backoff_key)
+                        if new_prs:
+                            pr_just_backfilled = True
+
+            if not pr_map:
                 continue
 
             checks = []
             for alias in sorted(pr_map):
-                repo_cfg = prof.repos.get(alias)
-                if repo_cfg is None:
+                chk_repo_cfg = prof.repos.get(alias)
+                if chk_repo_cfg is None:
                     continue
                 try:
-                    checks.append(check_merge_conflicts(repo_cfg, str(run["branch"]), fetch=apply))
+                    checks.append(check_merge_conflicts(chk_repo_cfg, str(run["branch"]), fetch=apply))
                 except Exception as exc:
                     report["errors"].append(f"pr_conflict_check:{pid}/{tk}/{alias}: {redact_text(str(exc))[:180]}")
 
@@ -702,75 +918,140 @@ class SupervisorEngine:
                 entry = {"run_id": run["run_id"], "project_id": pid, "task_key": tk, "branch": run["branch"]}
                 report["merged_prs"].append(entry)
                 if apply:
-                    self.store.upsert_run(
-                        run_id=run["run_id"],
-                        project_id=pid,
-                        board_id=run["board_id"],
-                        task_key=tk,
-                        task_version=run["task_version"],
-                        work_type=run["work_type"],
-                        complexity=run["complexity"],
-                        status="merged",
-                        branch=run["branch"],
-                        repos=run.get("repos") or {},
-                        pr_urls=pr_map,
-                        diff_text=run.get("diff_text") or "",
-                        summary=run.get("summary") or "",
-                        tokens_used=int(run.get("tokens_used", 0)),
-                        cost_usd=float(run.get("cost_usd", 0.0)),
-                        is_backlog=bool(run.get("is_backlog", False)),
-                    )
-                    run_bid = str(run.get("board_id") or prof.tracker.board_id)
-                    if hasattr(self.store, "set_internal_task_stage"):
-                        self.store.set_internal_task_stage(run_bid, tk, "done", project_id=pid, board_status=prof.tracker.done)
-                    tracker = self.trackers_by_board.get(run_bid) or self.trackers_by_board.get(prof.tracker.board_id)
-                    if tracker is not None and prof.tracker.done:
-                        done_col = (
-                            tracker.resolve_column_for_stage("done")
-                            if hasattr(tracker, "resolve_column_for_stage")
-                            else prof.tracker.done
-                        ) or prof.tracker.done
-                        moved_done = safe_transition(
-                            self.store,
-                            tracker,
-                            project_id=pid,
-                            board_id=run_bid,
-                            task=None,
-                            task_key=tk,
-                            target_column=done_col,
-                            idempotency_key=f"supervisor-merged-done-{run['run_id']}",
-                        )
-                        if moved_done and hasattr(self.store, "sync_task_board_state"):
-                            self.store.sync_task_board_state(pid, tk, board_status=done_col)
-                    if hasattr(self.store, "delete_task_context"):
-                        cleanup_task_workspace_dir(self.store.delete_task_context(pid, tk))
-                    if (
-                        prof.mode == "self_repair"
-                        and self.runtime_deploy_hook is not None
-                        and not (auto_sync_result and auto_sync_result.get("ok"))
-                    ):
-                        try:
-                            raw_res = self.runtime_deploy_hook(pid, tk)
-                            dep_res = dict(raw_res) if isinstance(raw_res, dict) else {"ok": bool(raw_res)}
-                        except Exception as exc:
-                            dep_res = {"ok": False, "status": "failed", "error": redact_text(str(exc))[:300]}
-                        report["runtime_deploy"].append({"project_id": pid, "task_key": tk, **dep_res})
-                        if not dep_res.get("ok"):
-                            report["errors"].append(f"runtime_deploy:{pid}/{tk}: {dep_res.get('error', 'failed')}")
-                    self.journal.emit(
-                        str(uuid4()),
-                        "pr_merged",
-                        "confirmed",
-                        {"branch": run["branch"], "pr_urls": pr_map},
-                        project_id=pid,
-                        run_id=run["run_id"],
-                        task_key=tk,
-                        task_version=run["task_version"],
+                    self._finalize_merged_run(
+                        prof=prof,
+                        run=run,
+                        pr_map=pr_map,
+                        auto_sync_result=auto_sync_result,
+                        report=report,
+                        event_details={"branch": run["branch"], "pr_urls": pr_map},
+                        summary_prefix="",
                     )
                 continue
 
             conflicted = [c for c in checks if c.has_conflicts]
             if not conflicted:
+                # 2b. Retry pending safe auto-merge if PRs were just backfilled or prior auto_merge hit transient infra error.
+                if (
+                    self.hosting_factory is not None
+                    and prof.autonomy.auto_merge in ("all", "safe")
+                    and all(a in pr_map for a in draft_aliases)
+                    and self.store.get_flag(f"auto_merge_paused:{pid}") is None
+                ):
+                    merge_backoff_key = f"delivery_backoff:merge:{rid}"
+                    if not is_backoff_active(self.store, merge_backoff_key, now=now):
+                        run_evs = self.store.list_events(run_id=rid, limit=40)
+                        stage_ok = (not prof.autonomy.stage_verify_cmd) or any(
+                            ev.get("stage") == "stage_verify" and ev.get("state") == "confirmed" for ev in run_evs
+                        )
+                        latest_am = next((ev for ev in run_evs if ev.get("stage") == "auto_merge"), None)
+                        retry_candidate = pr_just_backfilled
+                        if not retry_candidate and latest_am is not None and latest_am.get("state") == "rejected":
+                            raw_am_det = latest_am.get("details")
+                            am_det: dict[str, Any] = raw_am_det if isinstance(raw_am_det, dict) else {}
+                            raw_blockers = am_det.get("blockers")
+                            if isinstance(raw_blockers, list) and raw_blockers:
+                                retry_candidate = all(
+                                    classify_error(text=str(b)) == "transient_infra" for b in raw_blockers
+                                )
+                            elif am_det.get("eligible") is not False:
+                                retry_candidate = classify_error(text=str(am_det.get("reason") or "")) == "transient_infra"
+                        if retry_candidate and stage_ok:
+                            patch_obj = _patch_from_run(prof, run)
+                            raw_wt = str(run.get("work_type") or "bug")
+                            wt_val: WorkType = cast(
+                                WorkType,
+                                raw_wt if raw_wt in ("bug", "feature", "refactor", "test", "docs") else "bug",
+                            )
+                            decision = evaluate_auto_merge_eligibility(
+                                prof,
+                                patch=patch_obj,
+                                work_type=wt_val,
+                                verify_passed=True,
+                                review_approved=True,
+                                pr_urls=pr_map,
+                                staging_passed=stage_ok,
+                                circuit_breaker_tripped=False,
+                            )
+                            if decision.eligible:
+                                if not apply:
+                                    report["auto_merges"].append(
+                                        {"run_id": rid, "project_id": pid, "task_key": tk, "status": "due"}
+                                    )
+                                else:
+                                    chain = execute_run_merge_chain(
+                                        prof,
+                                        pr_urls=pr_map,
+                                        branch=str(run["branch"]),
+                                        hosting_factory=self.hosting_factory,
+                                    )
+                                    if chain["merged"]:
+                                        clear_backoff_flag(self.store, merge_backoff_key)
+                                        self._finalize_merged_run(
+                                            prof=prof,
+                                            run=run,
+                                            pr_map=pr_map,
+                                            auto_sync_result=auto_sync_result,
+                                            report=report,
+                                            event_details={
+                                                "actor": "supervisor:auto_merge",
+                                                "auto_merge": prof.autonomy.auto_merge,
+                                                "branch": run["branch"],
+                                                "pr_urls": pr_map,
+                                                "order": chain["order"],
+                                                "results": chain["results"],
+                                            },
+                                            summary_prefix="[Автосмерджено] ",
+                                        )
+                                        report["auto_merges"].append(
+                                            {
+                                                "run_id": rid,
+                                                "project_id": pid,
+                                                "task_key": tk,
+                                                "branch": run["branch"],
+                                                "pr_urls": pr_map,
+                                                "status": "merged",
+                                            }
+                                        )
+                                    else:
+                                        blockers = [str(b) for b in (chain.get("blockers") or [])]
+                                        is_transient = bool(blockers) and all(
+                                            classify_error(text=b) == "transient_infra" for b in blockers
+                                        )
+                                        if is_transient:
+                                            record_backoff_failure(
+                                                self.store,
+                                                merge_backoff_key,
+                                                reason="; ".join(blockers),
+                                                kind="transient_infra",
+                                                now=now,
+                                            )
+                                        else:
+                                            clear_backoff_flag(self.store, merge_backoff_key)
+                                        self.journal.emit(
+                                            str(uuid4()),
+                                            "auto_merge",
+                                            "rejected",
+                                            {
+                                                "blockers": blockers,
+                                                "results": chain.get("results") or {},
+                                                "transient": is_transient,
+                                                "source": "supervisor",
+                                            },
+                                            project_id=pid,
+                                            run_id=rid,
+                                            task_key=tk,
+                                            task_version=int(run.get("task_version") or 1),
+                                        )
+                                        report["auto_merges"].append(
+                                            {
+                                                "run_id": rid,
+                                                "project_id": pid,
+                                                "task_key": tk,
+                                                "status": "deferred" if is_transient else "rejected",
+                                                "blockers": blockers,
+                                            }
+                                        )
                 continue
 
             target_sig = hashlib.sha256(
@@ -860,6 +1141,10 @@ class SupervisorEngine:
             if run.get("status") != "published" or not run.get("branch"):
                 continue
             rid = str(run["run_id"])
+            if is_backoff_active(self.store, f"delivery_backoff:pr:{rid}", now=now) or is_backoff_active(
+                self.store, f"delivery_backoff:merge:{rid}", now=now
+            ):
+                continue
             flag = f"supervisor:notified:published:{rid}"
             human = format_run_summary(run)
             raw_prs = run.get("pr_urls")
@@ -930,6 +1215,9 @@ class SupervisorEngine:
                 check_flag = f"supervisor:post_merge:{rid}:{window_min}"
                 if self.store.get_flag(check_flag) is not None:
                     continue
+                pm_backoff_key = f"post_merge_backoff:{rid}:{window_min}"
+                if is_backoff_active(self.store, pm_backoff_key, now=now):
+                    continue
                 if not apply:
                     report["post_merge_checks"].append(
                         {"project_id": pid, "task_key": tk, "run_id": rid, "window_min": window_min, "status": "due"}
@@ -953,6 +1241,87 @@ class SupervisorEngine:
                     payload,
                     timeout_s=prof.autonomy.stage_verify_timeout_s,
                 )
+                if not hook_res.ok and hook_res.infra_error:
+                    if elapsed_min > window_min + 24 * 60:
+                        self.store.set_flag(check_flag, "skipped_outage")
+                        clear_backoff_flag(self.store, pm_backoff_key)
+                        self.journal.emit(
+                            str(uuid4()),
+                            "post_merge_check",
+                            "deferred",
+                            {
+                                "window_min": window_min,
+                                "ok": False,
+                                "infra_error": True,
+                                "skipped_outage": True,
+                                "summary": hook_res.summary,
+                                "details": hook_res.details[:1000],
+                                "timed_out": hook_res.timed_out,
+                            },
+                            project_id=pid,
+                            run_id=rid,
+                            task_key=tk,
+                            task_version=int(run.get("task_version") or 1),
+                        )
+                        self._notify_once(
+                            f"supervisor:post_merge_skipped:{rid}:{window_min}",
+                            f"[Autofixer · Пост-проверка пропущена] {pid} · {tk}\n"
+                            f"Прод-хост был недоступен более 24 ч для окна +{window_min} мин ({hook_res.summary}). "
+                            "Авто-мердж не остановлен, откат не создавался.",
+                            apply=True,
+                        )
+                        report["post_merge_checks"].append(
+                            {
+                                "project_id": pid,
+                                "task_key": tk,
+                                "run_id": rid,
+                                "window_min": window_min,
+                                "ok": False,
+                                "infra_error": True,
+                                "status": "skipped_outage",
+                                "summary": hook_res.summary,
+                            }
+                        )
+                    else:
+                        record_backoff_failure(
+                            self.store,
+                            pm_backoff_key,
+                            reason=hook_res.summary,
+                            kind="transient_infra",
+                            now=now,
+                        )
+                        self.journal.emit(
+                            str(uuid4()),
+                            "post_merge_check",
+                            "deferred",
+                            {
+                                "window_min": window_min,
+                                "ok": False,
+                                "infra_error": True,
+                                "summary": hook_res.summary,
+                                "details": hook_res.details[:1000],
+                                "timed_out": hook_res.timed_out,
+                            },
+                            project_id=pid,
+                            run_id=rid,
+                            task_key=tk,
+                            task_version=int(run.get("task_version") or 1),
+                        )
+                        report["post_merge_checks"].append(
+                            {
+                                "project_id": pid,
+                                "task_key": tk,
+                                "run_id": rid,
+                                "window_min": window_min,
+                                "ok": False,
+                                "infra_error": True,
+                                "status": "deferred",
+                                "summary": hook_res.summary,
+                            }
+                        )
+                    continue
+
+                clear_backoff_flag(self.store, pm_backoff_key)
                 self.store.set_flag(check_flag, "ok" if hook_res.ok else "fail")
                 revert_info: dict[str, Any] = {}
                 rework_action = ""
@@ -968,6 +1337,28 @@ class SupervisorEngine:
                             )
                         except Exception as exc:
                             revert_info = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
+                        if not revert_info.get("ok"):
+                            rev_errs = [str(e) for e in (revert_info.get("errors") or [])]
+                            if not rev_errs or any(classify_error(text=e) == "transient_infra" for e in rev_errs):
+                                self.store.set_flag(
+                                    f"pending_revert:{rid}",
+                                    json.dumps(
+                                        {
+                                            "run_id": rid,
+                                            "project_id": pid,
+                                            "task_key": tk,
+                                            "reason": hook_res.summary[:400],
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                )
+                                record_backoff_failure(
+                                    self.store,
+                                    f"delivery_backoff:revert:{rid}",
+                                    reason="; ".join(rev_errs) or "revert failed",
+                                    kind="transient_infra",
+                                    now=now,
+                                )
                     # Bounded single auto-requeue for rework with the prod failure report attached to task_context.
                     requeue_flag = f"supervisor:post_merge_requeue:{pid}:{tk}"
                     bid = str(run.get("board_id") or prof.tracker.board_id)
@@ -1048,8 +1439,158 @@ class SupervisorEngine:
                     }
                 )
 
+        # 3c. Retry pending auto-revert PRs that failed during a prior hosting/Git outage.
+        if apply and hasattr(self.store, "list_flags_with_prefix"):
+            for flag_key, raw_val in self.store.list_flags_with_prefix("pending_revert:"):
+                try:
+                    pdata = json.loads(raw_val)
+                except Exception:
+                    self.store.delete_flag(flag_key)
+                    continue
+                if not isinstance(pdata, dict):
+                    self.store.delete_flag(flag_key)
+                    continue
+                p_rid = str(pdata.get("run_id") or flag_key[len("pending_revert:") :])
+                p_pid = str(pdata.get("project_id") or "")
+                p_tk = str(pdata.get("task_key") or "")
+                p_reason = str(pdata.get("reason") or "")
+                rev_backoff_key = f"delivery_backoff:revert:{p_rid}"
+                if is_backoff_active(self.store, rev_backoff_key, now=now):
+                    continue
+                p_prof = self.profiles.get(p_pid)
+                p_run = self.store.get_run(p_rid)
+                if p_prof is None or p_run is None:
+                    self.store.delete_flag(flag_key)
+                    clear_backoff_flag(self.store, rev_backoff_key)
+                    continue
+                try:
+                    rev_res = create_revert_pr_chain(
+                        p_prof,
+                        run=p_run,
+                        reason=p_reason,
+                        hosting_factory=self.hosting_factory,
+                    )
+                except Exception as exc:
+                    rev_res = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
+                if rev_res.get("ok"):
+                    self.store.delete_flag(flag_key)
+                    clear_backoff_flag(self.store, rev_backoff_key)
+                    self.journal.emit(
+                        str(uuid4()),
+                        "auto_revert",
+                        "confirmed",
+                        {"revert": rev_res, "reason": p_reason, "recovered": True},
+                        project_id=p_pid,
+                        run_id=p_rid,
+                        task_key=p_tk,
+                        task_version=int(p_run.get("task_version") or 1),
+                    )
+                    report["pending_reverts"].append(
+                        {"run_id": p_rid, "project_id": p_pid, "task_key": p_tk, "ok": True, "revert": rev_res}
+                    )
+                else:
+                    rev_errs = [str(e) for e in (rev_res.get("errors") or [])]
+                    record_backoff_failure(
+                        self.store,
+                        rev_backoff_key,
+                        reason="; ".join(rev_errs) or "revert retry failed",
+                        kind="transient_infra",
+                        now=now,
+                    )
+                    report["pending_reverts"].append(
+                        {"run_id": p_rid, "project_id": p_pid, "task_key": p_tk, "ok": False, "errors": rev_errs}
+                    )
+
         # 4. Cleanup persistent ticket workspaces, expired /tmp orphans, and stale Git worktrees.
         if apply:
             report["cleanup"] = self._cleanup_workspaces_and_orphans(now, aggressive_disk=False, prune_git_worktrees=True)
 
         return report
+
+    def _finalize_merged_run(
+        self,
+        *,
+        prof: ProjectProfile,
+        run: dict[str, Any],
+        pr_map: dict[str, str],
+        auto_sync_result: dict[str, Any] | None,
+        report: dict[str, Any],
+        event_details: dict[str, Any],
+        summary_prefix: str = "",
+    ) -> None:
+        pid = str(run["project_id"])
+        tk = str(run["task_key"])
+        raw_summary = str(run.get("summary") or "")
+        final_summary = (
+            f"{summary_prefix}{raw_summary}"
+            if summary_prefix and not raw_summary.startswith(summary_prefix)
+            else raw_summary
+        )
+        self.store.upsert_run(
+            run_id=run["run_id"],
+            project_id=pid,
+            board_id=run["board_id"],
+            task_key=tk,
+            task_version=run["task_version"],
+            work_type=run["work_type"],
+            complexity=run["complexity"],
+            status="merged",
+            branch=run["branch"],
+            repos=run.get("repos") or {},
+            pr_urls=pr_map,
+            diff_text=run.get("diff_text") or "",
+            summary=final_summary,
+            task_title=run.get("task_title") or "",
+            ticket_url=run.get("ticket_url") or "",
+            sprint_id=run.get("sprint_id") or "",
+            tokens_used=int(run.get("tokens_used", 0)),
+            cost_usd=float(run.get("cost_usd", 0.0)),
+            is_backlog=bool(run.get("is_backlog", False)),
+        )
+        run_bid = str(run.get("board_id") or prof.tracker.board_id)
+        if hasattr(self.store, "set_internal_task_stage"):
+            self.store.set_internal_task_stage(run_bid, tk, "done", project_id=pid, board_status=prof.tracker.done)
+        tracker = self.trackers_by_board.get(run_bid) or self.trackers_by_board.get(prof.tracker.board_id)
+        if tracker is not None and prof.tracker.done:
+            done_col = (
+                tracker.resolve_column_for_stage("done")
+                if hasattr(tracker, "resolve_column_for_stage")
+                else prof.tracker.done
+            ) or prof.tracker.done
+            moved_done = safe_transition(
+                self.store,
+                tracker,
+                project_id=pid,
+                board_id=run_bid,
+                task=None,
+                task_key=tk,
+                target_column=done_col,
+                idempotency_key=f"supervisor-merged-done-{run['run_id']}",
+            )
+            if moved_done and hasattr(self.store, "sync_task_board_state"):
+                self.store.sync_task_board_state(pid, tk, board_status=done_col)
+        if hasattr(self.store, "delete_task_context"):
+            cleanup_task_workspace_dir(self.store.delete_task_context(pid, tk))
+        if (
+            prof.mode == "self_repair"
+            and self.runtime_deploy_hook is not None
+            and not (auto_sync_result and auto_sync_result.get("ok"))
+        ):
+            try:
+                raw_res = self.runtime_deploy_hook(pid, tk)
+                dep_res = dict(raw_res) if isinstance(raw_res, dict) else {"ok": bool(raw_res)}
+            except Exception as exc:
+                dep_res = {"ok": False, "status": "failed", "error": redact_text(str(exc))[:300]}
+            report["runtime_deploy"].append({"project_id": pid, "task_key": tk, **dep_res})
+            if not dep_res.get("ok"):
+                report["errors"].append(f"runtime_deploy:{pid}/{tk}: {dep_res.get('error', 'failed')}")
+        self.journal.emit(
+            str(uuid4()),
+            "pr_merged",
+            "confirmed",
+            event_details,
+            project_id=pid,
+            run_id=run["run_id"],
+            task_key=tk,
+            task_version=run["task_version"],
+        )

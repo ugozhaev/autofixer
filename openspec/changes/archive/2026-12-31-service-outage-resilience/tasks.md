@@ -1,0 +1,31 @@
+# Tasks: End-to-End Service & VPN Outage Resilience
+
+## 1. Echelon 1 — Error Classifier, Hook Contract, and Hosting Retries (TDD)
+
+- [x] 1.1 Write failing unit tests in `tests/core/test_resilience.py` covering `classify_error` (`transient_infra` for timeouts, DNS/socket/VPN errors, HTTP 429/502/503/504, SSH rc=255, LLM quota/overloaded/empty author-container exits, and explicit `infra_flag=True`; `auth_expired` for LLM provider auth/token/login failures; `permanent` for HTTP 400/403/404/422, test/syntax errors, merge conflicts, and policy rejections), `retry_transient`, and exponential backoff flag helpers (`2m -> 5m -> 15m -> 30m` cap); implement `autofixer/core/resilience.py` until green.
+- [x] 1.2 Write failing tests in `tests/workflows/test_bugfix_engine.py` (or `tests/core/test_resilience.py`) for `run_external_check_hook` parsing explicit `{"ok": false, "infra_error": true}` and auto-detecting `infra_error=True` on timeout / SSH rc=255 / transport errors while keeping `infra_error=False` for code/test failures; update `ExternalHookResult` and `run_external_check_hook` in `autofixer/workflows/hooks.py`.
+- [x] 1.3 Write failing tests in `tests/vcs/test_hosting_and_runners.py` verifying Bitbucket, Forgejo, and GitHub `_request` + `push_branch_for_pr` retry transient network/5xx/timeout errors (without retrying 4xx validation errors) and `open_draft_pr` idempotently reuses an existing open PR for the same `(source, target)` branch after a prior timeout; implement in `autofixer/vcs/hosting/{base,bitbucket,forgejo,github}.py`.
+- [x] 1.4 Verify Echelon 1 in Docker: run `docker compose -f docker/test.compose.yaml run --rm -T --no-deps autofixer-checks python3 -m unittest tests.core.test_resilience tests.vcs.test_hosting_and_runners` + `ruff` + `mypy`.
+
+## 2. Echelon 2 — Graceful Worker VPN & In-Run Outage Deferral (TDD)
+
+- [x] 2.1 Write failing tests in `tests/observability/test_cli_wiring.py` verifying that `VpnPreflightError` in `_run_poll_cycle` exits cleanly with `status="vpn_unavailable"` and a deduplicated outage alert (no crash) and resumes claiming immediately once preflight recovers; implement in `autofixer/cli.py`.
+- [x] 2.2 Write failing scenario tests in `tests/workflows/test_bugfix_engine.py` verifying that `transient_infra` or `auth_expired` during workspace setup (`git fetch`), LLM edit/review call, or `stage_verify_cmd` (`infra_error=True`) preserves workspace edits and `task_context`, records `runs.status = "deferred_infra"`, emits `state = "deferred"`, sets per-task `infra_backoff:<project_id>:<task_key>` AND (for exhausted LLM failures) global `infra_backoff:llm` with deduplicated alert on `auth_expired`, keeps `internal_tasks.stage = "ready"` without burning code-fix attempts or quarantining, and skips claiming in `_run_poll_cycle` while global or per-task backoff is active (clearing `infra_backoff:llm` on next successful LLM run); implement in `autofixer/workflows/engine.py` and `autofixer/cli.py`.
+- [x] 2.3 Verify Echelon 2 in Docker: run `docker compose -f docker/test.compose.yaml run --rm -T --no-deps autofixer-checks python3 -m unittest tests.observability.test_cli_wiring tests.workflows.test_bugfix_engine` + `ruff` + `mypy`.
+
+## 3. Echelon 3 — Durable Multi-Hour Delivery Completion in Supervisor (TDD)
+
+- [x] 3.1 Write failing scenario tests in `tests/workflows/test_supervisor.py` for Step 2a (recovering missing `pr_urls` for `published` runs once Git/hosting recovers, with per-run backoff on continued outage) and Step 2b (retrying pending safe auto-merge for runs whose prior `auto_merge` failed with `transient_infra` or whose PRs were just recovered, respecting `stage_verify` confirmed + `evaluate_auto_merge_eligibility` + circuit breaker + transitioning board to `DONE`); implement in `autofixer/workflows/supervisor.py`.
+- [x] 3.2 Write failing scenario tests in `tests/workflows/test_supervisor.py` for Step 3b/3c: (a) `post_merge_check_cmd` returning `infra_error=True` (timeout/SSH rc=255) defers check with backoff without tripping `auto_merge_paused`, without opening revert PRs, without requeuing, and re-checks cleanly once prod host returns (up to 24h); (b) genuine prod regression whose `create_revert_pr_chain` fails due to hosting outage persists `pending_revert:<run_id>` and creates the revert PR automatically on a later sweep; (c) `_cleanup_workspaces_and_orphans` preserves workspaces of `deferred_infra` runs; implement in `autofixer/workflows/supervisor.py`.
+- [x] 3.3 Verify Echelon 3 in Docker: run `docker compose -f docker/test.compose.yaml run --rm -T --no-deps autofixer-checks python3 -m unittest tests.workflows.test_supervisor` + `ruff` + `mypy`.
+
+## 4. Echelon 4 — Control API, Delivery Status, Web UI, Herdr Mod, and Final Gate (TDD)
+
+- [x] 4.1 Write failing tests in `tests/control/test_control_api.py` covering `deferred_infra` run presentation (`effective_status="ready"`, `simple_status="ready"`, `status_group="queued"`, `status_reason="Ожидает сервис / VPN"`), `post_merge_check` with `state="deferred"` (excluded from `count_post_merge_checks` failures, shown as `post_merge.status="deferred"` and badge `"Прод ⏳ (сервис)"`), and transient `auto_merge` rejection shown as `merge.status="retrying"` (`"Ждёт автомерджа"`); implement in `autofixer/observability/store.py`, `autofixer/core/summary.py`, and `autofixer/control/service.py`.
+- [x] 4.2 Update `autofixer/control/web/app.js` and `clients/herdr-mod/main.js` to display `deferred_infra`, `Стенд ⏳`, `Автомердж ⏳`, and `Прод ⏳` cleanly, and verify JS syntax via `node --check`.
+- [x] 4.3 Run full Docker verification (`bash check.sh all`: compose, `ruff`, `mypy`, all `unittest`, `test_repo_hygiene.py`) and confirm zero errors or hygiene leaks.
+
+## Workflow follow-up
+
+- After `bash check.sh all` is green and all tasks are checked, archive the change via `openspec archive service-outage-resilience --yes`.
+- Outside the public repository, update `~/.config/autofixer/checks/th_stage_verify.py` and `~/.config/autofixer/checks/th_post_merge_check.py` to emit explicit `"infra_error": true` on SSH/network/dirty-tree errors, deploy runtime, and verify `THP-767` auto-merges automatically on the next supervisor sweep.

@@ -104,6 +104,126 @@ class TestHostingAndSummary(unittest.TestCase):
         fj_m.merge_pr(repo_cfg=repo_cfg, pr_url="https://git.example.com/org/api/pulls/42")
         self.assertEqual(fj_merge_calls[-1][0], "POST")
 
+    def test_hosting_retries_transient_errors_and_idempotent_open_draft_pr(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        import urllib.error
+        from autofixer.vcs.hosting.base import push_branch_for_pr
+
+        bb_repo = RepoConfig(
+            alias="web",
+            path=Path("/tmp/web"),
+            base="origin/master",
+            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/web", target_branch="master"),
+        )
+        # 1) Bitbucket _request retries transient URLError and succeeds
+        attempts = {"n": 0}
+
+        def flaky_merge(method, path, body):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise urllib.error.URLError("timed out")
+            return {"state": "MERGED", "merge_commit": {"hash": "deadbeef"}}
+
+        bb = BitbucketHostingProvider(http_call=flaky_merge, retry_delays=(0.0, 0.0))
+        mres = bb.merge_pr(repo_cfg=bb_repo, pr_url="https://bitbucket.org/org/web/pull-requests/10")
+        self.assertEqual(mres["state"], "merged")
+        self.assertEqual(attempts["n"], 3)
+
+        # 2) Bitbucket _request does NOT retry HTTP 400 validation error
+        bad_attempts = {"n": 0}
+
+        def bad_req(method, path, body):
+            bad_attempts["n"] += 1
+            raise urllib.error.HTTPError("https://api.bitbucket.org", 400, "Bad Request", {}, BytesIO(b"{}"))  # type: ignore[arg-type]
+
+        bb_bad = BitbucketHostingProvider(http_call=bad_req, retry_delays=(0.0, 0.0))
+        with self.assertRaises(urllib.error.HTTPError):
+            bb_bad.merge_pr(repo_cfg=bb_repo, pr_url="https://bitbucket.org/org/web/pull-requests/10")
+        self.assertEqual(bad_attempts["n"], 1)
+
+        # 3) Idempotent open_draft_pr: if POST fails after PR already exists, lookup returns existing URL
+        def bb_dup_handler(method, path, body):
+            if method == "POST":
+                raise urllib.error.HTTPError("https://api.bitbucket.org", 400, "Bad Request", {}, BytesIO(b'{"error":{"message":"already exists"}}'))  # type: ignore[arg-type]
+            return {
+                "values": [
+                    {
+                        "source": {"branch": {"name": "repair/thp-767-v7"}},
+                        "destination": {"branch": {"name": "master"}},
+                        "links": {"html": {"href": "https://bitbucket.org/org/web/pull-requests/4487"}},
+                    }
+                ]
+            }
+
+        bb_dup = BitbucketHostingProvider(http_call=bb_dup_handler, retry_delays=(0.0, 0.0))
+        existing_url = bb_dup.open_draft_pr(repo_cfg=bb_repo, branch="repair/thp-767-v7", title="Fix", body="Body")
+        self.assertEqual(existing_url, "https://bitbucket.org/org/web/pull-requests/4487")
+
+        # 4) Forgejo & GitHub idempotent open_draft_pr reuse existing PR on 409/422
+        fj_repo = RepoConfig(
+            alias="mcp",
+            path=Path("/tmp/mcp"),
+            base="origin/main",
+            delivery=DeliveryPolicy(mode="draft_pr", provider="forgejo", endpoint="https://git.example", repo="org/mcp", target_branch="main"),
+        )
+
+        def fj_dup_handler(method, path, body):
+            if method == "POST":
+                raise urllib.error.HTTPError("https://git.example", 409, "Conflict", {}, BytesIO(b"{}"))  # type: ignore[arg-type]
+            return [
+                {
+                    "head": {"ref": "repair/x-v1"},
+                    "base": {"ref": "main"},
+                    "html_url": "https://git.example/org/mcp/pulls/55",
+                }
+            ]
+
+        fj_dup = ForgejoHostingProvider(http_call=fj_dup_handler, retry_delays=(0.0, 0.0))
+        self.assertEqual(
+            fj_dup.open_draft_pr(repo_cfg=fj_repo, branch="repair/x-v1", title="Fix", body="Body"),
+            "https://git.example/org/mcp/pulls/55",
+        )
+
+        gh_repo = RepoConfig(
+            alias="api",
+            path=Path("/tmp/api"),
+            base="main",
+            delivery=DeliveryPolicy(mode="draft_pr", provider="github", repo="org/api"),
+        )
+
+        def gh_dup_handler(method, path, body):
+            if method == "POST":
+                raise urllib.error.HTTPError("https://api.github.com", 422, "Unprocessable", {}, BytesIO(b"{}"))  # type: ignore[arg-type]
+            return [
+                {
+                    "head": {"ref": "repair/x-v1"},
+                    "base": {"ref": "main"},
+                    "html_url": "https://github.com/org/api/pull/77",
+                }
+            ]
+
+        gh_dup = GitHubHostingProvider(http_call=gh_dup_handler, retry_delays=(0.0, 0.0))
+        self.assertEqual(
+            gh_dup.open_draft_pr(repo_cfg=gh_repo, branch="repair/x-v1", title="Fix", body="Body"),
+            "https://github.com/org/api/pull/77",
+        )
+
+        # 5) push_branch_for_pr retries transient git transport timeout
+        push_calls = {"n": 0}
+
+        def fake_git_run(*args, **kwargs):
+            push_calls["n"] += 1
+            if push_calls["n"] < 2:
+                raise subprocess.TimeoutExpired(["git", "push"], 60)
+            return b""
+
+        import subprocess
+
+        with patch("autofixer.vcs.hosting.base.git_run", side_effect=fake_git_run):
+            push_branch_for_pr(bb_repo, "repair/x-v1", retry_delays=(0.0, 0.0))
+        self.assertEqual(push_calls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

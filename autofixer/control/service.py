@@ -115,7 +115,7 @@ def canonical_task_status(
         return "in_progress"
     if s in ("deferred", "feature"):
         return "deferred"
-    if s in ("ready", "bug"):
+    if s in ("ready", "bug", "deferred_infra"):
         return "ready"
     if s in ("merged", "already_done", "obsolete", "skipped_type", "closed_externally", "completed", "report_ready", "done"):
         return "done"
@@ -336,6 +336,8 @@ class ControlService:
             return "awaiting_approval", "attention"
         if st == "pr_conflict":
             return "fixing", "queued"
+        if st == "deferred_infra":
+            return "ready", "queued"
         if st in ("published", "ready_to_merge") or bs == "на мердже":
             return "published", "attention"
         if st in ("deferred", "feature") or bs == "отложено":

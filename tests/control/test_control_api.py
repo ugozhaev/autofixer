@@ -2620,6 +2620,96 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(det2_after["delivery_status"]["badge"], "Прод ✓ 2/2")
             store.close()
 
+    def test_outage_resilience_states_in_control_api_and_delivery_status(self):
+        from autofixer.control.service import AuthContext
+        from autofixer.core.models import AutonomyPolicy, ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            prof = ProjectProfile(
+                id="p-out",
+                tracker=TrackerConfig(board_id="b-out", type="memory"),
+                repos={"r": RepoConfig(alias="r", path=repo, base="main")},
+                autonomy=AutonomyPolicy(
+                    auto_merge="safe",
+                    stage_verify_cmd="echo ok",
+                    post_merge_check_cmd="echo ok",
+                    post_merge_check_delays_min=(5, 30),
+                ),
+            )
+            service = ControlService(store=store, journal=journal, budgets=budgets, profiles=[prof])
+            auth = AuthContext(actor="op", scope="read")
+
+            # 1) deferred_infra run -> ready/queued, not problem, clear status_reason + Стенд ⏳ if stage_verify deferred
+            store.upsert_run(
+                run_id="r-inf", project_id="p-out", board_id="b-out", task_key="OUT-1",
+                task_version=1, work_type="bug", status="deferred_infra",
+                summary="Временная ошибка сервиса (stage_verify): SSH timeout",
+            )
+            journal.emit(
+                str(uuid4()), "stage_verify", "deferred",
+                {"ok": False, "infra_error": True, "summary": "SSH timeout"},
+                project_id="p-out", run_id="r-inf", task_key="OUT-1",
+            )
+
+            # 2) post_merge_check deferred -> excluded from failed count, shown as deferred / Прод ⏳ (сервис)
+            store.upsert_run(
+                run_id="r-pmdef", project_id="p-out", board_id="b-out", task_key="OUT-2",
+                task_version=1, work_type="bug", status="merged",
+                pr_urls={"r": "https://example/pr/2"}, summary="[Автосмерджено] Fix",
+            )
+            journal.emit(
+                str(uuid4()), "post_merge_check", "deferred",
+                {"ok": False, "infra_error": True, "window_min": 5, "summary": "prod SSH timeout"},
+                project_id="p-out", run_id="r-pmdef", task_key="OUT-2",
+            )
+
+            # 3) Transient auto_merge rejection after stage_verify confirmed -> merge.status == "retrying"
+            store.upsert_run(
+                run_id="r-amret", project_id="p-out", board_id="b-out", task_key="OUT-3",
+                task_version=1, work_type="bug", status="published",
+                pr_urls={"r": "https://example/pr/4487"}, summary="Fix retry",
+            )
+            journal.emit(
+                str(uuid4()), "stage_verify", "confirmed",
+                {"ok": True, "summary": "php7.4 ok"},
+                project_id="p-out", run_id="r-amret", task_key="OUT-3",
+            )
+            journal.emit(
+                str(uuid4()), "auto_merge", "rejected",
+                {"blockers": ["web: merge failed (<urlopen error timed out>)"]},
+                project_id="p-out", run_id="r-amret", task_key="OUT-3",
+            )
+
+            feed = {t["task_key"]: t for t in service.list_tasks(auth, limit=20)["tasks"]}
+
+            t1 = feed["OUT-1"]
+            self.assertEqual(t1["effective_status"], "ready")
+            self.assertEqual(t1["simple_status"], "ready")
+            self.assertEqual(t1["status_group"], "queued")
+            self.assertEqual(t1["status_reason"], "Ожидает сервис / VPN")
+            self.assertEqual(t1["delivery_status"]["stage_verify"]["status"], "deferred")
+            self.assertEqual(t1["delivery_status"]["badge"], "Стенд ⏳")
+            self.assertEqual(t1["delivery_status"]["badge_tone"], "attention")
+
+            self.assertEqual(store.count_post_merge_checks(project_id="p-out"), {"passed": 0, "failed": 0, "total": 0})
+            t2 = feed["OUT-2"]
+            self.assertEqual(t2["delivery_status"]["post_merge"]["status"], "deferred")
+            self.assertEqual(t2["delivery_status"]["post_merge"]["failed"], 0)
+            self.assertEqual(t2["delivery_status"]["badge"], "Прод ⏳ (сервис)")
+            self.assertEqual(t2["delivery_status"]["badge_tone"], "attention")
+
+            t3 = feed["OUT-3"]
+            self.assertEqual(t3["delivery_status"]["merge"]["status"], "retrying")
+            self.assertEqual(t3["delivery_status"]["badge"], "Ждёт автомерджа")
+            self.assertEqual(t3["delivery_status"]["badge_tone"], "attention")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

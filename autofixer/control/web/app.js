@@ -59,6 +59,7 @@
     feature: "отложено",
     ready: "в очереди",
     bug: "в очереди",
+    deferred_infra: "ожидает сервис",
     in_progress: "в работе",
     running: "в работе",
     in_review: "на ревью",
@@ -737,7 +738,8 @@
     if (ds.merge?.reason) tips.push(`Мердж: ${ds.merge.reason}`);
     if (Array.isArray(ds.post_merge?.checks)) {
       for (const c of ds.post_merge.checks) {
-        tips.push(`Прод +${c.window_min || "?"}м: ${c.ok ? "OK" : "FAIL"}${c.summary ? ` — ${c.summary}` : ""}`);
+        const cTag = c.deferred ? "⏳ (сервис)" : c.ok ? "OK" : "FAIL";
+        tips.push(`Прод +${c.window_min || "?"}м: ${cTag}${c.summary ? ` — ${c.summary}` : ""}`);
       }
     }
     return { label: String(ds.badge), cls, title: tips.join("\n") || String(ds.badge) };
@@ -757,8 +759,22 @@
       return "delivery-step step-muted";
     };
 
-    const svState = sv.status === "passed" ? "done" : sv.status === "failed" ? "problem" : "muted";
-    const svLabel = sv.status === "passed" ? "Стенд ✓" : sv.status === "failed" ? "Стенд ✗" : "Стенд —";
+    const svState =
+      sv.status === "passed"
+        ? "done"
+        : sv.status === "failed"
+          ? "problem"
+          : sv.status === "deferred"
+            ? "attention"
+            : "muted";
+    const svLabel =
+      sv.status === "passed"
+        ? "Стенд ✓"
+        : sv.status === "failed"
+          ? "Стенд ✗"
+          : sv.status === "deferred"
+            ? "Стенд ⏳"
+            : "Стенд —";
 
     const prState = pr.status === "merged" ? "done" : pr.status === "open" ? "attention" : "problem";
     const prLabel = pr.status === "merged" ? `PR ✓ (${pr.count || 0})` : pr.status === "open" ? `PR (${pr.count || 0})` : "PR —";
@@ -768,7 +784,7 @@
         ? "done"
         : mg.status === "paused" || mg.status === "blocked"
           ? "problem"
-          : mg.status === "manual"
+          : mg.status === "manual" || mg.status === "retrying"
             ? "attention"
             : "muted";
     const mgLabel =
@@ -778,11 +794,13 @@
           ? "Мердж ✓"
           : mg.status === "paused"
             ? "Мердж ⏸"
-            : mg.status === "manual"
-              ? "Ручной мердж"
-              : mg.status === "blocked"
-                ? "Мердж ✗"
-                : "Ждёт мерджа";
+            : mg.status === "retrying"
+              ? "Автомердж ⏳"
+              : mg.status === "manual"
+                ? "Ручной мердж"
+                : mg.status === "blocked"
+                  ? "Мердж ✗"
+                  : "Ждёт мерджа";
 
     const pmExp = Number(pm.expected || 0);
     const pmPass = Number(pm.passed || 0);
@@ -791,7 +809,7 @@
         ? "done"
         : pm.status === "failed"
           ? "problem"
-          : pm.status === "partial" || pm.status === "pending"
+          : pm.status === "partial" || pm.status === "pending" || pm.status === "deferred"
             ? "attention"
             : "muted";
     const pmLabel =
@@ -799,11 +817,13 @@
         ? `Прод ✓ ${pmExp ? `${pmPass}/${pmExp}` : ""}`.trim()
         : pm.status === "failed"
           ? "Прод ✗"
-          : pm.status === "partial"
-            ? `Прод ✓ ${pmPass}/${pmExp}`
-            : pm.status === "pending"
-              ? `Прод ⏳ 0/${pmExp}`
-              : "Прод —";
+          : pm.status === "deferred"
+            ? "Прод ⏳"
+            : pm.status === "partial"
+              ? `Прод ✓ ${pmPass}/${pmExp}`
+              : pm.status === "pending"
+                ? `Прод ⏳ 0/${pmExp}`
+                : "Прод —";
 
     const notes = [];
     if (sv.summary) {
@@ -821,7 +841,8 @@
       const winParts = windows.map((w) => {
         const c = winMap.get(Number(w));
         if (!c) return `+${w}м ⏳`;
-        return `+${w}м ${c.ok ? "✓" : "✗"}${c.summary ? ` (${c.summary})` : ""}`;
+        const mark = c.deferred ? "⏳" : c.ok ? "✓" : "✗";
+        return `+${w}м ${mark}${c.summary ? ` (${c.summary})` : ""}`;
       });
       notes.push(h("div", { class: "delivery-note" }, `Прод: ${winParts.join(" · ")}`));
     }

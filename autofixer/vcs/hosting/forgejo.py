@@ -3,18 +3,26 @@ import base64
 import json
 import os
 from typing import Any, Callable
+import urllib.error
 import urllib.parse
 import urllib.request
 
 from ...core.models import RepoConfig
+from ...core.resilience import retry_transient
 from ...core.security import redact_text
 from ..workspace import resolve_target_branch_name
 from .base import PRStatus, format_pr_body, lookup_netrc_credentials, parse_pr_number, push_branch_for_pr
 
 
 class ForgejoHostingProvider:
-    def __init__(self, *, http_call: Callable[[str, str, dict[str, Any] | None], Any] | None = None):
+    def __init__(
+        self,
+        *,
+        http_call: Callable[[str, str, dict[str, Any] | None], Any] | None = None,
+        retry_delays: tuple[float, ...] = (1.0, 3.0),
+    ):
         self._http_call = http_call
+        self._retry_delays = retry_delays
 
     def _auth_header(self, repo_cfg: RepoConfig, base: str) -> str:
         token = os.environ.get(repo_cfg.delivery.token_env, "").strip() if repo_cfg.delivery.token_env else ""
@@ -27,7 +35,7 @@ class ForgejoHostingProvider:
             return f"Basic {enc}"
         raise RuntimeError("missing Forgejo delivery credentials (token_env or ~/.netrc)")
 
-    def _request(self, repo_cfg: RepoConfig, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+    def _request_once(self, repo_cfg: RepoConfig, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         if self._http_call is not None:
             return self._http_call(method, path, body)
         base = repo_cfg.delivery.endpoint.rstrip("/")
@@ -45,9 +53,31 @@ class ForgejoHostingProvider:
                 **({"Content-Type": "application/json"} if data is not None else {}),
             },
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             raw = resp.read().decode("utf-8").strip()
             return json.loads(raw) if raw else {}
+
+    def _request(self, repo_cfg: RepoConfig, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        return retry_transient(
+            lambda: self._request_once(repo_cfg, method, path, body),
+            max_attempts=len(self._retry_delays) + 1,
+            delays=self._retry_delays,
+        )
+
+    def find_open_pr(self, *, repo_cfg: RepoConfig, branch: str, target: str) -> str | None:
+        items = self._request(repo_cfg, "GET", f"/repos/{repo_cfg.delivery.repo}/pulls?state=open&limit=50")
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            head_ref = str((item.get("head") or {}).get("ref") or "")
+            base_ref = str((item.get("base") or {}).get("ref") or "")
+            if head_ref == branch and (not target or base_ref == target):
+                url = str(item.get("html_url") or "")
+                if url:
+                    return url
+        return None
 
     def open_draft_pr(
         self,
@@ -62,18 +92,27 @@ class ForgejoHostingProvider:
         if self._http_call is None:
             push_branch_for_pr(repo_cfg, branch)
         target = resolve_target_branch_name(repo_cfg)
-        res = self._request(
-            repo_cfg,
-            "POST",
-            f"/repos/{repo_cfg.delivery.repo}/pulls",
-            {
-                "title": title,
-                "head": branch,
-                "base": target,
-                "body": format_pr_body(body, sibling_prs=sibling_prs, merge_order=merge_order),
-            },
-        )
-        return str(res["html_url"])
+        try:
+            res = self._request(
+                repo_cfg,
+                "POST",
+                f"/repos/{repo_cfg.delivery.repo}/pulls",
+                {
+                    "title": title,
+                    "head": branch,
+                    "base": target,
+                    "body": format_pr_body(body, sibling_prs=sibling_prs, merge_order=merge_order),
+                },
+            )
+            return str(res["html_url"])
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+            try:
+                existing = self.find_open_pr(repo_cfg=repo_cfg, branch=branch, target=target)
+                if existing:
+                    return existing
+            except Exception:
+                pass
+            raise
 
     def list_review_comments(self, *, repo_cfg: RepoConfig, pr_number: int) -> list[str]:
         items = self._request(repo_cfg, "GET", f"/repos/{repo_cfg.delivery.repo}/issues/{pr_number}/comments")

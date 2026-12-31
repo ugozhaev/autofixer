@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from ..core.resilience import classify_error
 from ..core.security import redact_text
 
 
@@ -17,6 +18,7 @@ class ExternalHookResult:
     details: str = ""
     returncode: int = 0
     timed_out: bool = False
+    infra_error: bool = False
 
 
 def _parse_json_verdict(stdout: str) -> dict[str, Any] | None:
@@ -73,6 +75,7 @@ def run_external_check_hook(
             details=out_tail,
             returncode=-1,
             timed_out=True,
+            infra_error=True,
         )
     except OSError as exc:
         return ExternalHookResult(
@@ -80,6 +83,7 @@ def run_external_check_hook(
             summary=redact_text(f"External check failed to start: {exc}")[:240],
             details="",
             returncode=-1,
+            infra_error=True,
         )
 
     verdict = _parse_json_verdict(proc.stdout or "")
@@ -89,20 +93,35 @@ def run_external_check_hook(
         raw_det = str(verdict.get("details") or "").strip()
         if not raw_sum:
             raw_sum = "external check passed" if ok else f"external check failed (rc={proc.returncode})"
+        explicit_infra = bool(verdict.get("infra_error"))
+        infra = (not ok) and (
+            explicit_infra
+            or classify_error(
+                text=f"{raw_sum}\n{raw_det}",
+                returncode=int(proc.returncode),
+                infra_flag=explicit_infra,
+            )
+            == "transient_infra"
+        )
         return ExternalHookResult(
             ok=ok,
             summary=redact_text(raw_sum)[:300],
             details=redact_text(raw_det)[:2000],
             returncode=int(proc.returncode),
+            infra_error=infra,
         )
 
     combined = ((proc.stdout or "").strip() + "\n" + (proc.stderr or "").strip()).strip()
     tail = redact_text(combined[-1000:]) if combined else ""
     ok = proc.returncode == 0
     summary = (tail.splitlines()[-1][:260] if tail else ("external check passed" if ok else f"external check exited {proc.returncode}"))
+    infra = (not ok) and (
+        classify_error(text=combined, returncode=int(proc.returncode)) == "transient_infra"
+    )
     return ExternalHookResult(
         ok=ok,
         summary=summary,
         details=tail,
         returncode=int(proc.returncode),
+        infra_error=infra,
     )

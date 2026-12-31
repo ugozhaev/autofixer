@@ -486,6 +486,471 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_step2a_recovers_missing_prs_with_backoff_and_auto_merges(self):
+        from autofixer.core.models import AutonomyPolicy
+        from autofixer.vcs.hosting.base import PRStatus
+        from uuid import uuid4
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+            git_run(repo, "checkout", "-b", "repair/app-10-v1")
+            (repo / "src/a.py").write_text("X = 2\n", encoding="utf-8")
+            git_run(repo, "add", "src/a.py")
+            git_run(repo, "commit", "-m", "fix app-10")
+            branch_sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+            git_run(repo, "checkout", "main")
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP", todo="TODO", done="DONE"))
+                tracker.seed(Task(board_id="b1", key="APP-10", version=1, title="Fix parser", description="desc", status="TODO"))
+                profile = ProjectProfile(
+                    id="app",
+                    tracker=tracker.config,
+                    repos={
+                        "svc": RepoConfig(
+                            "svc",
+                            repo,
+                            base="main",
+                            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/svc", target_branch="main"),
+                        )
+                    },
+                    autonomy=AutonomyPolicy(
+                        auto_merge="safe",
+                        stage_verify_cmd="true",
+                        quiet_auto_merge_notifications=True,
+                    ),
+                )
+                store.upsert_run(
+                    run_id="r-10",
+                    project_id="app",
+                    board_id="b1",
+                    task_key="APP-10",
+                    task_version=1,
+                    status="published",
+                    branch="repair/app-10-v1",
+                    repos={"svc": branch_sha},
+                    pr_urls={},
+                    diff_text="--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-X = 1\n+X = 2\n",
+                    summary="Fixed parser",
+                    task_title="Fix parser",
+                )
+                journal.emit(
+                    str(uuid4()),
+                    "stage_verify",
+                    "confirmed",
+                    {"ok": True, "summary": "ok"},
+                    project_id="app",
+                    run_id="r-10",
+                    task_key="APP-10",
+                    task_version=1,
+                )
+
+                state = {"open_calls": 0, "fail_open": True, "merged_prs": []}
+
+                class _FakeHosting:
+                    def open_draft_pr(self, *, repo_cfg, branch, title, body, sibling_prs=None, merge_order=()):
+                        state["open_calls"] += 1
+                        if state["fail_open"]:
+                            raise TimeoutError("<urlopen error timed out>")
+                        return "https://bitbucket.org/org/svc/pull-requests/10"
+
+                    def get_pr_status(self, *, repo_cfg, pr_url):
+                        return PRStatus(state="OPEN", mergeable=True, merged=False, number=10)
+
+                    def merge_pr(self, *, repo_cfg, pr_url):
+                        state["merged_prs"].append(pr_url)
+                        return {"state": "MERGED"}
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[profile],
+                    trackers_by_board={"b1": tracker},
+                    hosting_factory=lambda _prov: _FakeHosting(),
+                )
+
+                # Sweep 1: hosting down -> defers with backoff, does not crash
+                rep1 = sup.sweep(apply=True)
+                self.assertEqual(state["open_calls"], 1)
+                self.assertIsNotNone(store.get_flag("delivery_backoff:pr:r-10"))
+                run1 = store.get_run("r-10")
+                assert run1 is not None
+                self.assertEqual(run1["pr_urls"], {})
+                self.assertEqual(run1["status"], "published")
+                self.assertEqual(rep1["auto_merges"], [])
+
+                # Sweep 2: backoff still active -> skipped without calling hosting
+                sup.sweep(apply=True)
+                self.assertEqual(state["open_calls"], 1)
+
+                # Sweep 3: backoff expired + hosting recovered -> backfills PR and auto-merges cleanly
+                store.delete_flag("delivery_backoff:pr:r-10")
+                state["fail_open"] = False
+                rep3 = sup.sweep(apply=True)
+                self.assertEqual(state["open_calls"], 2)
+                self.assertEqual(state["merged_prs"], ["https://bitbucket.org/org/svc/pull-requests/10"])
+                self.assertIsNone(store.get_flag("delivery_backoff:pr:r-10"))
+                run3 = store.get_run("r-10")
+                assert run3 is not None
+                self.assertEqual(run3["pr_urls"], {"svc": "https://bitbucket.org/org/svc/pull-requests/10"})
+                self.assertEqual(run3["status"], "merged")
+                self.assertEqual(tracker.get_task("APP-10").status, "DONE")
+                self.assertEqual(len(rep3["pr_backfills"]), 1)
+                self.assertEqual(len(rep3["auto_merges"]), 1)
+                self.assertEqual(rep3["auto_merges"][0]["status"], "merged")
+            finally:
+                store.close()
+
+    def test_step2b_retries_transient_auto_merge_and_respects_policy_gates(self):
+        from autofixer.core.models import AutonomyPolicy
+        from autofixer.vcs.hosting.base import PRStatus
+        from uuid import uuid4
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "config").mkdir()
+            (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "config/billing.php").write_text("<?php\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+
+            def _make_branch(bname: str, rel: str, content: str) -> str:
+                git_run(repo, "checkout", "main")
+                git_run(repo, "checkout", "-b", bname)
+                (repo / rel).write_text(content, encoding="utf-8")
+                git_run(repo, "add", rel)
+                git_run(repo, "commit", "-m", bname)
+                sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+                git_run(repo, "checkout", "main")
+                return sha
+
+            sha_ok = _make_branch("repair/app-767-v1", "src/a.py", "X = 2\n")
+            sha_nostage = _make_branch("repair/app-768-v1", "src/a.py", "X = 3\n")
+            sha_human = _make_branch("repair/app-769-v1", "config/billing.php", "<?php // edit\n")
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP", todo="TODO", done="DONE"))
+                tracker.seed(Task(board_id="b1", key="APP-767", version=1, title="Good fix", description="d", status="TODO"))
+                tracker.seed(Task(board_id="b1", key="APP-768", version=1, title="No stage", description="d", status="TODO"))
+                tracker.seed(Task(board_id="b1", key="APP-769", version=1, title="Billing", description="d", status="TODO"))
+                profile = ProjectProfile(
+                    id="app",
+                    tracker=tracker.config,
+                    repos={
+                        "svc": RepoConfig(
+                            "svc",
+                            repo,
+                            base="main",
+                            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/svc", target_branch="main"),
+                        )
+                    },
+                    autonomy=AutonomyPolicy(
+                        auto_merge="safe",
+                        stage_verify_cmd="true",
+                        require_human_merge_paths=("config/billing.php",),
+                    ),
+                )
+                for rid, tk, br, sha, diff_path, pr_n, has_stage in (
+                    ("r-767", "APP-767", "repair/app-767-v1", sha_ok, "src/a.py", 4487, True),
+                    ("r-768", "APP-768", "repair/app-768-v1", sha_nostage, "src/a.py", 4488, False),
+                    ("r-769", "APP-769", "repair/app-769-v1", sha_human, "config/billing.php", 4489, True),
+                ):
+                    store.upsert_run(
+                        run_id=rid,
+                        project_id="app",
+                        board_id="b1",
+                        task_key=tk,
+                        task_version=1,
+                        status="published",
+                        branch=br,
+                        repos={"svc": sha},
+                        pr_urls={"svc": f"https://bitbucket.org/org/svc/pull-requests/{pr_n}"},
+                        diff_text=f"--- a/{diff_path}\n+++ b/{diff_path}\n@@ -1 +1 @@\n-old\n+new\n",
+                        summary=f"Summary {tk}",
+                        task_title=tk,
+                    )
+                    if has_stage:
+                        journal.emit(
+                            str(uuid4()),
+                            "stage_verify",
+                            "confirmed",
+                            {"ok": True, "summary": "ok"},
+                            project_id="app",
+                            run_id=rid,
+                            task_key=tk,
+                            task_version=1,
+                        )
+                    journal.emit(
+                        str(uuid4()),
+                        "auto_merge",
+                        "rejected",
+                        {"blockers": ["svc: merge failed (<urlopen error timed out>)"]},
+                        project_id="app",
+                        run_id=rid,
+                        task_key=tk,
+                        task_version=1,
+                    )
+
+                mstate = {"fail_merge": True, "merged": []}
+
+                class _FakeHosting:
+                    def get_pr_status(self, *, repo_cfg, pr_url):
+                        num = int(pr_url.rsplit("/", 1)[-1])
+                        return PRStatus(state="OPEN", mergeable=True, merged=False, number=num)
+
+                    def merge_pr(self, *, repo_cfg, pr_url):
+                        if mstate["fail_merge"]:
+                            raise TimeoutError("<urlopen error timed out>")
+                        mstate["merged"].append(pr_url)
+                        return {"state": "MERGED"}
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[profile],
+                    trackers_by_board={"b1": tracker},
+                    hosting_factory=lambda _prov: _FakeHosting(),
+                )
+
+                # Sweep 1: transient merge failure sets backoff only on eligible r-767
+                rep1 = sup.sweep(apply=True)
+                self.assertEqual(len(rep1["auto_merges"]), 1)
+                self.assertEqual(rep1["auto_merges"][0]["task_key"], "APP-767")
+                self.assertEqual(rep1["auto_merges"][0]["status"], "deferred")
+                self.assertIsNotNone(store.get_flag("delivery_backoff:merge:r-767"))
+
+                # Sweep 2: circuit breaker paused -> does NOT merge even if backoff cleared & hosting healthy
+                store.delete_flag("delivery_backoff:merge:r-767")
+                store.set_flag("auto_merge_paused:app", "paused")
+                mstate["fail_merge"] = False
+                rep2 = sup.sweep(apply=True)
+                self.assertEqual(rep2["auto_merges"], [])
+                self.assertEqual(mstate["merged"], [])
+
+                # Sweep 3: circuit breaker resumed -> merges ONLY APP-767
+                store.delete_flag("auto_merge_paused:app")
+                rep3 = sup.sweep(apply=True)
+                self.assertEqual(mstate["merged"], ["https://bitbucket.org/org/svc/pull-requests/4487"])
+                self.assertEqual(store.get_run("r-767")["status"], "merged")
+                self.assertEqual(store.get_run("r-768")["status"], "published")
+                self.assertEqual(store.get_run("r-769")["status"], "published")
+                self.assertEqual(tracker.get_task("APP-767").status, "DONE")
+                self.assertEqual(len(rep3["auto_merges"]), 1)
+                self.assertEqual(rep3["auto_merges"][0]["status"], "merged")
+            finally:
+                store.close()
+
+    def test_post_merge_check_infra_error_defers_without_tripping_breaker_and_recovers(self):
+        from autofixer.core.models import AutonomyPolicy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+            sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+            mode_file = root / "mode.txt"
+            mode_file.write_text("outage", encoding="utf-8")
+            check_script = root / "check_pm.py"
+            check_script.write_text(
+                "import json, pathlib, sys\n"
+                f"m = pathlib.Path({str(mode_file)!r}).read_text(encoding='utf-8').strip()\n"
+                "if m == 'outage':\n"
+                "    print(json.dumps({'ok': False, 'infra_error': True, 'summary': 'SSH timeout'}))\n"
+                "else:\n"
+                "    print(json.dumps({'ok': True, 'summary': '0 errors'}))\n",
+                encoding="utf-8",
+            )
+            check_cmd = f"python3 {check_script}"
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP"))
+                profile = ProjectProfile(
+                    id="app",
+                    tracker=tracker.config,
+                    repos={"svc": RepoConfig("svc", repo, base="main")},
+                    autonomy=AutonomyPolicy(
+                        auto_merge="safe",
+                        post_merge_check_cmd=check_cmd,
+                        post_merge_check_delays_min=(15,),
+                        auto_revert_on_post_merge_failure=True,
+                    ),
+                )
+                recent_ts = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+                ancient_ts = (datetime.now(timezone.utc) - timedelta(hours=26)).isoformat().replace("+00:00", "Z")
+                store.upsert_run(
+                    run_id="r-pm", project_id="app", board_id="b1", task_key="APP-PM", task_version=1,
+                    status="merged", branch="repair/app-pm-v1", repos={"svc": sha}, task_title="Recent merge",
+                )
+                store.upsert_run(
+                    run_id="r-old", project_id="app", board_id="b1", task_key="APP-OLD", task_version=1,
+                    status="merged", branch="repair/app-old-v1", repos={"svc": sha}, task_title="26h old merge",
+                )
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'r-pm'", (recent_ts,))
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'r-old'", (ancient_ts,))
+                store._conn.commit()
+
+                alerts: list[str] = []
+                sup = SupervisorEngine(
+                    store=store, journal=journal, budgets=budgets,
+                    profiles=[profile], trackers_by_board={"b1": tracker}, notify_fn=alerts.append,
+                )
+
+                # Sweep 1: prod host unreachable -> r-pm deferred without breaker/revert; r-old skipped_outage (>24h)
+                rep1 = sup.sweep(apply=True)
+                self.assertIsNone(store.get_flag("auto_merge_paused:app"))
+                self.assertIsNone(store.get_flag("supervisor:post_merge:r-pm:15"))
+                self.assertIsNotNone(store.get_flag("post_merge_backoff:r-pm:15"))
+                self.assertEqual(store.get_flag("supervisor:post_merge:r-old:15"), "skipped_outage")
+                self.assertEqual(store.count_post_merge_checks(project_id="app"), {"passed": 0, "failed": 0, "total": 0})
+                by_key1 = {x["task_key"]: x for x in rep1["post_merge_checks"]}
+                self.assertEqual(by_key1["APP-PM"]["status"], "deferred")
+                self.assertEqual(by_key1["APP-OLD"]["status"], "skipped_outage")
+                self.assertFalse(any("Ошибка в проде" in a for a in alerts))
+
+                # Sweep 2: backoff active -> r-pm not re-run
+                rep2 = sup.sweep(apply=True)
+                self.assertEqual(rep2["post_merge_checks"], [])
+
+                # Sweep 3: backoff expired + prod host recovered -> r-pm passes cleanly
+                store.delete_flag("post_merge_backoff:r-pm:15")
+                mode_file.write_text("ok", encoding="utf-8")
+                rep3 = sup.sweep(apply=True)
+                self.assertEqual(len(rep3["post_merge_checks"]), 1)
+                self.assertTrue(rep3["post_merge_checks"][0]["ok"])
+                self.assertEqual(store.get_flag("supervisor:post_merge:r-pm:15"), "ok")
+                self.assertIsNone(store.get_flag("post_merge_backoff:r-pm:15"))
+                self.assertEqual(store.count_post_merge_checks(project_id="app"), {"passed": 1, "failed": 0, "total": 1})
+            finally:
+                store.close()
+
+    def test_pending_revert_pr_retries_after_hosting_outage(self):
+        from unittest.mock import patch
+        from autofixer.core.models import AutonomyPolicy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "src/a.py").write_text("X = 1\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+            sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+            check_cmd = 'python3 -c \'import json; print(json.dumps({"ok": False, "summary": "PHP Fatal in src/a.py"}))\''
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP"))
+                profile = ProjectProfile(
+                    id="app",
+                    tracker=tracker.config,
+                    repos={"svc": RepoConfig("svc", repo, base="main")},
+                    autonomy=AutonomyPolicy(
+                        auto_merge="safe",
+                        post_merge_check_cmd=check_cmd,
+                        post_merge_check_delays_min=(15,),
+                        auto_revert_on_post_merge_failure=True,
+                    ),
+                )
+                old_ts = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat().replace("+00:00", "Z")
+                store.upsert_run(
+                    run_id="r-rev", project_id="app", board_id="b1", task_key="APP-REV", task_version=1,
+                    status="merged", branch="repair/app-rev-v1", repos={"svc": sha}, task_title="Broken change",
+                )
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'r-rev'", (old_ts,))
+                store._conn.commit()
+
+                sup = SupervisorEngine(
+                    store=store, journal=journal, budgets=budgets,
+                    profiles=[profile], trackers_by_board={"b1": tracker},
+                )
+
+                with patch(
+                    "autofixer.workflows.supervisor.create_revert_pr_chain",
+                    return_value={"ok": False, "errors": ["svc: <urlopen error timed out>"], "pr_urls": {}},
+                ):
+                    sup.sweep(apply=True)
+                self.assertIsNotNone(store.get_flag("auto_merge_paused:app"))
+                self.assertIsNotNone(store.get_flag("pending_revert:r-rev"))
+                self.assertIsNotNone(store.get_flag("delivery_backoff:revert:r-rev"))
+
+                # After backoff expires & hosting recovers -> pending revert succeeds and clears flag
+                store.delete_flag("delivery_backoff:revert:r-rev")
+                with patch(
+                    "autofixer.workflows.supervisor.create_revert_pr_chain",
+                    return_value={"ok": True, "errors": [], "pr_urls": {"svc": "https://bitbucket.org/org/svc/pull-requests/999"}},
+                ):
+                    rep2 = sup.sweep(apply=True)
+                self.assertIsNone(store.get_flag("pending_revert:r-rev"))
+                self.assertIsNone(store.get_flag("delivery_backoff:revert:r-rev"))
+                self.assertEqual(len(rep2["pending_reverts"]), 1)
+                self.assertTrue(rep2["pending_reverts"][0]["ok"])
+            finally:
+                store.close()
+
+    def test_cleanup_preserves_deferred_infra_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "task_ws"
+            ws_dir.mkdir()
+            (ws_dir / "partial.txt").write_text("saved work", encoding="utf-8")
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP"))
+                profile = ProjectProfile(id="app", tracker=tracker.config, repos={"svc": RepoConfig("svc", root / "repo")})
+                store.upsert_run(
+                    run_id="r-def", project_id="app", board_id="b1", task_key="APP-DEF", task_version=1,
+                    status="deferred_infra",
+                )
+                store.upsert_task_context("app", "APP-DEF", task_dir=str(ws_dir), handoff_summary="partial")
+                old_ts = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat().replace("+00:00", "Z")
+                store._conn.execute("UPDATE task_context SET updated_at = ? WHERE task_key = 'APP-DEF'", (old_ts,))
+                store._conn.commit()
+
+                sup = SupervisorEngine(
+                    store=store, journal=journal, budgets=budgets,
+                    profiles=[profile], trackers_by_board={"b1": tracker},
+                )
+                res = sup._cleanup_workspaces_and_orphans(datetime.now(timezone.utc), aggressive_disk=True, prune_git_worktrees=False)
+                self.assertEqual(res["removed_tasks"], 0)
+                self.assertTrue(ws_dir.is_dir())
+                self.assertIsNotNone(store.get_task_context("app", "APP-DEF"))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

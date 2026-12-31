@@ -26,8 +26,13 @@ from .core.runtime_deploy import (
     get_runtime_deploy_status,
     load_runtime_deploy_config,
 )
+from .core.resilience import (
+    clear_backoff_flag,
+    is_backoff_active,
+    read_backoff_flag,
+)
 from .core.security import redact_text
-from .llm.executor import AuthorExecutor, ContainerLLMProvider
+from .llm.executor import AuthorExecutor, ContainerLLMProvider, VpnPreflightError
 from .llm.router import ModelCatalog, ModelRouter, TierSpec
 from .observability.journal import EventJournal
 from .observability.logging import configure_logging
@@ -272,7 +277,7 @@ def _apply_outcome_to_board(
 
     if outcome.status in ("deferred", "feature"):
         stage = "deferred"
-    elif outcome.status == "budget_exhausted":
+    elif outcome.status in ("budget_exhausted", "deferred_infra"):
         stage = "ready"
     elif outcome.status in ("already_done", "obsolete", "merged", "done"):
         stage = "done"
@@ -614,7 +619,27 @@ def _run_poll_cycle(
     if catalog is None:
         raise ValueError("--models is required when --apply is set")
     executor = AuthorExecutor(catalog.network)
-    executor.preflight()
+    try:
+        executor.preflight()
+    except VpnPreflightError as exc:
+        err_txt = redact_text(str(exc))[:240]
+        summary["vpn_unavailable"] = err_txt
+        if store.get_flag("outage_alert:vpn") is None:
+            store.set_flag("outage_alert:vpn", err_txt)
+            journal.emit(
+                str(uuid4()),
+                "vpn_preflight",
+                "deferred",
+                {"error": err_txt},
+                project_id="system",
+            )
+        return summary
+    if store.get_flag("outage_alert:vpn") is not None:
+        store.delete_flag("outage_alert:vpn")
+
+    if is_backoff_active(store, "infra_backoff:llm"):
+        summary["llm_backoff"] = read_backoff_flag(store, "infra_backoff:llm")
+        return summary
 
     def provider_factory(tier: TierSpec):
         return ContainerLLMProvider(
@@ -790,6 +815,8 @@ def _run_poll_cycle(
 
             if budgets.is_paused(profile.id) or not budgets.has_daily_headroom(profile.id, profile.budgets):
                 continue
+            if is_backoff_active(store, f"infra_backoff:{profile.id}:{candidate.key}"):
+                continue
             if candidate.task_type in profile.backlog.skip_task_types:
                 continue
             is_stale = is_task_stale(candidate, profile.backlog.stale_after_days)
@@ -862,6 +889,8 @@ def _run_poll_cycle(
                     is_backlog=is_stale,
                     tracker=adapter,
                 )
+                if outcome.status != "deferred_infra":
+                    clear_backoff_flag(store, f"infra_backoff:{profile.id}:{claimed.key}")
                 _apply_outcome_to_board(adapter, profile, claimed, outcome, store=store)
                 summary["processed"].append(
                     {"project_id": profile.id, "task_key": claimed.key, "status": outcome.status, "branch": outcome.branch}

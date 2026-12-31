@@ -497,6 +497,15 @@ class StateStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def list_flags_with_prefix(self, prefix: str) -> list[tuple[str, str]]:
+        """Return (flag_key, flag_value) pairs whose key starts with prefix."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT flag_key, flag_value FROM runtime_flags WHERE flag_key LIKE ? ORDER BY flag_key ASC",
+                (f"{prefix}%",),
+            ).fetchall()
+        return [(str(r["flag_key"]), str(r["flag_value"])) for r in rows]
+
     def count_post_merge_checks(self, *, project_id: str | None = None) -> dict[str, int]:
         """Return passed/failed/total counts of post_merge_check events."""
         clauses = ["stage = 'post_merge_check'"]

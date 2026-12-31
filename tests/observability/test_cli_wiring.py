@@ -122,6 +122,108 @@ class TestCliWiring(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_poll_cycle_handles_vpn_preflight_outage_cleanly_and_resumes(self):
+        from autofixer.llm.executor import VpnPreflightError
+        from autofixer.workflows.engine import WorkflowOutcome
+
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            store = StateStore(tmp_p / "state.db")
+            try:
+                journal = EventJournal(store)
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP"))
+                tracker.seed(Task(board_id="b1", key="APP-1", version=1, title="Bug", description="", status="TO DO"))
+                profile = ProjectProfile(id="app", tracker=tracker.config, repos={"svc": RepoConfig("svc", tmp_p)})
+                poller = MultiBoardPoller([tracker])
+                catalog = ModelCatalog.load(root / "examples/models.toml")
+
+                with (
+                    patch("autofixer.cli.check_disk_space", return_value={"ok": True, "checks": []}),
+                    patch("autofixer.cli.AuthorExecutor.preflight", side_effect=VpnPreflightError("proxy unreachable")),
+                ):
+                    s1 = _run_poll_cycle(
+                        profiles=[profile], poller=poller, store=store, journal=journal,
+                        budgets=budgets, state_dir=tmp_p, apply=True, catalog=catalog,
+                    )
+                self.assertIn("vpn_unavailable", s1)
+                self.assertEqual(s1["processed"], [])
+                self.assertIsNotNone(store.get_flag("outage_alert:vpn"))
+
+                # Once VPN recovers, next poll cycle clears outage flag and processes APP-1
+                with (
+                    patch("autofixer.cli.check_disk_space", return_value={"ok": True, "checks": []}),
+                    patch("autofixer.cli.AuthorExecutor.preflight", return_value=None),
+                    patch(
+                        "autofixer.cli.WorkflowEngine.execute",
+                        return_value=WorkflowOutcome(run_id="r-1", status="published", summary="ok", attempts=1),
+                    ),
+                ):
+                    s2 = _run_poll_cycle(
+                        profiles=[profile], poller=poller, store=store, journal=journal,
+                        budgets=budgets, state_dir=tmp_p, apply=True, catalog=catalog,
+                    )
+                self.assertNotIn("vpn_unavailable", s2)
+                self.assertEqual(len(s2["processed"]), 1)
+                self.assertIsNone(store.get_flag("outage_alert:vpn"))
+            finally:
+                store.close()
+
+    def test_poll_cycle_respects_global_llm_backoff_and_per_task_infra_backoff(self):
+        from autofixer.core.resilience import clear_backoff_flag, record_backoff_failure
+        from autofixer.workflows.engine import WorkflowOutcome
+
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            store = StateStore(tmp_p / "state.db")
+            try:
+                journal = EventJournal(store)
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="APP"))
+                tracker.seed(Task(board_id="b1", key="APP-1", version=1, title="First", description="", status="TO DO"))
+                tracker.seed(Task(board_id="b1", key="APP-2", version=1, title="Second", description="", status="TO DO"))
+                profile = ProjectProfile(id="app", tracker=tracker.config, repos={"svc": RepoConfig("svc", tmp_p)})
+                poller = MultiBoardPoller([tracker])
+                catalog = ModelCatalog.load(root / "examples/models.toml")
+
+                # Global LLM backoff pauses all claiming
+                record_backoff_failure(store, "infra_backoff:llm", reason="provider quota", kind="transient_infra")
+                with (
+                    patch("autofixer.cli.check_disk_space", return_value={"ok": True, "checks": []}),
+                    patch("autofixer.cli.AuthorExecutor.preflight", return_value=None),
+                ):
+                    s_glob = _run_poll_cycle(
+                        profiles=[profile], poller=poller, store=store, journal=journal,
+                        budgets=budgets, state_dir=tmp_p, apply=True, catalog=catalog,
+                    )
+                self.assertIn("llm_backoff", s_glob)
+                self.assertEqual(s_glob["processed"], [])
+
+                # Clear global backoff, set per-task backoff on APP-1 -> APP-2 gets processed instead
+                clear_backoff_flag(store, "infra_backoff:llm")
+                record_backoff_failure(store, "infra_backoff:app:APP-1", reason="staging down")
+                claimed_keys: list[str] = []
+
+                def _fake_exec(_self, _p, t, **_kw):
+                    claimed_keys.append(t.key)
+                    return WorkflowOutcome(run_id="r-2", status="published", summary="ok", attempts=1)
+
+                with (
+                    patch("autofixer.cli.check_disk_space", return_value={"ok": True, "checks": []}),
+                    patch("autofixer.cli.AuthorExecutor.preflight", return_value=None),
+                    patch("autofixer.cli.WorkflowEngine.execute", autospec=True, side_effect=_fake_exec),
+                ):
+                    s_per = _run_poll_cycle(
+                        profiles=[profile], poller=poller, store=store, journal=journal,
+                        budgets=budgets, state_dir=tmp_p, apply=True, catalog=catalog,
+                    )
+                self.assertEqual(claimed_keys, ["APP-2"])
+                self.assertEqual(len(s_per["processed"]), 1)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

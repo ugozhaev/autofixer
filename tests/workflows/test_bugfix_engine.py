@@ -1085,6 +1085,110 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_engine_defers_on_llm_outage_auth_expiry_and_staging_infra_without_burning_attempts(self):
+        from autofixer.core.resilience import clear_backoff_flag, read_backoff_flag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            _init_repo(
+                repo,
+                {
+                    "src/app.py": "X = 1\n",
+                    "tests/test_app.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                catalog = ModelCatalog(tiers={"w1": TierSpec("w1", "fake", "m-w")}, network=NetworkConfig())
+
+                # 1) Staging hook infra outage defers immediately (1 attempt, per-task backoff, NO global LLM backoff)
+                infra_cmd = (
+                    'python3 -c \'import json; print(json.dumps({"ok": False, "infra_error": True, "summary": "staging SSH unreachable"}))\' && exit 1'
+                )
+                prof_stg = ProjectProfile(
+                    id="p-res",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={
+                        "app": RepoConfig(
+                            alias="app",
+                            path=repo,
+                            base="main",
+                            read_paths=("src/**", "tests/**"),
+                            verify_commands=("python3 -m unittest discover -s tests",),
+                        )
+                    },
+                    models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=3),
+                    autonomy=AutonomyPolicy(auto_merge="off", stage_verify_cmd=infra_cmd, stage_verify_timeout_s=15),
+                )
+                edit_calls = {"n": 0}
+
+                class _OkRouter(ModelRouter):
+                    def invoke(self, *, project_id, run_id, tier, budget_policy, prompt, schema, agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nClean."}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                        assert agentic is not None
+                        edit_calls["n"] += 1
+                        (agentic.workspace_dir / "app/src/app.py").write_text("X = 2\n", encoding="utf-8")
+                        return ProviderResult(reply={"text": "Set X=2"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
+
+                eng1 = WorkflowEngine(
+                    router=_OkRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out1 = eng1.execute(
+                    prof_stg,
+                    Task(board_id="b1", key="INF-1", version=1, title="Set X to 2", description="Fix", status="TO DO"),
+                )
+                self.assertEqual(out1.status, "deferred_infra")
+                self.assertEqual(out1.attempts, 1)
+                self.assertEqual(edit_calls["n"], 1)
+                self.assertIsNotNone(read_backoff_flag(store, "infra_backoff:p-res:INF-1"))
+                self.assertIsNone(read_backoff_flag(store, "infra_backoff:llm"))
+                # Saved checkpoint preserved for seamless resume
+                self.assertIsNotNone(store.get_flag("checkpoint:p-res:INF-1"))
+
+                # 2) LLM auth_expired defers immediately and sets global infra_backoff:llm with kind=auth_expired
+                llm_calls = {"n": 0}
+
+                class _AuthFailRouter(ModelRouter):
+                    def invoke(self, **_kw):
+                        llm_calls["n"] += 1
+                        raise OSError("401 Unauthorized: token expired, login required")
+
+                prof_llm = ProjectProfile(
+                    id="p-res",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={"app": RepoConfig(alias="app", path=repo, base="main", read_paths=("src/**", "tests/**"))},
+                    models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=3),
+                )
+                eng2 = WorkflowEngine(
+                    router=_AuthFailRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out2 = eng2.execute(
+                    prof_llm,
+                    Task(board_id="b1", key="INF-2", version=1, title="Fix bug", description="Fix", status="TO DO"),
+                )
+                self.assertEqual(out2.status, "deferred_infra")
+                self.assertEqual(out2.attempts, 1)
+                self.assertEqual(llm_calls["n"], 1)
+                glob = read_backoff_flag(store, "infra_backoff:llm")
+                self.assertIsNotNone(glob)
+                assert glob is not None
+                self.assertEqual(glob["kind"], "auth_expired")
+                clear_backoff_flag(store, "infra_backoff:llm")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

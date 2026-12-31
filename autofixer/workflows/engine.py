@@ -11,6 +11,13 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from ..core.budgets import BudgetExceeded, BudgetManager, KillSwitchActive
 from ..core.models import ComplexityTier, PatchSet, ProjectProfile, Task, WorkType
 from ..core.receipts import ReceiptStore, task_fingerprint
+from ..core.resilience import (
+    ErrorKind,
+    classify_error,
+    clear_backoff_flag,
+    record_backoff_failure,
+)
+from ..core.security import redact_text
 from ..core.summary import build_published_summary, format_short_error
 from ..llm.executor import SessionPausedError
 from ..llm.providers import RejectedReply
@@ -808,6 +815,95 @@ class WorkflowEngine:
                 handoff_summary=handoff_summary,
             )
 
+        def _defer_for_infra(
+            *,
+            stage_name: str,
+            reason: str,
+            err_kind: ErrorKind,
+            attempt_num: int,
+            set_global_llm: bool = False,
+            bases_map: dict[str, str] | None = None,
+            checkpoint_patch: PatchSet | None = None,
+        ) -> WorkflowOutcome:
+            clean_reason = redact_text(reason)[:280]
+            if checkpoint_patch is not None and conflict_plan is None:
+                self._persist_checkpoint(profile, task.key, checkpoint_patch)
+            if bases_map is not None:
+                _save_task_ctx(bases=bases_map)
+            task_bo = record_backoff_failure(
+                self.store,
+                f"infra_backoff:{profile.id}:{task.key}",
+                reason=clean_reason,
+                kind=err_kind,
+            )
+            global_bo: dict[str, Any] | None = None
+            if set_global_llm:
+                global_bo = record_backoff_failure(
+                    self.store,
+                    "infra_backoff:llm",
+                    reason=clean_reason,
+                    kind=err_kind,
+                )
+                if err_kind == "auth_expired" and hasattr(self.store, "set_flag"):
+                    self.store.set_flag("outage_alert:llm_auth", clean_reason)
+            defer_summary = (
+                f"Ожидает авторизацию ИИ-провайдера ({stage_name}): {clean_reason}"
+                if err_kind == "auth_expired"
+                else f"Ожидает восстановление сервиса ({stage_name}): {clean_reason}"
+            )
+            self.journal.emit(
+                str(uuid4()),
+                stage_name,
+                "deferred",
+                {
+                    "kind": err_kind,
+                    "reason": clean_reason,
+                    "retry_after": task_bo.get("retry_after", ""),
+                    "attempts": task_bo.get("attempts", 1),
+                    **({"global_llm_backoff": global_bo.get("retry_after", "")} if global_bo else {}),
+                },
+                project_id=profile.id,
+                run_id=run_id,
+                task_key=task.key,
+                task_version=task.version,
+                attempt=attempt_num,
+            )
+            self.store.upsert_run(
+                run_id=run_id,
+                project_id=profile.id,
+                board_id=task.board_id,
+                task_key=task.key,
+                task_version=task.version,
+                work_type=work_type,
+                complexity=complexity,
+                status="deferred_infra",
+                task_title=task.title,
+                ticket_url=task.url,
+                sprint_id=task.sprint_id,
+                summary=defer_summary,
+                tokens_used=total_tokens,
+                cost_usd=total_cost,
+                is_backlog=is_backlog,
+            )
+            if hasattr(self.store, "set_internal_task_stage"):
+                self.store.set_internal_task_stage(
+                    task.board_id,
+                    task.key,
+                    "ready",
+                    project_id=profile.id,
+                    title=task.title or None,
+                )
+            return WorkflowOutcome(
+                run_id=run_id,
+                status="deferred_infra",
+                summary=defer_summary,
+                attempts=attempt_num,
+                tokens_used=total_tokens,
+                cost_usd=total_cost,
+                final_task=task,
+            )
+
+        conflict_plan: _ConflictPlan | None = None
         try:
             with self.budgets.acquire_slot(profile.id, profile.max_concurrency):
                 with ExitStack() as ws_stack:
@@ -815,6 +911,14 @@ class WorkflowEngine:
                         ws = ws_stack.enter_context(open_multi_repo_workspace(profile, task.key, task.version))
                     except (ValueError, subprocess.SubprocessError, OSError) as exc:
                         err_msg = f"Workspace setup failed: {exc}"
+                        ws_kind = classify_error(exc, text=err_msg)
+                        if ws_kind == "transient_infra":
+                            return _defer_for_infra(
+                                stage_name="workspace",
+                                reason=err_msg,
+                                err_kind=ws_kind,
+                                attempt_num=0,
+                            )
                         self.journal.emit(
                             run_id, "workspace", "failed", {"error": err_msg},
                             project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version,
@@ -1139,6 +1243,9 @@ class WorkflowEngine:
                                             last_patch = patch
                                             raise ValueError(f"unresolved Git conflict markers remain in: {', '.join(marker_hits)}")
                                     edit_ok = True
+                                    clear_backoff_flag(self.store, "infra_backoff:llm")
+                                    if hasattr(self.store, "delete_flag"):
+                                        self.store.delete_flag("outage_alert:llm_auth")
                                     break
                                 except SessionPausedError as exc:
                                     paused_cleanly = True
@@ -1227,6 +1334,18 @@ class WorkflowEngine:
                                     break
                                 except (ValueError, OSError) as exc:
                                     last_error = str(exc)
+                                    if not is_shell_or_tool_policy_rejection(exc):
+                                        llm_kind = classify_error(exc, text=last_error, llm_context=True)
+                                        if llm_kind in ("transient_infra", "auth_expired"):
+                                            return _defer_for_infra(
+                                                stage_name="edit",
+                                                reason=last_error,
+                                                err_kind=llm_kind,
+                                                attempt_num=attempt,
+                                                set_global_llm=True,
+                                                bases_map=ws.bases,
+                                                checkpoint_patch=last_patch,
+                                            )
                                     failure_msg = (
                                         format_shell_policy_feedback(exc)
                                         if is_shell_or_tool_policy_rejection(exc)
@@ -1355,6 +1474,17 @@ class WorkflowEngine:
                         except (OSError, ValueError, RejectedReply) as exc:
                             last_error = str(exc)
                             last_patch = patch
+                            rev_kind = classify_error(exc, text=last_error, llm_context=True)
+                            if rev_kind in ("transient_infra", "auth_expired"):
+                                return _defer_for_infra(
+                                    stage_name="review",
+                                    reason=last_error,
+                                    err_kind=rev_kind,
+                                    attempt_num=attempt,
+                                    set_global_llm=True,
+                                    bases_map=ws.bases,
+                                    checkpoint_patch=patch,
+                                )
                             self.journal.emit(
                                 run_id, "review", "rejected", {"model": "reviewer_failed", "error": last_error},
                                 project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
@@ -1366,6 +1496,10 @@ class WorkflowEngine:
                                 "files_edited": changed_qpaths,
                             })
                             continue
+
+                        clear_backoff_flag(self.store, "infra_backoff:llm")
+                        if hasattr(self.store, "delete_flag"):
+                            self.store.delete_flag("outage_alert:llm_auth")
 
                         total_tokens += review.tokens
                         total_cost += review.cost_usd
@@ -1449,6 +1583,16 @@ class WorkflowEngine:
                                 stage_payload,
                                 timeout_s=profile.autonomy.stage_verify_timeout_s,
                             )
+                            if not hook_res.ok and hook_res.infra_error:
+                                return _defer_for_infra(
+                                    stage_name="stage_verify",
+                                    reason=hook_res.summary,
+                                    err_kind="transient_infra",
+                                    attempt_num=attempt,
+                                    set_global_llm=False,
+                                    bases_map=ws.bases,
+                                    checkpoint_patch=patch,
+                                )
                             self.journal.emit(
                                 str(uuid4()),
                                 "stage_verify",
@@ -1459,6 +1603,7 @@ class WorkflowEngine:
                                     "details": hook_res.details[:1000],
                                     "returncode": hook_res.returncode,
                                     "timed_out": hook_res.timed_out,
+                                    "infra_error": hook_res.infra_error,
                                 },
                                 project_id=profile.id,
                                 run_id=run_id,

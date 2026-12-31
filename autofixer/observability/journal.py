@@ -11,7 +11,7 @@ from ..core.security import redact_value
 from .store import StateStore
 
 STAGE_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
-VALID_STATES = frozenset({"intent", "confirmed", "failed", "uncertain", "rejected", "paused", "info"})
+VALID_STATES = frozenset({"intent", "confirmed", "failed", "uncertain", "rejected", "paused", "info", "deferred"})
 VALID_COMPONENTS = frozenset({"worker", "tracker", "monitor", "triage", "llm", "runner", "control", "messenger"})
 
 logger = logging.getLogger("autofixer.journal")

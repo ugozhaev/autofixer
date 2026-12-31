@@ -501,3 +501,18 @@ Both the built-in Web UI (including Telegram Mini App) and the Herdr Desktop Mod
 #### Scenario: Herdr Desktop Mod supports inline Live Session view and optional native agy terminal attach
 - **WHEN** an operator opens a running or paused task in the Herdr Desktop Mod and clicks **«Сессия»** or **«Пауза»**
 - **THEN** the Herdr mod invokes the same `/api/v1/runs/{run_id}/session*` Control API endpoints, renders the inline Live Session view (live steps, pause, chat, resume, close), and when the session is `paused` also offers a **«Терминал (agy)»** button that launches the container-isolated `agy --no-server --resume <conversation_id>` TUI via `hc run` inside the panel.
+
+### Requirement: Operator visibility for infrastructure-deferred tasks and delivery retries
+The Control Service API (`/api/v1/tasks`, `/api/v1/tasks/{project_id}/{task_key}`), Web UI, and Herdr desktop mod SHALL present infrastructure-deferred runs and pending delivery/post-merge retries clearly without misclassifying them as broken tasks requiring manual intervention.
+
+#### Scenario: Infrastructure-deferred run displays as queued with plain outage reason
+- **WHEN** a task's latest run has `status = "deferred_infra"` and `internal_tasks.stage = "ready"`
+- **THEN** `resolve_effective_task_state` and `canonical_task_status` report `effective_status = "ready"`, `simple_status = "ready"`, `status_group = "queued"`, and `status_reason = "Ожидает сервис / VPN"` (never `needs_attention`)
+
+#### Scenario: Deferred post-merge check surfaces clearly in delivery_status and UIs
+- **WHEN** a merged run has a `post_merge_check` event with `state = "deferred"` and no failed prod check
+- **THEN** `delivery_status.post_merge.status` is `"deferred"`, `delivery_status.badge` reflects waiting for the monitoring service (e.g. `"Прод ⏳ (сервис)"` with `badge_tone = "attention"`), and it is NOT counted as a prod regression failure in `count_post_merge_checks`
+
+#### Scenario: Pending auto-merge after transient timeout surfaces retry state
+- **WHEN** a `published` run passed `stage_verify` and had a transient `auto_merge` failure waiting for supervisor retry
+- **THEN** `delivery_status.merge.status` is `"retrying"` and `delivery_status.badge` shows `"Ждёт автомерджа"` (tone `"attention"`) instead of a permanent failure badge
