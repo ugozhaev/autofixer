@@ -2450,6 +2450,43 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(feed3["PM-4"]["simple_status"], "unlabeled")
             self.assertEqual(service.get_task_detail(auth, "p-meta", "PM-4")["task"]["simple_status"], "unlabeled")
 
+            # Stale external board_status ("В работе" / "Отложено") must NOT override explicit internal ready stage
+            store.upsert_run(
+                run_id="r-bex",
+                project_id="p-meta",
+                board_id="b-meta",
+                task_key="PM-5",
+                task_version=1,
+                work_type="bug",
+                status="budget_exhausted",
+                summary="Daily USD budget exhausted",
+            )
+            store.sync_task_board_state("p-meta", "PM-5", board_status="В работе")
+            store.set_internal_task_stage("b-meta", "PM-5", "ready", project_id="p-meta", work_type="bug", title="Бюджет")
+
+            store.upsert_run(
+                run_id="r-def",
+                project_id="p-meta",
+                board_id="b-meta",
+                task_key="PM-6",
+                task_version=1,
+                work_type="bug",
+                status="deferred",
+                summary="Отложено",
+            )
+            store.sync_task_board_state("p-meta", "PM-6", board_status="Отложено")
+            store.set_internal_task_stage("b-meta", "PM-6", "ready", project_id="p-meta", work_type="bug", title="Возврат из отложено")
+
+            feed4 = {t["task_key"]: t for t in service.list_tasks(auth, limit=20)["tasks"]}
+            for key in ("PM-5", "PM-6"):
+                self.assertEqual(feed4[key]["effective_status"], "ready")
+                self.assertEqual(feed4[key]["simple_status"], "ready")
+                self.assertEqual(feed4[key]["status_group"], "queued")
+                det_k = service.get_task_detail(auth, "p-meta", key)["task"]
+                self.assertEqual(det_k["effective_status"], "ready")
+                self.assertEqual(det_k["simple_status"], "ready")
+                self.assertEqual(det_k["status_group"], "queued")
+
             # Project autonomy exposes circuit breaker & post_merge_stats, and resume endpoint resets it
             store.set_flag("auto_merge_paused:p-meta", "PM-9: fatal error")
             journal.emit(str(uuid4()), "post_merge_check", "confirmed", {"ok": True}, project_id="p-meta")

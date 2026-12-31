@@ -93,26 +93,52 @@ def canonical_task_status(
     board_status: str = "",
     has_pending_approval: bool = False,
 ) -> str:
-    """Map internal run/board statuses 1-to-1 into the 9 canonical pipeline states."""
+    """Map internal run/board statuses 1-to-1 into the 9 canonical pipeline states.
+
+    Explicit internal/effective statuses always take precedence over external board_status;
+    board_status is only consulted as a fallback for generic/empty statuses.
+    """
     if has_pending_approval:
         return "ready_to_merge"
     s = str(status or "").strip().lower()
     bs = str(board_status or "").strip().lower()
-    if s in ("published", "ready_to_merge", "awaiting_approval") or bs == "на мердже":
+
+    # 1. Explicit internal/effective status takes strict priority over stale board columns.
+    if s in ("published", "ready_to_merge", "awaiting_approval"):
         return "ready_to_merge"
-    if s == "in_review" or bs == "на ревью":
+    if s == "in_review":
         return "in_review"
-    if s in ("fixing", "pr_conflict") or bs == "на исправлении":
+    if s in ("fixing", "pr_conflict"):
         return "fixing"
-    if s in ("running", "in_progress") or bs == "в работе":
+    if s in ("running", "in_progress"):
         return "in_progress"
-    if s in ("deferred", "feature") or bs == "отложено":
+    if s in ("deferred", "feature"):
         return "deferred"
-    if s in ("ready", "bug") or bs == "в очереди":
+    if s in ("ready", "bug"):
         return "ready"
-    if s in ("merged", "already_done", "obsolete", "skipped_type", "closed_externally", "completed", "report_ready", "done") or bs in ("готово", "done"):
+    if s in ("merged", "already_done", "obsolete", "skipped_type", "closed_externally", "completed", "report_ready", "done"):
         return "done"
-    if s in ("unlabeled", "queued", "approved", "held", "paused") or bs in ("не размечено", "to do"):
+    if s == "unlabeled":
+        return "unlabeled"
+    if s in ("needs_attention", "failed", "rejected", "needs_info", "needs_human", "budget_exhausted", "error", "timed_out", "blocked"):
+        return "needs_attention"
+
+    # 2. Fallback to external board_status only when status is empty or generic (queued/approved/held/paused).
+    if bs == "на мердже":
+        return "ready_to_merge"
+    if bs == "на ревью":
+        return "in_review"
+    if bs == "на исправлении":
+        return "fixing"
+    if bs == "в работе":
+        return "in_progress"
+    if bs == "отложено":
+        return "deferred"
+    if bs == "в очереди":
+        return "ready"
+    if bs in ("готово", "done"):
+        return "done"
+    if s in ("queued", "approved", "held", "paused") or bs in ("не размечено", "to do"):
         return "unlabeled"
     return "needs_attention"
 
