@@ -744,12 +744,17 @@ def _run_poll_cycle(
                 continue
             if candidate.task_type in board_profiles[0].backlog.skip_task_types:
                 continue
-            work_type = "bug"
+            it_row = store.get_internal_task(bid, candidate.key) if hasattr(store, "get_internal_task") else None
+            stored_wt = str(it_row.get("work_type") or "").strip().lower() if it_row else ""
+            work_type = (
+                stored_wt
+                if stored_wt in ("bug", "feature", "chore", "research", "needs_info", "manual")
+                else "bug"
+            )
             complexity = "low"
             if len(board_profiles) == 1:
                 profile = board_profiles[0]
             else:
-                it_row = store.get_internal_task(bid, candidate.key) if hasattr(store, "get_internal_task") else None
                 bound_pid = (str(it_row.get("project_id") or "") if it_row else "") or (
                     store.get_bound_project_for_task(candidate.key) if hasattr(store, "get_bound_project_for_task") else ""
                 )
