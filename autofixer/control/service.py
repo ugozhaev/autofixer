@@ -848,8 +848,10 @@ class ControlService:
                 ist = str(it_row.get("stage") or "")
                 if ist == "ready" and group != "active":
                     eff_status, group = "ready", "queued"
+                elif ist == "unlabeled" and group != "active":
+                    eff_status, group = "queued", "queued"
                 elif ist == "done":
-                    eff_status, group = ("done" if st in ("merged", "done", "already_done", "obsolete") else "closed_externally"), "done"
+                    eff_status, group = (st if st in ("merged", "done", "already_done", "obsolete") else "closed_externally"), "done"
             if eff_status in ("queued", "ready", "pr_conflict", "fixing") and bid:
                 extra_queued_by_board.setdefault(bid, []).append(tk)
             dlg_tok, dlg_cost = dlg_usage.get((pid, tk), (0, 0.0))
@@ -1342,8 +1344,24 @@ class ControlService:
             held=is_held,
             waiting_blockers=[b["label"] for b in blockers],
         )
+        it_row = (
+            self.store.get_internal_task(bid, task_key)
+            if (bid and hasattr(self.store, "get_internal_task"))
+            else None
+        )
+        if it_row is not None and not is_held and not blockers and pending_ap is None:
+            ist = str(it_row.get("stage") or "")
+            last_st = str(latest.get("status") or "")
+            if ist == "ready" and status_group != "active":
+                eff_status, status_group = "ready", "queued"
+            elif ist == "unlabeled" and status_group != "active":
+                eff_status, status_group = "queued", "queued"
+            elif ist == "done":
+                eff_status, status_group = (
+                    last_st if last_st in ("merged", "done", "already_done", "obsolete") else "closed_externally"
+                ), "done"
         q_pos: int | None = None
-        if eff_status == "queued" and bid:
+        if eff_status in ("queued", "ready") and bid:
             _, pos_map = self._compute_board_queue_order(bid, b_ctrls, extra_queued_keys=[task_key])
             q_pos = pos_map.get(task_key)
 

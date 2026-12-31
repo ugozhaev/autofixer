@@ -7,6 +7,8 @@ from typing import Any
 _WS_RE = re.compile(r"[ \t]+")
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
 _MD_NOISE_RE = re.compile(r"^\s*#{1,6}\s+", re.MULTILINE)
+_FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)]+\)")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 _STATUS_LABELS: dict[str, str] = {
     "unlabeled": "Не размечено",
@@ -77,6 +79,7 @@ def _clean_brief(text: Any, *, max_chars: int = 500) -> str:
     if not raw:
         return ""
     raw = _MD_NOISE_RE.sub("", raw)
+    raw = _FILE_LINK_RE.sub(r"\1", raw)
     raw = raw.replace("**", "")
     lines = [_WS_RE.sub(" ", ln).strip() for ln in raw.splitlines()]
     cleaned = _BLANK_LINES_RE.sub("\n\n", "\n".join(ln for ln in lines if ln)).strip()
@@ -260,6 +263,25 @@ def format_work_type_label(work_type: Any = "", task_type: Any = "") -> str:
         if key in _WORK_TYPE_LABELS:
             return _WORK_TYPE_LABELS[key]
     return ""
+
+
+def format_problem_brief(title: Any = "", description: Any = "", *, max_chars: int = 240) -> str:
+    """Return a concise single-line plain-text summary of the task problem for notifications."""
+    clean_title = _clean_text(_HTML_TAG_RE.sub(" ", str(title or "")))
+    clean_desc = _clean_text(_HTML_TAG_RE.sub(" ", str(description or "")))
+    if clean_desc.startswith("--- Исходное описание ---"):
+        clean_desc = clean_desc[len("--- Исходное описание ---") :].strip()
+    if clean_title and clean_desc:
+        if len(clean_title) < 40 and clean_title.lower() not in clean_desc.lower()[:80]:
+            combined = f"{clean_title} — {clean_desc}"
+        else:
+            combined = clean_title
+    else:
+        combined = clean_title or clean_desc
+    if len(combined) <= max_chars:
+        return combined
+    cut = combined[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or combined[:max_chars]) + "…"
 
 
 def format_status_reason(

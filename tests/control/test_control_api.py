@@ -2349,7 +2349,7 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(store.get_internal_task("b-ov", t2.key)["stage"], "ready")
             self.assertEqual(store.get_approval("ap-ov-2")["status"], "approved")
             d2 = service.get_task_detail(auth, "proj-ov", t2.key)
-            self.assertEqual(d2["task"]["effective_status"], "queued")
+            self.assertEqual(d2["task"]["effective_status"], "ready")
             self.assertIsNone(d2["pending_approval"])
             store.close()
 
@@ -2429,6 +2429,26 @@ class TestControlApi(unittest.TestCase):
             det3 = service.get_task_detail(auth, "p-meta", "PM-3")["task"]
             self.assertEqual(det3["work_type_label"], "Задача")
             self.assertEqual(det3["status_reason"], "Требует разбора")
+
+            # Requeueing a pr_conflict/failed task in internal_tasks reflects immediately in both feed and detail
+            store.upsert_run(
+                run_id="r-conf",
+                project_id="p-meta",
+                board_id="b-meta",
+                task_key="PM-4",
+                task_version=1,
+                work_type="feature",
+                status="pr_conflict",
+                summary="Conflict",
+            )
+            store.set_internal_task_stage("b-meta", "PM-4", "ready", project_id="p-meta", work_type="feature", title="Конфликт")
+            feed2 = {t["task_key"]: t for t in service.list_tasks(auth, limit=20)["tasks"]}
+            self.assertEqual(feed2["PM-4"]["simple_status"], "ready")
+            self.assertEqual(service.get_task_detail(auth, "p-meta", "PM-4")["task"]["simple_status"], "ready")
+            store.set_internal_task_stage("b-meta", "PM-4", "unlabeled", project_id="p-meta", work_type="feature", title="Конфликт")
+            feed3 = {t["task_key"]: t for t in service.list_tasks(auth, limit=20)["tasks"]}
+            self.assertEqual(feed3["PM-4"]["simple_status"], "unlabeled")
+            self.assertEqual(service.get_task_detail(auth, "p-meta", "PM-4")["task"]["simple_status"], "unlabeled")
             store.close()
 
 

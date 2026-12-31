@@ -13,7 +13,12 @@ from uuid import uuid4
 from ..core.budgets import BudgetManager, check_disk_space
 from ..core.models import ProjectProfile
 from ..core.security import redact_text
-from ..core.summary import format_approval_summary, format_run_summary
+from ..core.summary import (
+    format_approval_summary,
+    format_problem_brief,
+    format_run_summary,
+    format_work_type_label,
+)
 from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
@@ -147,6 +152,26 @@ class SupervisorEngine:
                 self.notify_fn(clean)
             self.store.set_flag(flag_key, "1")
         return True
+
+    def _task_notification_context(self, run: dict[str, Any]) -> tuple[str, str]:
+        """Return (type_suffix, problem_line) for task-scoped Telegram notifications."""
+        bid = str(run.get("board_id") or "")
+        tk = str(run.get("task_key") or "")
+        it_row = (
+            self.store.get_internal_task(bid, tk)
+            if (bid and tk and hasattr(self.store, "get_internal_task"))
+            else None
+        )
+        wt_label = format_work_type_label(
+            run.get("work_type") or (it_row.get("work_type") if it_row else ""),
+            it_row.get("task_type") if it_row else "",
+        )
+        type_suffix = f" · {wt_label}" if wt_label else ""
+        title = str(run.get("task_title") or (it_row.get("title") if it_row else "") or "")
+        desc = str((it_row.get("description") if it_row else "") or "")
+        brief = format_problem_brief(title, desc)
+        problem_line = f"Проблема: {brief}\n" if brief else ""
+        return type_suffix, problem_line
 
     def _safe_notify_once(self, flag_key: str, message: str, *, apply: bool) -> bool:
         """Send a deduplicated alert, falling back to direct notification if SQLite is unwritable (e.g. ENOSPC)."""
@@ -333,9 +358,11 @@ class SupervisorEngine:
                     "needs_attention",
                     project_id=pid,
                 )
+            type_suffix, problem_line = self._task_notification_context(run)
             self._safe_notify_once(
                 f"supervisor:crash_escalated:{pid}:{tk}:{ver}",
-                f"[Autofixer · Повторный вылет] {pid} · {tk}\n"
+                f"[Autofixer · Повторный вылет] {pid} · {tk}{type_suffix}\n"
+                f"{problem_line}"
                 f"Воркер упал повторно после {prev_count} автоповторов ({redact_text(stale_reason)}). "
                 "Задача переведена в «Требует внимания».",
                 apply=True,
@@ -777,9 +804,11 @@ class SupervisorEngine:
                     task_key=tk,
                     task_version=run["task_version"],
                 )
+                type_suffix, problem_line = self._task_notification_context(run)
                 self._notify_once(
                     flag,
-                    f"[Autofixer · Конфликт PR] {pid} · {tk}\n"
+                    f"[Autofixer · Конфликт PR] {pid} · {tk}{type_suffix}\n"
+                    f"{problem_line}"
                     + "\n".join(conflict_lines)
                     + f"\nВозвращено в {prof.tracker.todo} для авторазрешения.",
                     apply=True,
@@ -808,7 +837,8 @@ class SupervisorEngine:
                 if pr_map and "PR:" not in human
                 else ""
             )
-            msg = f"[Autofixer · На мердж] {run['project_id']} · {run['task_key']}\n{human}{pr_block}"
+            type_suffix, problem_line = self._task_notification_context(run)
+            msg = f"[Autofixer · На мердж] {run['project_id']} · {run['task_key']}{type_suffix}\n{problem_line}{human}{pr_block}"
             if self._notify_once(flag, msg, apply=apply, merge_run_id=(rid if pr_map else "")):
                 report["notifications"].append({
                     "type": "published",

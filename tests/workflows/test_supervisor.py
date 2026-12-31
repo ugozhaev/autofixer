@@ -60,6 +60,8 @@ class TestSupervisor(unittest.TestCase):
                     board_id="b1",
                     task_key="APP-3",
                     task_version=1,
+                    work_type="bug",
+                    task_title="Фильтр профилей падает на пустой дате",
                     status="published",
                     branch="repair/app-3-v1",
                     pr_urls={"svc": "https://example.org/org/svc/pull/3"},
@@ -82,6 +84,8 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual(store.get_run("run-live")["status"], "running")
                 self.assertEqual(len(merges), 1)
                 self.assertEqual(merges[0][0], "run-pub")
+                self.assertIn("· Баг", merges[0][1])
+                self.assertIn("Проблема: Фильтр профилей падает на пустой дате", merges[0][1])
 
                 # Second sweep must not duplicate notifications
                 r2 = sup.sweep(apply=True, stale_run_minutes=45)
