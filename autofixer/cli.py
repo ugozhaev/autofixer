@@ -1682,6 +1682,7 @@ def main(argv: list[str] | None = None) -> int:
             if not profiles:
                 parser.error("provide --profile or --profiles-dir")
             notify_fn = None
+            notify_photo_fn = None
             notify_approval_fn = None
             notify_merge_fn = None
             bot_token = os.environ.get("AUTOFIXER_TELEGRAM_BOT_TOKEN", "").strip()
@@ -1695,6 +1696,9 @@ def main(argv: list[str] | None = None) -> int:
 
                 def _notify(msg: str) -> None:
                     tg_client.send_message(admin_chat, msg)
+
+                def _notify_photo(photo_path: Path, caption: str) -> None:
+                    tg_client.send_photo(admin_chat, photo_path, caption)
 
                 def _notify_approval(ap_id: str, msg: str) -> None:
                     tg_client.send_message(
@@ -1720,6 +1724,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
                 notify_fn = _notify
+                notify_photo_fn = _notify_photo
                 notify_approval_fn = _notify_approval
                 notify_merge_fn = _notify_merge
             lease_probe = LocalLease(sdir / "leases")
@@ -1738,6 +1743,7 @@ def main(argv: list[str] | None = None) -> int:
                 profiles=profiles,
                 trackers_by_board=unique_trackers,
                 notify_fn=notify_fn,
+                notify_photo_fn=notify_photo_fn,
                 notify_approval_fn=notify_approval_fn,
                 notify_merge_fn=notify_merge_fn,
                 is_run_active_fn=_is_run_active,

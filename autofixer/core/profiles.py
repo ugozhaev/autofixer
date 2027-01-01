@@ -132,6 +132,34 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
     if not isinstance(quiet_auto_merge, bool):
         raise ValueError("project.autonomy.quiet_auto_merge_notifications must be a boolean")
 
+    ui_path_patterns = _check_glob_list(
+        aut_raw.get("ui_path_patterns", []),
+        "project.autonomy.ui_path_patterns",
+        allow_empty=True,
+    )
+    raw_ui_stage_cmd = aut_raw.get("ui_stage_verify_cmd", "")
+    if not isinstance(raw_ui_stage_cmd, str):
+        raise ValueError("project.autonomy.ui_stage_verify_cmd must be a string")
+    raw_ui_post_cmd = aut_raw.get("ui_post_merge_cmd", "")
+    if not isinstance(raw_ui_post_cmd, str):
+        raise ValueError("project.autonomy.ui_post_merge_cmd must be a string")
+    ui_verify_timeout_s = _check_positive_int(
+        aut_raw.get("ui_verify_timeout_s", 180),
+        "project.autonomy.ui_verify_timeout_s",
+    )
+    if ui_verify_timeout_s > 600:
+        raise ValueError("project.autonomy.ui_verify_timeout_s must be <= 600")
+    ui_post_merge_delay_min = _check_positive_int(
+        aut_raw.get("ui_post_merge_delay_min", 10),
+        "project.autonomy.ui_post_merge_delay_min",
+    )
+    ui_post_merge_always = aut_raw.get("ui_post_merge_always", False)
+    if not isinstance(ui_post_merge_always, bool):
+        raise ValueError("project.autonomy.ui_post_merge_always must be a boolean")
+    ui_post_merge_hard_gate = aut_raw.get("ui_post_merge_hard_gate", False)
+    if not isinstance(ui_post_merge_hard_gate, bool):
+        raise ValueError("project.autonomy.ui_post_merge_hard_gate must be a boolean")
+
     autonomy = AutonomyPolicy(
         auto_merge=auto_merge_mode,  # type: ignore[arg-type]
         require_human_merge_paths=req_human_paths,
@@ -143,6 +171,13 @@ def validate_profile_dict(raw: dict[str, Any], *, source_path: Path | None = Non
         auto_revert_on_post_merge_failure=auto_revert_fail,
         quiet_auto_merge_notifications=quiet_auto_merge,
         report_language=str(aut_raw.get("report_language", "")).strip(),
+        ui_path_patterns=ui_path_patterns,
+        ui_stage_verify_cmd=raw_ui_stage_cmd.strip(),
+        ui_post_merge_cmd=raw_ui_post_cmd.strip(),
+        ui_verify_timeout_s=ui_verify_timeout_s,
+        ui_post_merge_delay_min=ui_post_merge_delay_min,
+        ui_post_merge_always=ui_post_merge_always,
+        ui_post_merge_hard_gate=ui_post_merge_hard_gate,
     )
 
     def _parse_context_paths(raw_list: Any, field_name: str) -> tuple[str, ...]:

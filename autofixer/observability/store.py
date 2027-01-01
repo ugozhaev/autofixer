@@ -1057,12 +1057,20 @@ class StateStore:
         return latest
 
     def get_delivery_events_for_runs(self, run_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
-        """Return chronological delivery/verification events (stage_verify, auto_merge, pr_merged, post_merge_check, auto_revert) per run."""
+        """Return chronological delivery/verification events (stage_verify, ui_stage_verify, auto_merge, pr_merged, post_merge_check, ui_post_merge, auto_revert) per run."""
         unique_ids = [rid for rid in dict.fromkeys(run_ids) if rid]
         if not unique_ids:
             return {}
         out: dict[str, list[dict[str, Any]]] = {}
-        stages = ("stage_verify", "auto_merge", "pr_merged", "post_merge_check", "auto_revert")
+        stages = (
+            "stage_verify",
+            "ui_stage_verify",
+            "auto_merge",
+            "pr_merged",
+            "post_merge_check",
+            "ui_post_merge",
+            "auto_revert",
+        )
         stage_ph = ",".join("?" for _ in stages)
         with self._lock:
             for i in range(0, len(unique_ids), 400):

@@ -37,7 +37,7 @@ from ..vcs.publish import (
     publish_multi_repo,
 )
 from ..vcs.workspace import MultiRepoWorkspace, open_multi_repo_workspace
-from .hooks import run_external_check_hook
+from .hooks import match_ui_files, run_external_check_hook
 from .reviewer import IndependentReviewer, MAX_REVIEWER_SESSION_TURNS
 from .stages import (
     MAX_WORKER_SESSION_TURNS,
@@ -823,6 +823,7 @@ class WorkflowEngine:
             set_global_llm: bool = False,
             bases_map: dict[str, str] | None = None,
             checkpoint_patch: PatchSet | None = None,
+            extra_details: dict[str, Any] | None = None,
         ) -> WorkflowOutcome:
             clean_reason = redact_text(reason)[:280]
             if checkpoint_patch is not None and conflict_plan is None:
@@ -845,22 +846,26 @@ class WorkflowEngine:
                 )
                 if err_kind == "auth_expired" and hasattr(self.store, "set_flag"):
                     self.store.set_flag("outage_alert:llm_auth", clean_reason)
-            defer_summary = (
-                f"Ожидает авторизацию ИИ-провайдера ({stage_name}): {clean_reason}"
-                if err_kind == "auth_expired"
-                else f"Ожидает восстановление сервиса ({stage_name}): {clean_reason}"
-            )
+            if err_kind == "auth_expired" and stage_name == "ui_stage_verify":
+                defer_summary = f"Ожидает обновление браузерной сессии ({stage_name}): {clean_reason}"
+            elif err_kind == "auth_expired":
+                defer_summary = f"Ожидает авторизацию ИИ-провайдера ({stage_name}): {clean_reason}"
+            else:
+                defer_summary = f"Ожидает восстановление сервиса ({stage_name}): {clean_reason}"
+            ev_details: dict[str, Any] = {
+                "kind": err_kind,
+                "reason": clean_reason,
+                "retry_after": task_bo.get("retry_after", ""),
+                "attempts": task_bo.get("attempts", 1),
+                **({"global_llm_backoff": global_bo.get("retry_after", "")} if global_bo else {}),
+            }
+            if extra_details:
+                ev_details.update(extra_details)
             self.journal.emit(
                 str(uuid4()),
                 stage_name,
                 "deferred",
-                {
-                    "kind": err_kind,
-                    "reason": clean_reason,
-                    "retry_after": task_bo.get("retry_after", ""),
-                    "attempts": task_bo.get("attempts", 1),
-                    **({"global_llm_backoff": global_bo.get("retry_after", "")} if global_bo else {}),
-                },
+                ev_details,
                 project_id=profile.id,
                 run_id=run_id,
                 task_key=task.key,
@@ -1665,6 +1670,122 @@ class WorkflowEngine:
                                     _sync_stage("fixing", f"stage-fix-{attempt}")
                                     continue
                                 break
+
+                        if profile.autonomy.ui_stage_verify_cmd and profile.autonomy.ui_path_patterns:
+                            ui_files = match_ui_files(patch.files_by_repo, profile.autonomy.ui_path_patterns)
+                            if ui_files:
+                                ui_screenshots_dir = self.store.db_path.parent / "ui-artifacts" / run_id
+                                ui_screenshots_dir.mkdir(parents=True, exist_ok=True)
+                                ui_payload = {
+                                    "project_id": profile.id,
+                                    "board_id": task.board_id,
+                                    "task_key": task.key,
+                                    "task_title": task.title,
+                                    "task_description": redact_text(task.description)[:4000],
+                                    "summary": redact_text(last_cause or review.summary)[:1000],
+                                    "run_id": run_id,
+                                    "attempt": attempt,
+                                    "bases": dict(ws.bases),
+                                    "files": {a: sorted(fs) for a, fs in sorted(patch.files_by_repo.items())},
+                                    "ui_files": ui_files,
+                                    "unified_diff": patch.unified_diff,
+                                    "screenshots_dir": str(ui_screenshots_dir),
+                                }
+                                ui_res = run_external_check_hook(
+                                    profile.autonomy.ui_stage_verify_cmd,
+                                    ui_payload,
+                                    timeout_s=profile.autonomy.ui_verify_timeout_s,
+                                    screenshots_dir=ui_screenshots_dir,
+                                )
+                                if not ui_res.screenshots:
+                                    try:
+                                        if ui_screenshots_dir.is_dir() and not any(ui_screenshots_dir.iterdir()):
+                                            ui_screenshots_dir.rmdir()
+                                    except OSError:
+                                        pass
+                                if not ui_res.ok and (ui_res.auth_expired or ui_res.infra_error):
+                                    if ui_res.auth_expired and hasattr(self.store, "set_flag"):
+                                        self.store.set_flag(
+                                            f"outage_alert:ui_auth:{profile.id}",
+                                            redact_text(ui_res.summary)[:240],
+                                        )
+                                    return _defer_for_infra(
+                                        stage_name="ui_stage_verify",
+                                        reason=ui_res.summary,
+                                        err_kind="auth_expired" if ui_res.auth_expired else "transient_infra",
+                                        attempt_num=attempt,
+                                        set_global_llm=False,
+                                        bases_map=ws.bases,
+                                        checkpoint_patch=patch,
+                                        extra_details={
+                                            "ok": False,
+                                            "auth_expired": ui_res.auth_expired,
+                                            "infra_error": ui_res.infra_error,
+                                            "summary": ui_res.summary,
+                                            "details": ui_res.details[:1000],
+                                        },
+                                    )
+                                if ui_res.ok and hasattr(self.store, "delete_flag"):
+                                    self.store.delete_flag(f"outage_alert:ui_auth:{profile.id}")
+                                ui_state = "info" if (ui_res.ok and ui_res.skipped) else ("confirmed" if ui_res.ok else "rejected")
+                                self.journal.emit(
+                                    str(uuid4()),
+                                    "ui_stage_verify",
+                                    ui_state,
+                                    {
+                                        "ok": ui_res.ok,
+                                        "skipped": ui_res.skipped,
+                                        "summary": ui_res.summary,
+                                        "details": ui_res.details[:1000],
+                                        "screenshots": list(ui_res.screenshots),
+                                        "ui_files": ui_files,
+                                        "returncode": ui_res.returncode,
+                                        "timed_out": ui_res.timed_out,
+                                        "infra_error": ui_res.infra_error,
+                                        "auth_expired": ui_res.auth_expired,
+                                    },
+                                    project_id=profile.id,
+                                    run_id=run_id,
+                                    task_key=task.key,
+                                    task_version=task.version,
+                                    attempt=attempt,
+                                )
+                                if not ui_res.ok:
+                                    last_patch = patch
+                                    ui_feedback = (
+                                        f"{ui_res.summary}\n{ui_res.details[:800]}"
+                                        if ui_res.details
+                                        else ui_res.summary
+                                    )
+                                    last_error = f"UI-проверка (стенд): {ui_res.summary}"
+                                    last_verify_summary = f"UI STAGING FAILED: {ui_res.summary}"
+                                    handoff_summary = build_handoff_summary(
+                                        task_key=task.key,
+                                        cause=last_cause,
+                                        edited_files=changed_qpaths,
+                                        verify_summary=last_verify_summary,
+                                        review_summary=last_review_summary,
+                                        review_findings=last_review_findings,
+                                        last_error=ui_feedback[:600],
+                                        previous_handoff=handoff_summary,
+                                    )
+                                    _save_task_ctx(bases=ws.bases)
+                                    history.append({
+                                        "attempt": attempt,
+                                        "stage": "ui_stage_verify",
+                                        "failure": ui_feedback,
+                                        "files_edited": changed_qpaths,
+                                    })
+                                    if attempt < max_attempts:
+                                        self.store.upsert_run(
+                                            run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                            task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                                            status="fixing", task_title=task.title, tokens_used=total_tokens, cost_usd=total_cost,
+                                            is_backlog=is_backlog,
+                                        )
+                                        _sync_stage("fixing", f"ui-stage-fix-{attempt}")
+                                        continue
+                                    break
 
                         try:
                             branch, commits, pr_urls, summary = self._publish_and_open_prs(

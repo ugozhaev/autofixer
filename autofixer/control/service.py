@@ -988,6 +988,11 @@ class ControlService:
                 expected_post_merge_windows=prof_obj.autonomy.post_merge_check_delays_min if prof_obj is not None else (),
                 stage_verify_enabled=bool(prof_obj.autonomy.stage_verify_cmd) if prof_obj is not None else False,
                 post_merge_enabled=bool(prof_obj.autonomy.post_merge_check_cmd) if prof_obj is not None else False,
+                ui_verify_enabled=(
+                    bool(prof_obj.autonomy.ui_stage_verify_cmd or prof_obj.autonomy.ui_post_merge_cmd)
+                    if prof_obj is not None
+                    else False
+                ),
                 auto_merge_mode=prof_obj.autonomy.auto_merge if prof_obj is not None else "off",
                 auto_merge_paused=cb_paused_projects.get(pid, False),
             )
@@ -1536,6 +1541,11 @@ class ControlService:
             expected_post_merge_windows=prof.autonomy.post_merge_check_delays_min if prof is not None else (),
             stage_verify_enabled=bool(prof.autonomy.stage_verify_cmd) if prof is not None else False,
             post_merge_enabled=bool(prof.autonomy.post_merge_check_cmd) if prof is not None else False,
+            ui_verify_enabled=(
+                bool(prof.autonomy.ui_stage_verify_cmd or prof.autonomy.ui_post_merge_cmd)
+                if prof is not None
+                else False
+            ),
             auto_merge_mode=prof.autonomy.auto_merge if prof is not None else "off",
             auto_merge_paused=bool(self.store.get_flag(f"auto_merge_paused:{project_id}")),
         )
@@ -2454,6 +2464,38 @@ class ControlService:
         if run is None:
             raise NotFoundError(f"run not found: {run_id}")
         return {"run_id": run_id, "branch": run["branch"], "repos": run["repos"], "diff": run.get("diff_text", "")}
+
+    def get_run_ui_artifact(self, auth: AuthContext, run_id: str, filename: str) -> tuple[bytes, str]:
+        self._require_scope(auth, "read")
+        rid = str(run_id or "").strip()
+        fname = str(filename or "").strip()
+        if not rid or "/" in rid or "\\" in rid or ".." in rid:
+            raise ValueError("invalid run_id")
+        if not fname or "/" in fname or "\\" in fname or ".." in fname:
+            raise ValueError("invalid filename")
+        ext = Path(fname).suffix.lower()
+        ctype_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }
+        ctype = ctype_map.get(ext)
+        if ctype is None:
+            raise ValueError("unsupported artifact extension")
+        ui_root = (self.store.db_path.parent / "ui-artifacts").resolve()
+        run_dir = (ui_root / rid).resolve()
+        if not run_dir.is_relative_to(ui_root) or not run_dir.is_dir():
+            raise NotFoundError(f"ui artifact not found: {rid}/{fname}")
+        target = run_dir / fname
+        if target.is_symlink():
+            raise ValueError("symlink artifacts are forbidden")
+        resolved = target.resolve()
+        if not resolved.is_relative_to(run_dir) or not resolved.is_file():
+            raise NotFoundError(f"ui artifact not found: {rid}/{fname}")
+        if resolved.stat().st_size > 5 * 1024 * 1024:
+            raise ValueError("artifact exceeds size limit")
+        return resolved.read_bytes(), ctype
 
     def list_approvals(self, auth: AuthContext, *, status: str | None = "pending") -> list[dict[str, Any]]:
         self._require_scope(auth, "read")

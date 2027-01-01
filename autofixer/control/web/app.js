@@ -743,15 +743,20 @@
         tips.push(`Прод +${c.window_min || "?"}м: ${cTag}${c.summary ? ` — ${c.summary}` : ""}`);
       }
     }
+    if (ds.ui_verify && ds.ui_verify.status && ds.ui_verify.status !== "none") {
+      const uiPhase = ds.ui_verify.phase === "staging" ? "стенд" : ds.ui_verify.phase === "prod" ? "прод" : "";
+      tips.push(`UI${uiPhase ? ` (${uiPhase})` : ""}: ${ds.ui_verify.summary || ds.ui_verify.status}`);
+    }
     return { label: String(ds.badge), cls, title: tips.join("\n") || String(ds.badge) };
   }
 
-  function renderDeliveryStrip(ds) {
+  function renderDeliveryStrip(ds, runId) {
     if (!ds) return null;
     const sv = ds.stage_verify || {};
     const pr = ds.pr || {};
     const mg = ds.merge || {};
     const pm = ds.post_merge || {};
+    const ui = ds.ui_verify || {};
 
     const stepClass = (state) => {
       if (state === "passed" || state === "done") return "delivery-step step-done";
@@ -847,6 +852,59 @@
       });
       notes.push(h("div", { class: "delivery-note" }, `Прод: ${winParts.join(" · ")}`));
     }
+    const uiHasStep = ui.status && ui.status !== "none";
+    const uiState =
+      ui.status === "passed"
+        ? "done"
+        : ui.status === "failed"
+          ? "problem"
+          : ui.status === "deferred" || ui.status === "auth_expired"
+            ? "attention"
+            : "muted";
+    const uiLabel =
+      ui.status === "passed"
+        ? "UI ✓"
+        : ui.status === "failed"
+          ? "UI ✗"
+          : ui.status === "auth_expired"
+            ? "UI 🔑"
+            : ui.status === "deferred"
+              ? "UI ⏳"
+              : "UI —";
+
+    if (uiHasStep && (ui.summary || (Array.isArray(ui.screenshots) && ui.screenshots.length))) {
+      const uiPhase = ui.phase === "staging" ? "стенд" : ui.phase === "prod" ? "прод" : "";
+      const shots = Array.isArray(ui.screenshots) ? ui.screenshots : [];
+      notes.push(
+        h(
+          "div",
+          { class: ui.status === "failed" ? "delivery-note delivery-note-problem" : "delivery-note" },
+          `UI${uiPhase ? ` (${uiPhase})` : ""}: ${ui.summary || ui.status}`,
+          ...(shots.length && runId
+            ? [
+                " · ",
+                ...shots.map((shot, idx) =>
+                  h(
+                    "span",
+                    {},
+                    idx > 0 ? ", " : "",
+                    h(
+                      "a",
+                      {
+                        href: `/api/v1/runs/${encodeURIComponent(runId)}/ui-artifacts/${encodeURIComponent(shot)}`,
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                      },
+                      `📷 ${shot}`
+                    )
+                  )
+                ),
+              ]
+            : [])
+        )
+      );
+    }
+
     const revUrls = ds.revert_pr_urls && typeof ds.revert_pr_urls === "object" ? Object.entries(ds.revert_pr_urls) : [];
     if (revUrls.length) {
       notes.push(
@@ -866,20 +924,24 @@
       );
     }
 
+    const stripChildren = [
+      h("span", { class: stepClass(svState), title: sv.summary || "" }, svLabel),
+      h("span", { class: "delivery-arrow" }, "→"),
+      h("span", { class: stepClass(prState) }, prLabel),
+      h("span", { class: "delivery-arrow" }, "→"),
+      h("span", { class: stepClass(mgState), title: mg.reason || "" }, mgLabel),
+      h("span", { class: "delivery-arrow" }, "→"),
+      h("span", { class: stepClass(pmState) }, pmLabel),
+    ];
+    if (uiHasStep) {
+      stripChildren.push(h("span", { class: "delivery-arrow" }, "→"));
+      stripChildren.push(h("span", { class: stepClass(uiState), title: ui.summary || "" }, uiLabel));
+    }
+
     return h(
       "div",
       { class: "delivery-box" },
-      h(
-        "div",
-        { class: "delivery-strip" },
-        h("span", { class: stepClass(svState), title: sv.summary || "" }, svLabel),
-        h("span", { class: "delivery-arrow" }, "→"),
-        h("span", { class: stepClass(prState) }, prLabel),
-        h("span", { class: "delivery-arrow" }, "→"),
-        h("span", { class: stepClass(mgState), title: mg.reason || "" }, mgLabel),
-        h("span", { class: "delivery-arrow" }, "→"),
-        h("span", { class: stepClass(pmState) }, pmLabel)
-      ),
+      h("div", { class: "delivery-strip" }, ...stripChildren),
       ...notes
     );
   }
@@ -1183,7 +1245,7 @@
         ),
         task.task_title ? h("div", { class: "detail-title" }, task.task_title) : null,
         task.status_reason ? h("div", { class: "status-reason-line" }, `Причина: ${task.status_reason}`) : null,
-        renderDeliveryStrip(task.delivery_status),
+        renderDeliveryStrip(task.delivery_status, task.latest_run_id),
         blockers.length
           ? h(
               "div",

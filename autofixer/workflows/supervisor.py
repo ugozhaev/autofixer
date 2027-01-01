@@ -37,7 +37,7 @@ from ..vcs.merge import (
 )
 from ..vcs.publish import check_merge_conflicts, recover_interrupted_publications
 from ..vcs.workspace import git_run
-from .hooks import run_external_check_hook
+from .hooks import match_ui_files, run_external_check_hook
 from .stages import cleanup_task_workspace_dir
 
 DONE_STATUSES = frozenset({"done", "closed", "resolved", "готово", "закрыта", "закрыт", "выполнено"})
@@ -176,6 +176,7 @@ class SupervisorEngine:
         profiles: list[ProjectProfile],
         trackers_by_board: dict[str, TrackerAdapter],
         notify_fn: Callable[[str], None] | None = None,
+        notify_photo_fn: Callable[[Path, str], None] | None = None,
         notify_approval_fn: Callable[[str, str], None] | None = None,
         notify_merge_fn: Callable[[str, str], None] | None = None,
         is_run_active_fn: Callable[[dict[str, Any]], bool] | None = None,
@@ -195,6 +196,7 @@ class SupervisorEngine:
         self.profiles = {p.id: p for p in profiles}
         self.trackers_by_board = trackers_by_board
         self.notify_fn = notify_fn
+        self.notify_photo_fn = notify_photo_fn
         self.notify_approval_fn = notify_approval_fn
         self.notify_merge_fn = notify_merge_fn
         self.is_run_active_fn = is_run_active_fn
@@ -317,6 +319,7 @@ class SupervisorEngine:
         removed_tasks = 0
         removed_tmps = 0
         pruned_repos = 0
+        removed_ui_artifacts = 0
 
         if hasattr(self.store, "list_task_contexts"):
             cutoff_ts = now.timestamp() - 14 * 86400
@@ -405,10 +408,31 @@ class SupervisorEngine:
                     except (OSError, subprocess.SubprocessError):
                         pass
 
+        # Prune expired UI verification screenshot directories.
+        ui_root = (self.state_dir if self.state_dir is not None else self.store.db_path.parent) / "ui-artifacts"
+        if ui_root.is_dir():
+            ui_ttl_s = float(2 * 86400 if aggressive_disk else 14 * 86400)
+            now_epoch = now.timestamp()
+            try:
+                ui_entries = list(ui_root.iterdir())
+            except OSError:
+                ui_entries = []
+            for entry in ui_entries:
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                try:
+                    age = now_epoch - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if age >= ui_ttl_s:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed_ui_artifacts += 1
+
         return {
             "removed_tasks": removed_tasks,
             "removed_tmps": removed_tmps,
             "pruned_repos": pruned_repos,
+            "removed_ui_artifacts": removed_ui_artifacts,
         }
 
     def _recover_crashed_board_card(
@@ -495,6 +519,7 @@ class SupervisorEngine:
             "merged_prs": [],
             "pr_conflicts": [],
             "post_merge_checks": [],
+            "ui_post_merge_checks": [],
             "pending_reverts": [],
             "runtime_deploy": [],
             "notifications": [],
@@ -538,6 +563,28 @@ class SupervisorEngine:
                 report["notifications"].append({"type": "llm_auth", "detail": redact_text(llm_auth_err)[:220]})
         elif apply and hasattr(self.store, "delete_flag"):
             self.store.delete_flag("supervisor:notified:llm_auth")
+
+        # Deduplicated operator alerts if browser UI verification auth expired on any project.
+        if hasattr(self.store, "list_flags_with_prefix"):
+            active_ui_auth: set[str] = set()
+            for flag_key, err_val in self.store.list_flags_with_prefix("outage_alert:ui_auth:"):
+                pid_auth = flag_key[len("outage_alert:ui_auth:") :].strip()
+                if not pid_auth:
+                    continue
+                active_ui_auth.add(pid_auth)
+                clean_err = redact_text(err_val)[:220]
+                if self._notify_once(
+                    f"supervisor:notified:ui_auth:{pid_auth}",
+                    f"[Autofixer · UI авторизация] {pid_auth}\n"
+                    f"Браузерная сессия для UI-проверки истекла ({clean_err}).\n"
+                    "Обновите куку/сессию; авто-мердж не остановлен, откат не создавался.",
+                    apply=apply,
+                ):
+                    report["notifications"].append({"type": "ui_auth", "project_id": pid_auth, "detail": clean_err})
+            if apply and hasattr(self.store, "delete_flag"):
+                for pid_known in self.profiles:
+                    if pid_known not in active_ui_auth:
+                        self.store.delete_flag(f"supervisor:notified:ui_auth:{pid_known}")
 
         # 0a2. Recover interrupted two-phase multi-repo publications before normal sweep work.
         if apply and self.state_dir is not None:
@@ -1500,6 +1547,347 @@ class SupervisorEngine:
                     report["pending_reverts"].append(
                         {"run_id": p_rid, "project_id": p_pid, "task_key": p_tk, "ok": False, "errors": rev_errs}
                     )
+
+        # 3d. Post-merge production browser UI verification (path-gated, soft-mode default, auth-aware).
+        for run in self.store.list_runs(limit=40):
+            if run.get("status") != "merged":
+                continue
+            pid = str(run.get("project_id") or "")
+            prof = self.profiles.get(pid)
+            if prof is None or not prof.autonomy.ui_post_merge_cmd or not prof.autonomy.ui_path_patterns:
+                continue
+            merged_dt = _parse_iso(str(run.get("updated_at") or ""))
+            if merged_dt is None:
+                continue
+            elapsed_min = (now - merged_dt).total_seconds() / 60.0
+            if elapsed_min > 7 * 24 * 60 or elapsed_min < prof.autonomy.ui_post_merge_delay_min:
+                continue
+            rid = str(run["run_id"])
+            tk = str(run.get("task_key") or "")
+            diff_files = sorted(
+                {
+                    ln[6:].strip()
+                    for ln in str(run.get("diff_text") or "").splitlines()
+                    if ln.startswith("+++ b/") and ln[6:].strip() != "/dev/null"
+                }
+            )
+            ui_files = (
+                match_ui_files(diff_files, prof.autonomy.ui_path_patterns)
+                if diff_files
+                else match_ui_files(_patch_from_run(prof, run).files_by_repo, prof.autonomy.ui_path_patterns)
+            )
+            if not ui_files:
+                continue
+            ui_check_flag = f"supervisor:ui_post_merge:{rid}"
+            if self.store.get_flag(ui_check_flag) is not None:
+                continue
+            if not prof.autonomy.ui_post_merge_always:
+                run_evs = self.store.list_events(run_id=rid, limit=50)
+                covered = any(
+                    ev.get("stage") == "ui_stage_verify"
+                    and ev.get("state") == "confirmed"
+                    and not bool((ev.get("details") or {}).get("skipped"))
+                    for ev in run_evs
+                )
+                if covered:
+                    if apply:
+                        self.store.set_flag(ui_check_flag, "covered_by_staging")
+                    continue
+            ui_backoff_key = f"ui_post_merge_backoff:{rid}"
+            if is_backoff_active(self.store, ui_backoff_key, now=now):
+                continue
+            if not apply:
+                report["ui_post_merge_checks"].append(
+                    {"project_id": pid, "task_key": tk, "run_id": rid, "ui_files": ui_files, "status": "due"}
+                )
+                continue
+
+            ui_artifacts_base = self.state_dir if self.state_dir is not None else self.store.db_path.parent
+            screenshots_dir = ui_artifacts_base / "ui-artifacts" / rid
+            screenshots_dir.mkdir(parents=True, exist_ok=True)
+            bid = str(run.get("board_id") or prof.tracker.board_id)
+            it_row = (
+                self.store.get_internal_task(bid, tk)
+                if (bid and tk and hasattr(self.store, "get_internal_task"))
+                else None
+            )
+            ui_payload = {
+                "project_id": pid,
+                "board_id": bid,
+                "task_key": tk,
+                "task_title": str(run.get("task_title") or (it_row.get("title") if it_row else "") or ""),
+                "task_description": redact_text(str((it_row.get("description") if it_row else "") or ""))[:4000],
+                "summary": redact_text(str(run.get("summary") or ""))[:1000],
+                "run_id": rid,
+                "branch": str(run.get("branch") or ""),
+                "commits": run.get("repos") or {},
+                "pr_urls": run.get("pr_urls") or {},
+                "files": diff_files,
+                "ui_files": ui_files,
+                "merged_at": str(run.get("updated_at") or ""),
+                "screenshots_dir": str(screenshots_dir),
+            }
+            hook_res = run_external_check_hook(
+                prof.autonomy.ui_post_merge_cmd,
+                ui_payload,
+                timeout_s=prof.autonomy.ui_verify_timeout_s,
+                screenshots_dir=screenshots_dir,
+            )
+            if not hook_res.screenshots:
+                try:
+                    if screenshots_dir.is_dir() and not any(screenshots_dir.iterdir()):
+                        screenshots_dir.rmdir()
+                except OSError:
+                    pass
+
+            if not hook_res.ok and (hook_res.auth_expired or hook_res.infra_error):
+                if hook_res.auth_expired:
+                    self.store.set_flag(f"outage_alert:ui_auth:{pid}", redact_text(hook_res.summary)[:240])
+                    self._notify_once(
+                        f"supervisor:notified:ui_auth:{pid}",
+                        f"[Autofixer · UI авторизация] {pid}\n"
+                        f"Браузерная сессия для UI-проверки истекла ({hook_res.summary}).\n"
+                        "Обновите куку/сессию; авто-мердж не остановлен, откат не создавался.",
+                        apply=True,
+                    )
+                if elapsed_min > prof.autonomy.ui_post_merge_delay_min + 24 * 60:
+                    self.store.set_flag(ui_check_flag, "skipped_outage")
+                    clear_backoff_flag(self.store, ui_backoff_key)
+                    self.journal.emit(
+                        str(uuid4()),
+                        "ui_post_merge",
+                        "deferred",
+                        {
+                            "ok": False,
+                            "infra_error": True,
+                            "auth_expired": hook_res.auth_expired,
+                            "skipped_outage": True,
+                            "summary": hook_res.summary,
+                            "details": hook_res.details[:1000],
+                            "timed_out": hook_res.timed_out,
+                        },
+                        project_id=pid,
+                        run_id=rid,
+                        task_key=tk,
+                        task_version=int(run.get("task_version") or 1),
+                    )
+                    report["ui_post_merge_checks"].append(
+                        {
+                            "project_id": pid,
+                            "task_key": tk,
+                            "run_id": rid,
+                            "ok": False,
+                            "infra_error": True,
+                            "auth_expired": hook_res.auth_expired,
+                            "status": "skipped_outage",
+                            "summary": hook_res.summary,
+                        }
+                    )
+                else:
+                    record_backoff_failure(
+                        self.store,
+                        ui_backoff_key,
+                        reason=hook_res.summary,
+                        kind=("auth_expired" if hook_res.auth_expired else "transient_infra"),
+                        now=now,
+                    )
+                    self.journal.emit(
+                        str(uuid4()),
+                        "ui_post_merge",
+                        "deferred",
+                        {
+                            "ok": False,
+                            "infra_error": True,
+                            "auth_expired": hook_res.auth_expired,
+                            "summary": hook_res.summary,
+                            "details": hook_res.details[:1000],
+                            "timed_out": hook_res.timed_out,
+                        },
+                        project_id=pid,
+                        run_id=rid,
+                        task_key=tk,
+                        task_version=int(run.get("task_version") or 1),
+                    )
+                    report["ui_post_merge_checks"].append(
+                        {
+                            "project_id": pid,
+                            "task_key": tk,
+                            "run_id": rid,
+                            "ok": False,
+                            "infra_error": True,
+                            "auth_expired": hook_res.auth_expired,
+                            "status": "deferred",
+                            "summary": hook_res.summary,
+                        }
+                    )
+                continue
+
+            clear_backoff_flag(self.store, ui_backoff_key)
+            if hook_res.ok:
+                self.store.delete_flag(f"outage_alert:ui_auth:{pid}")
+                self.store.delete_flag(f"supervisor:notified:ui_auth:{pid}")
+                self.store.set_flag(ui_check_flag, "skipped" if hook_res.skipped else "ok")
+                self.journal.emit(
+                    str(uuid4()),
+                    "ui_post_merge",
+                    "info" if hook_res.skipped else "confirmed",
+                    {
+                        "ok": True,
+                        "skipped": hook_res.skipped,
+                        "summary": hook_res.summary,
+                        "details": hook_res.details[:1000],
+                        "screenshots": list(hook_res.screenshots),
+                        "ui_files": ui_files,
+                    },
+                    project_id=pid,
+                    run_id=rid,
+                    task_key=tk,
+                    task_version=int(run.get("task_version") or 1),
+                )
+                report["ui_post_merge_checks"].append(
+                    {
+                        "project_id": pid,
+                        "task_key": tk,
+                        "run_id": rid,
+                        "ok": True,
+                        "skipped": hook_res.skipped,
+                        "summary": hook_res.summary,
+                        "screenshots": list(hook_res.screenshots),
+                    }
+                )
+                continue
+
+            # Genuine UI regression on production
+            self.store.set_flag(ui_check_flag, "fail")
+            revert_info_ui: dict[str, Any] = {}
+            if prof.autonomy.ui_post_merge_hard_gate:
+                self.store.set_flag(f"auto_merge_paused:{pid}", f"{tk}: UI: {hook_res.summary}"[:240])
+                if prof.autonomy.auto_revert_on_post_merge_failure:
+                    try:
+                        revert_info_ui = create_revert_pr_chain(
+                            prof,
+                            run=run,
+                            reason=f"UI: {hook_res.summary}",
+                            hosting_factory=self.hosting_factory,
+                        )
+                    except Exception as exc:
+                        revert_info_ui = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
+                    if not revert_info_ui.get("ok"):
+                        rev_errs = [str(e) for e in (revert_info_ui.get("errors") or [])]
+                        if not rev_errs or any(classify_error(text=e) == "transient_infra" for e in rev_errs):
+                            self.store.set_flag(
+                                f"pending_revert:{rid}",
+                                json.dumps(
+                                    {
+                                        "run_id": rid,
+                                        "project_id": pid,
+                                        "task_key": tk,
+                                        "reason": f"UI: {hook_res.summary}"[:400],
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            )
+                            record_backoff_failure(
+                                self.store,
+                                f"delivery_backoff:revert:{rid}",
+                                reason="; ".join(rev_errs) or "revert failed",
+                                kind="transient_infra",
+                                now=now,
+                            )
+
+            ui_requeue_flag = f"supervisor:ui_post_merge_requeue:{pid}:{tk}"
+            ui_feedback = (
+                f"Пост-мердж UI-проверка прода выявила ошибку интерфейса: {hook_res.summary}"
+                + (f"\nДетали: {hook_res.details[:600]}" if hook_res.details else "")
+            )
+            if hasattr(self.store, "upsert_task_context"):
+                try:
+                    prev_ctx = self.store.get_task_context(pid, tk) or {}
+                    prev_handoff = str(prev_ctx.get("handoff_summary") or "").strip()
+                    combined_handoff = (f"{prev_handoff}\n\n{ui_feedback}" if prev_handoff else ui_feedback)[:3000]
+                    self.store.upsert_task_context(pid, tk, handoff_summary=combined_handoff)
+                except Exception:
+                    pass
+            if self.store.get_flag(ui_requeue_flag) is None:
+                self.store.set_flag(ui_requeue_flag, "1")
+                ui_rework_action = "requeued"
+                if hasattr(self.store, "set_internal_task_stage"):
+                    self.store.set_internal_task_stage(bid, tk, "ready", project_id=pid)
+            else:
+                ui_rework_action = "escalated"
+                if hasattr(self.store, "set_internal_task_stage"):
+                    self.store.set_internal_task_stage(bid, tk, "needs_attention", project_id=pid)
+
+            type_suffix, problem_line = self._task_notification_context(run)
+            rev_prs_ui = revert_info_ui.get("pr_urls") if isinstance(revert_info_ui.get("pr_urls"), dict) else {}
+            rev_block_ui = (
+                "\nRevert PR:\n" + "\n".join(f"- {a}: {u}" for a, u in sorted(rev_prs_ui.items()))
+                if rev_prs_ui
+                else ""
+            )
+            gate_note_ui = (
+                f"Авто-мердж проекта «{pid}» поставлен на паузу."
+                if prof.autonomy.ui_post_merge_hard_gate
+                else "Мягкий режим: авто-мердж не остановлен, откат не создавался."
+            )
+            rework_note_ui = (
+                "\nЗадача возвращена в очередь на доработку с текстом ошибки."
+                if ui_rework_action == "requeued"
+                else "\nЗадача переведена в «Требует внимания» (лимит автоповторов исчерпан)."
+            )
+            alert_flag_ui = f"supervisor:ui_post_merge_alert:{rid}"
+            caption_ui = redact_text(
+                f"[Autofixer · UI ошибка в проде] {pid} · {tk}{type_suffix}\n"
+                f"{problem_line}"
+                f"UI-проверка провалена: {hook_res.summary}\n"
+                f"{gate_note_ui}{rework_note_ui}{rev_block_ui}"
+            )
+            if self.store.get_flag(alert_flag_ui) is None:
+                sent_photo = False
+                if hook_res.screenshots and self.notify_photo_fn is not None:
+                    first_shot = screenshots_dir / hook_res.screenshots[0]
+                    if first_shot.is_file() and not first_shot.is_symlink():
+                        try:
+                            self.notify_photo_fn(first_shot, caption_ui)
+                            sent_photo = True
+                        except Exception:
+                            sent_photo = False
+                if not sent_photo and self.notify_fn is not None:
+                    self.notify_fn(caption_ui)
+                self.store.set_flag(alert_flag_ui, "1")
+
+            self.journal.emit(
+                str(uuid4()),
+                "ui_post_merge",
+                "rejected",
+                {
+                    "ok": False,
+                    "summary": hook_res.summary,
+                    "details": hook_res.details[:1000],
+                    "screenshots": list(hook_res.screenshots),
+                    "ui_files": ui_files,
+                    "hard_gate": prof.autonomy.ui_post_merge_hard_gate,
+                    "rework_action": ui_rework_action,
+                    **({"revert": revert_info_ui} if revert_info_ui else {}),
+                },
+                project_id=pid,
+                run_id=rid,
+                task_key=tk,
+                task_version=int(run.get("task_version") or 1),
+            )
+            report["ui_post_merge_checks"].append(
+                {
+                    "project_id": pid,
+                    "task_key": tk,
+                    "run_id": rid,
+                    "ok": False,
+                    "summary": hook_res.summary,
+                    "screenshots": list(hook_res.screenshots),
+                    "hard_gate": prof.autonomy.ui_post_merge_hard_gate,
+                    "rework_action": ui_rework_action,
+                    **({"revert": revert_info_ui} if revert_info_ui else {}),
+                }
+            )
 
         # 4. Cleanup persistent ticket workspaces, expired /tmp orphans, and stale Git worktrees.
         if apply:

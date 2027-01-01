@@ -9,6 +9,11 @@ from typing import Any
 
 from ..core.resilience import classify_error
 from ..core.security import redact_text
+from ..vcs.workspace import path_matches_any
+
+_ALLOWED_SCREENSHOT_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_MAX_SCREENSHOTS = 5
+_MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -19,6 +24,88 @@ class ExternalHookResult:
     returncode: int = 0
     timed_out: bool = False
     infra_error: bool = False
+    auth_expired: bool = False
+    skipped: bool = False
+    screenshots: tuple[str, ...] = ()
+
+
+def match_ui_files(
+    files: dict[str, Any] | list[str] | tuple[str, ...],
+    patterns: tuple[str, ...],
+) -> list[str]:
+    """Return sorted list of repo-qualified or relative touched files matching `patterns`."""
+    if not patterns:
+        return []
+    matched: list[str] = []
+    seen: set[str] = set()
+    if isinstance(files, dict):
+        for alias, rels in sorted(files.items()):
+            items = rels.keys() if isinstance(rels, dict) else (rels if isinstance(rels, (list, tuple, set)) else ())
+            for rel in sorted(str(x) for x in items):
+                qpath = f"{alias}/{rel}"
+                if qpath in seen:
+                    continue
+                if path_matches_any(rel, patterns) or path_matches_any(qpath, patterns):
+                    seen.add(qpath)
+                    matched.append(qpath)
+    else:
+        for raw in sorted(str(x) for x in files):
+            clean = raw.strip().lstrip("/")
+            if not clean or clean in seen:
+                continue
+            parts = clean.split("/", 1)
+            rel_part = parts[1] if len(parts) == 2 else clean
+            if path_matches_any(clean, patterns) or path_matches_any(rel_part, patterns):
+                seen.add(clean)
+                matched.append(clean)
+    return matched
+
+
+def validate_hook_screenshots(
+    raw_paths: Any,
+    screenshots_dir: Path | None,
+) -> tuple[str, ...]:
+    """Keep only verified regular image files strictly inside `screenshots_dir` (no symlinks/traversal)."""
+    if screenshots_dir is None or not isinstance(raw_paths, list):
+        return ()
+    try:
+        root = screenshots_dir.resolve()
+    except OSError:
+        return ()
+    if not root.is_dir():
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_paths:
+        if len(out) >= _MAX_SCREENSHOTS:
+            break
+        if not isinstance(item, str):
+            continue
+        raw = item.strip()
+        if not raw or raw.startswith("/") or "\\" in raw or ".." in Path(raw).parts:
+            continue
+        cand = root / raw
+        try:
+            if cand.is_symlink():
+                continue
+            resolved = cand.resolve()
+            rel = resolved.relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        if resolved.suffix.lower() not in _ALLOWED_SCREENSHOT_EXTS:
+            continue
+        if not resolved.is_file():
+            continue
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            continue
+        if size <= 0 or size > _MAX_SCREENSHOT_BYTES:
+            continue
+        if rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return tuple(out)
 
 
 def _parse_json_verdict(stdout: str) -> dict[str, Any] | None:
@@ -51,6 +138,7 @@ def run_external_check_hook(
     *,
     timeout_s: int = 300,
     cwd: Path | None = None,
+    screenshots_dir: Path | None = None,
 ) -> ExternalHookResult:
     """Execute an external operator check command passing JSON on stdin and parsing a JSON verdict."""
     command = (cmd or "").strip()
@@ -94,8 +182,12 @@ def run_external_check_hook(
         if not raw_sum:
             raw_sum = "external check passed" if ok else f"external check failed (rc={proc.returncode})"
         explicit_infra = bool(verdict.get("infra_error"))
+        auth_exp = (not ok) and bool(verdict.get("auth_expired"))
+        skipped_flag = ok and bool(verdict.get("skipped"))
+        shots = validate_hook_screenshots(verdict.get("screenshots"), screenshots_dir)
         infra = (not ok) and (
             explicit_infra
+            or auth_exp
             or classify_error(
                 text=f"{raw_sum}\n{raw_det}",
                 returncode=int(proc.returncode),
@@ -109,6 +201,9 @@ def run_external_check_hook(
             details=redact_text(raw_det)[:2000],
             returncode=int(proc.returncode),
             infra_error=infra,
+            auth_expired=auth_exp,
+            skipped=skipped_flag,
+            screenshots=shots,
         )
 
     combined = ((proc.stdout or "").strip() + "\n" + (proc.stderr or "").strip()).strip()

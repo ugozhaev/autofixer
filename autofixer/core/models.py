@@ -37,6 +37,13 @@ class AutonomyPolicy:
     auto_revert_on_post_merge_failure: bool = True
     quiet_auto_merge_notifications: bool = False
     report_language: str = ""
+    ui_path_patterns: tuple[str, ...] = ()
+    ui_stage_verify_cmd: str = ""
+    ui_post_merge_cmd: str = ""
+    ui_verify_timeout_s: int = 180
+    ui_post_merge_delay_min: int = 10
+    ui_post_merge_always: bool = False
+    ui_post_merge_hard_gate: bool = False
 
 
 @dataclass(frozen=True)

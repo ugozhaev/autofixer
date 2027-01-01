@@ -2865,6 +2865,162 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(feed["VIS-Q"]["status_reason"], "Карантин публикации (нужен сброс)")
             store.close()
 
+    def test_ui_verify_delivery_status_artifact_endpoint_and_telegram_send_photo(self):
+        import urllib.error
+        import urllib.request
+        from autofixer.control.http import ControlHttpServer
+        from autofixer.control.service import AuthContext
+        from autofixer.core.models import AutonomyPolicy, ProjectProfile, RepoConfig, TrackerConfig
+        from autofixer.messengers.base import MessengerGateway
+        from autofixer.messengers.telegram import TelegramBotAdapter
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "web"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            prof = ProjectProfile(
+                id="p-ui",
+                tracker=TrackerConfig(board_id="b-ui", type="memory"),
+                repos={"web": RepoConfig(alias="web", path=repo, base="main")},
+                autonomy=AutonomyPolicy(
+                    auto_merge="safe",
+                    post_merge_check_cmd="true",
+                    post_merge_check_delays_min=(5,),
+                    ui_path_patterns=("views/**",),
+                    ui_stage_verify_cmd="true",
+                    ui_post_merge_cmd="true",
+                ),
+            )
+            service = ControlService(store=store, journal=journal, budgets=budgets, profiles=[prof])
+            read_auth = AuthContext(actor="op", scope="read")
+
+            # (a) delivery_status.ui_verify across all states + count_post_merge_checks untouched
+            cases = [
+                ("r-pass", "UI-1", "ui_post_merge", "confirmed", {"ok": True, "summary": "UI ok", "screenshots": ["ok.png"]}, "passed", "prod", "UI ✓"),
+                ("r-fail", "UI-2", "ui_post_merge", "rejected", {"ok": False, "summary": "JS error", "screenshots": ["err.png"]}, "failed", "prod", "UI ✗"),
+                ("r-auth", "UI-3", "ui_post_merge", "deferred", {"ok": False, "auth_expired": True, "summary": "cookie expired"}, "auth_expired", "prod", "UI 🔑"),
+                ("r-def", "UI-4", "ui_post_merge", "deferred", {"ok": False, "infra_error": True, "summary": "timeout"}, "deferred", "prod", "UI ⏳"),
+                ("r-skip", "UI-5", "ui_stage_verify", "info", {"ok": True, "skipped": True, "summary": "staging diverged"}, "skipped", "staging", ""),
+            ]
+            for rid, tk, stg, ev_st, det, _exp_status, _exp_phase, _exp_badge_sub in cases:
+                store.upsert_run(
+                    run_id=rid, project_id="p-ui", board_id="b-ui", task_key=tk,
+                    task_version=1, work_type="bug", status="merged",
+                    branch=f"repair/{tk.lower()}-v1", pr_urls={"web": f"https://example.org/pr/{tk}"},
+                )
+                journal.emit(
+                    str(uuid4()), "post_merge_check", "confirmed",
+                    {"window_min": 5, "ok": True, "summary": "0 errors"},
+                    project_id="p-ui", run_id=rid, task_key=tk, task_version=1,
+                )
+                journal.emit(
+                    str(uuid4()), stg, ev_st, det,
+                    project_id="p-ui", run_id=rid, task_key=tk, task_version=1,
+                )
+
+            self.assertEqual(store.count_post_merge_checks(project_id="p-ui"), {"passed": 5, "failed": 0, "total": 5})
+            feed = {t["task_key"]: t for t in service.list_tasks(read_auth, limit=20)["tasks"]}
+            for _rid, tk, _stg, _ev_st, _det, exp_status, exp_phase, exp_badge_sub in cases:
+                ds = feed[tk]["delivery_status"]
+                self.assertIn("ui_verify", ds)
+                self.assertEqual(ds["ui_verify"]["status"], exp_status)
+                self.assertEqual(ds["ui_verify"]["phase"], exp_phase)
+                if exp_badge_sub:
+                    self.assertIn(exp_badge_sub, ds["badge"])
+                det_ds = service.get_task_detail(read_auth, "p-ui", tk)["task"]["delivery_status"]
+                self.assertEqual(det_ds["ui_verify"]["status"], exp_status)
+
+            # (b) GET /api/v1/runs/{run_id}/ui-artifacts/{filename} containment & auth
+            art_dir = root / "ui-artifacts" / "r-fail"
+            art_dir.mkdir(parents=True)
+            png_bytes = b"\x89PNG\r\n\x1a\nfake-png-data"
+            (art_dir / "err.png").write_bytes(png_bytes)
+            (art_dir / "notes.txt").write_text("not an image", encoding="utf-8")
+            outside = root / "secret.png"
+            outside.write_bytes(b"\x89PNG\r\n\x1a\nsecret")
+            (art_dir / "link.png").symlink_to(outside)
+
+            srv = ControlHttpServer(
+                service,
+                host="127.0.0.1",
+                port=0,
+                tokens={"read-tok": "read", "ctrl-tok": "control"},
+            )
+            _, port = srv.start_background()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Valid read-scoped image request
+                req_ok = urllib.request.Request(
+                    f"{base}/api/v1/runs/r-fail/ui-artifacts/err.png",
+                    headers={"Authorization": "Bearer read-tok"},
+                )
+                with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                    self.assertEqual(resp.read(), png_bytes)
+
+                # Unauthenticated -> 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                    urllib.request.urlopen(f"{base}/api/v1/runs/r-fail/ui-artifacts/err.png", timeout=5)
+                self.assertEqual(ctx_unauth.exception.code, 401)
+
+                # Non-image, symlink, traversal, missing -> 400/404
+                for bad_name in ("notes.txt", "link.png", "..%2F..%2Fsecret.png", "missing.png"):
+                    req_bad = urllib.request.Request(
+                        f"{base}/api/v1/runs/r-fail/ui-artifacts/{bad_name}",
+                        headers={"Authorization": "Bearer read-tok"},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                        urllib.request.urlopen(req_bad, timeout=5)
+                    self.assertIn(ctx_bad.exception.code, (400, 404))
+            finally:
+                srv.stop()
+
+            # (c) TelegramBotAdapter.send_photo multipart build + fallback to send_message
+            gw = MessengerGateway(service, allowed_user_ids={"123"})
+            sent_multipart: list[tuple[str, bytes, str]] = []
+            sent_json: list[tuple[str, dict]] = []
+
+            def _fake_http(method: str, payload: dict):
+                sent_json.append((method, payload))
+                return {"ok": True, "result": {"message_id": 1}}
+
+            tg = TelegramBotAdapter(gw, http_call=_fake_http)
+            photo_path = art_dir / "err.png"
+            # Mock raw multipart sender to verify exact payload structure
+            orig_send_mp = getattr(tg, "_call_api_multipart", None)
+            self.assertIsNotNone(orig_send_mp)
+
+            def _cap_mp(method: str, body: bytes, content_type: str, *, timeout: int = 35):
+                sent_multipart.append((method, body, content_type))
+                return {"ok": True, "result": {"message_id": 2}}
+
+            tg._call_api_multipart = _cap_mp  # type: ignore[method-assign]
+            res_ok = tg.send_photo("123", photo_path, "UI failed on /tools")
+            self.assertTrue(res_ok.get("ok"))
+            self.assertEqual(len(sent_multipart), 1)
+            self.assertEqual(sent_multipart[0][0], "sendPhoto")
+            self.assertIn("multipart/form-data; boundary=", sent_multipart[0][2])
+            self.assertIn(b'name="chat_id"', sent_multipart[0][1])
+            self.assertIn(b'name="caption"', sent_multipart[0][1])
+            self.assertIn(b'filename="err.png"', sent_multipart[0][1])
+            self.assertIn(png_bytes, sent_multipart[0][1])
+
+            # Fallback to send_message when multipart upload fails
+            def _fail_mp(method: str, body: bytes, content_type: str, *, timeout: int = 35):
+                raise OSError("network reset")
+
+            tg._call_api_multipart = _fail_mp  # type: ignore[method-assign]
+            res_fb = tg.send_photo("123", photo_path, "Fallback caption")
+            self.assertTrue(res_fb.get("ok"))
+            self.assertEqual(len(sent_json), 1)
+            self.assertEqual(sent_json[0][0], "sendMessage")
+            self.assertEqual(sent_json[0][1]["text"], "Fallback caption")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

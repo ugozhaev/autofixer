@@ -415,6 +415,7 @@ def build_delivery_status(
     expected_post_merge_windows: tuple[int, ...] = (),
     stage_verify_enabled: bool = False,
     post_merge_enabled: bool = False,
+    ui_verify_enabled: bool = False,
     auto_merge_mode: str = "off",
     auto_merge_paused: bool = False,
 ) -> dict[str, Any] | None:
@@ -444,6 +445,11 @@ def build_delivery_status(
     post_checks_by_win: dict[int, dict[str, Any]] = {}
     post_checks_unkeyed: list[dict[str, Any]] = []
     revert_pr_urls: dict[str, str] = {}
+    ui_status = "none"
+    ui_phase = ""
+    ui_summary = ""
+    ui_screenshots: list[str] = []
+    ui_at = ""
 
     for ev in events:
         st = str(ev.get("stage") or "")
@@ -499,6 +505,27 @@ def build_delivery_status(
                 raw_nested_urls = nested_rev.get("pr_urls")
                 if isinstance(raw_nested_urls, dict):
                     for alias, url in raw_nested_urls.items():
+                        if url:
+                            revert_pr_urls[str(alias)] = str(url)
+        elif st in ("ui_stage_verify", "ui_post_merge"):
+            ui_phase = "staging" if st == "ui_stage_verify" else "prod"
+            ui_at = at
+            ui_summary = str(det.get("summary") or "")[:240]
+            raw_shots = det.get("screenshots")
+            if isinstance(raw_shots, list):
+                ui_screenshots = [str(s).strip() for s in raw_shots if str(s).strip()][:5]
+            if state == "deferred":
+                ui_status = "auth_expired" if bool(det.get("auth_expired")) else "deferred"
+            elif state == "info" or (bool(det.get("skipped")) and bool(det.get("ok", True))):
+                ui_status = "skipped"
+            else:
+                ok_ui = bool(det.get("ok")) if "ok" in det else (state == "confirmed")
+                ui_status = "passed" if ok_ui else "failed"
+            nested_rev_ui = det.get("revert")
+            if isinstance(nested_rev_ui, dict):
+                raw_nested_ui_urls = nested_rev_ui.get("pr_urls")
+                if isinstance(raw_nested_ui_urls, dict):
+                    for alias, url in raw_nested_ui_urls.items():
                         if url:
                             revert_pr_urls[str(alias)] = str(url)
         elif st == "auto_revert":
@@ -566,9 +593,19 @@ def build_delivery_status(
     if revert_pr_urls or pm_status == "failed":
         badge = "Прод ✗ · откат" if revert_pr_urls else "Прод ✗"
         badge_tone = "problem"
+    elif ui_status == "failed":
+        badge = "UI ✗"
+        badge_tone = "problem"
+    elif ui_status == "auth_expired":
+        badge = "UI 🔑"
+        badge_tone = "attention"
+    elif ui_status == "deferred":
+        badge = "UI ⏳"
+        badge_tone = "attention"
     elif is_merged:
         if pm_status == "passed":
-            badge = f"Прод ✓ {passed_cnt}/{expected_cnt}" if expected_cnt > 0 else "Прод ✓"
+            base_pm = f"Прод ✓ {passed_cnt}/{expected_cnt}" if expected_cnt > 0 else "Прод ✓"
+            badge = f"{base_pm} · UI ✓" if ui_status == "passed" else base_pm
             badge_tone = "done"
         elif pm_status == "deferred":
             badge = "Прод ⏳ (сервис)"
@@ -579,6 +616,9 @@ def build_delivery_status(
         elif pm_status == "pending":
             badge = f"Прод ⏳ 0/{expected_cnt}"
             badge_tone = "attention"
+        elif ui_status == "passed":
+            badge = "UI ✓"
+            badge_tone = "done"
         else:
             badge = "Автосмерджено" if merge_status == "auto_merged" else "Смерджено"
             badge_tone = "done"
@@ -602,11 +642,16 @@ def build_delivery_status(
             badge = "Нет PR"
             badge_tone = "problem"
         elif stage_status == "passed":
-            badge = "Стенд ✓"
+            badge = "Стенд ✓ · UI ✓" if ui_status == "passed" else "Стенд ✓"
+            badge_tone = "done"
+        elif ui_status == "passed":
+            badge = "UI ✓"
             badge_tone = "done"
         elif stage_verify_enabled and s_st == "ready_to_merge":
             badge = "Без стенда"
             badge_tone = "queued"
+
+    _ = ui_verify_enabled
 
     return {
         "stage_verify": {
@@ -630,6 +675,13 @@ def build_delivery_status(
             "expected": expected_cnt,
             "windows": list(expected_post_merge_windows),
             "checks": checks,
+        },
+        "ui_verify": {
+            "status": ui_status,
+            "phase": ui_phase,
+            "summary": ui_summary,
+            "screenshots": ui_screenshots,
+            "at": ui_at,
         },
         "revert_pr_urls": revert_pr_urls,
         "badge": badge,

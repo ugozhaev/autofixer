@@ -2,10 +2,12 @@
 import json
 import logging
 import os
+from pathlib import Path
 import time
 from typing import Any, Callable
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 from .base import IncomingMessage, MessengerGateway, OutgoingReply, validate_https_webapp_url
 
@@ -63,6 +65,96 @@ class TelegramBotAdapter:
         opener = _build_opener(self.proxy_url)
         with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _call_api_multipart(
+        self,
+        method: str,
+        body: bytes,
+        content_type: str,
+        *,
+        timeout: int = 35,
+    ) -> dict[str, Any]:
+        token = os.environ.get(self.token_env, "").strip()
+        if not token:
+            raise RuntimeError(f"missing Telegram bot token in {self.token_env}")
+        req = urllib.request.Request(
+            f"{self.api_base}/bot{token}/{method}",
+            data=body,
+            method="POST",
+            headers={"Content-Type": content_type},
+        )
+        opener = _build_opener(self.proxy_url)
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def send_photo(
+        self,
+        chat_id: str,
+        photo_path: Path | str,
+        caption: str = "",
+        *,
+        reply_to_message_id: str = "",
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        p = Path(photo_path)
+        clean_caption = str(caption or "")
+        try:
+            if not p.is_file() or p.is_symlink():
+                raise FileNotFoundError(str(p))
+            img_bytes = p.read_bytes()
+            ext = p.suffix.lower()
+            mime = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+            }.get(ext, "application/octet-stream")
+            boundary = f"----AutofixerBoundary{uuid4().hex}"
+            parts: list[bytes] = []
+
+            def _add_field(name: str, val: str) -> None:
+                parts.append(
+                    (
+                        f"--{boundary}\r\n"
+                        f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                        f"{val}\r\n"
+                    ).encode("utf-8")
+                )
+
+            _add_field("chat_id", str(chat_id))
+            if clean_caption:
+                _add_field("caption", clean_caption[:1024])
+            if reply_to_message_id and reply_to_message_id.isdigit():
+                _add_field("reply_to_message_id", reply_to_message_id)
+            if reply_markup is not None:
+                _add_field("reply_markup", json.dumps(reply_markup, ensure_ascii=False))
+            safe_name = p.name.replace('"', "_")
+            parts.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="photo"; filename="{safe_name}"\r\n'
+                    f"Content-Type: {mime}\r\n\r\n"
+                ).encode("utf-8")
+                + img_bytes
+                + b"\r\n"
+            )
+            parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+            body = b"".join(parts)
+            res = self._call_api_multipart(
+                "sendPhoto",
+                body,
+                f"multipart/form-data; boundary={boundary}",
+            )
+            if res.get("ok"):
+                return res
+        except Exception as exc:
+            logger.warning("send_photo failed (%s); falling back to send_message", exc)
+        return self.send_message(
+            chat_id,
+            clean_caption or f"(UI screenshot: {p.name})",
+            reply_to_message_id=reply_to_message_id,
+            reply_markup=reply_markup,
+        )
 
     def send_message(
         self,

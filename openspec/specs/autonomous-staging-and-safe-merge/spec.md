@@ -33,7 +33,7 @@ When `autonomy.auto_merge` is set to `"safe"`, the system SHALL allow autonomous
 - **THEN** `evaluate_auto_merge_eligibility` returns `eligible=False` with reason mentioning the tripped circuit breaker, even if all other checks pass
 
 ### Requirement: External pre-merge staging verification hook
-When `autonomy.stage_verify_cmd` is configured in a trusted external profile, the system SHALL execute the command before PR publication passing a JSON payload (`project_id`, `board_id`, `task_key`, `task_title`, `run_id`, `attempt`, `bases`, `files`, `unified_diff`, `workspace_dir`) via stdin with a bounded timeout (`autonomy.stage_verify_timeout_s`), and parse a JSON verdict (`{"ok": bool, "summary": str, "details": str, "infra_error": bool (optional)}`) from stdout.
+When `autonomy.stage_verify_cmd` is configured in a trusted external profile, the system SHALL execute it before PR publication passing JSON task/patch context on stdin with timeout `autonomy.stage_verify_timeout_s`, and parse a JSON verdict (`ok`, `summary`, `details`, plus optional `infra_error`, `auth_expired`, `skipped`, and `screenshots`) from stdout.
 
 #### Scenario: Passing staging verification enables safe auto-merge
 - **WHEN** `stage_verify_cmd` exits 0 and returns `{"ok": true, "summary": "staging green"}`
@@ -46,6 +46,10 @@ When `autonomy.stage_verify_cmd` is configured in a trusted external profile, th
 #### Scenario: Infrastructure outage in staging verification defers task without burning code-fix attempts
 - **WHEN** `stage_verify_cmd` times out, fails with SSH transport error (exit code 255 / connection refused), or returns `{"ok": false, "infra_error": true, "summary": "staging host unreachable"}`
 - **THEN** the system records a `stage_verify` event with state `deferred`, preserves the workspace and `task_context`, marks the run `deferred_infra` with exponential backoff, leaves `internal_tasks.stage = "ready"`, does NOT consume code-fix retries, and retries automatically once the staging host recovers
+
+#### Scenario: Extended verdict fields auth_expired, skipped, and screenshots are parsed safely
+- **WHEN** any external verification hook emits `auth_expired: true`, `skipped: true`, or `screenshots: ["shot.png"]` in its JSON verdict
+- **THEN** `run_external_check_hook` parses those fields into `ExternalHookResult` (automatically setting `infra_error=True` when `auth_expired=True` and `ok=False`), while remaining backwards-compatible with hooks that omit them
 
 #### Scenario: Command absence keeps default offline-only pipeline
 - **WHEN** `autonomy.stage_verify_cmd` is empty or omitted

@@ -3168,11 +3168,12 @@ export default class AutofixerPanel extends View {
               const pr = detDs.pr || {};
               const mg = detDs.merge || {};
               const pm = detDs.post_merge || {};
+              const ui = detDs.ui_verify || {};
               const pmExp = Number(pm.expected || 0);
               const pmPass = Number(pm.passed || 0);
               const toneCol = (st) =>
                 st === "done" ? t.done : st === "problem" ? t.blocked : st === "attention" ? (t.accent || t.working) : t.muted;
-              return [
+              const steps = [
                 {
                   label:
                     sv.status === "passed"
@@ -3245,6 +3246,30 @@ export default class AutofixerPanel extends View {
                   ),
                 },
               ];
+              if (ui.status && ui.status !== "none") {
+                steps.push({
+                  label:
+                    ui.status === "passed"
+                      ? "UI ✓"
+                      : ui.status === "failed"
+                        ? "UI ✗"
+                        : ui.status === "auth_expired"
+                          ? "UI 🔑"
+                          : ui.status === "deferred"
+                            ? "UI ⏳"
+                            : "UI —",
+                  col: toneCol(
+                    ui.status === "passed"
+                      ? "done"
+                      : ui.status === "failed"
+                        ? "problem"
+                        : ui.status === "deferred" || ui.status === "auth_expired"
+                          ? "attention"
+                          : "muted"
+                  ),
+                });
+              }
+              return steps;
             })()
           : [];
         const detDsNotes = detDs
@@ -3266,6 +3291,12 @@ export default class AutofixerPanel extends View {
                   return `+${w}м ${mark}${c.summary ? ` (${c.summary})` : ""}`;
                 });
                 out.push(`Прод: ${parts.join(" · ")}`);
+              }
+              const ui = detDs.ui_verify || {};
+              if (ui.status && ui.status !== "none") {
+                const uiPhase = ui.phase === "staging" ? "стенд" : ui.phase === "prod" ? "прод" : "";
+                const shots = Array.isArray(ui.screenshots) && ui.screenshots.length ? ` · 📷 ${ui.screenshots.join(", ")}` : "";
+                out.push(`UI${uiPhase ? ` (${uiPhase})` : ""}: ${ui.summary || ui.status}${shots}`);
               }
               const rev = detDs.revert_pr_urls && typeof detDs.revert_pr_urls === "object" ? Object.entries(detDs.revert_pr_urls) : [];
               if (rev.length) {

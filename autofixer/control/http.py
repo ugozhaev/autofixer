@@ -198,6 +198,9 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/v1/runs": {"get": {"summary": "List runs", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}": {"get": {"summary": "Get run details and events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}/diff": {"get": {"summary": "Get unified multi-repo diff", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/runs/{run_id}/ui-artifacts/{filename}": {
+                "get": {"summary": "Get a validated UI verification screenshot for a run", "responses": {"200": {"description": "Image"}}}
+            },
             "/api/v1/runs/{run_id}/merge": {"post": {"summary": "Preflight or operator-confirmed merge of PRs in merge_order", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}/session": {"get": {"summary": "Get live executor session state and recent redacted events", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/runs/{run_id}/session/events": {"get": {"summary": "Tail redacted live executor session events after sequence number", "responses": {"200": {"description": "OK"}}}},
@@ -628,6 +631,19 @@ class ControlHttpServer:
                     elif path.startswith("/api/v1/runs/") and path.endswith("/session"):
                         run_id = urllib.parse.unquote(path[len("/api/v1/runs/") : -len("/session")])
                         self._send_json(200, outer.service.get_live_session(auth, run_id))
+                    elif path.startswith("/api/v1/runs/") and "/ui-artifacts/" in path:
+                        rest = path[len("/api/v1/runs/") :]
+                        raw_rid, raw_fname = rest.split("/ui-artifacts/", 1)
+                        run_id = urllib.parse.unquote(raw_rid)
+                        fname = urllib.parse.unquote(raw_fname)
+                        data, ctype = outer.service.get_run_ui_artifact(auth, run_id, fname)
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Cache-Control", "private, max-age=300")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
                     elif path.startswith("/api/v1/runs/") and path.endswith("/diff"):
                         run_id = path[len("/api/v1/runs/") : -len("/diff")]
                         self._send_json(200, outer.service.get_run_diff(auth, run_id))

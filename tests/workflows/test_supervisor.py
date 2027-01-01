@@ -951,6 +951,247 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_ui_post_merge_soft_hard_auth_expired_and_staging_dedup(self):
+        from unittest.mock import patch
+        from autofixer.core.models import AutonomyPolicy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "web"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "views").mkdir()
+            (repo / "views/form.html").write_text("<div>ok</div>\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+            sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+            mode_file = root / "ui_mode.txt"
+            ui_script = root / "ui_pm.py"
+            ui_script.write_text(
+                "import json, pathlib, sys\n"
+                "p = json.load(sys.stdin)\n"
+                f"mode = pathlib.Path({str(mode_file)!r}).read_text(encoding='utf-8').strip()\n"
+                "sdir = pathlib.Path(p.get('screenshots_dir') or '')\n"
+                "if mode == 'auth_expired':\n"
+                "    print(json.dumps({'ok': False, 'auth_expired': True, 'summary': 'login redirect detected'}))\n"
+                "    sys.exit(1)\n"
+                "if mode == 'infra_error':\n"
+                "    print(json.dumps({'ok': False, 'infra_error': True, 'summary': 'browser timeout'}))\n"
+                "    sys.exit(1)\n"
+                "if mode == 'fail':\n"
+                "    sdir.mkdir(parents=True, exist_ok=True)\n"
+                "    (sdir / 'broken.png').write_bytes(b'\\x89PNG\\r\\n\\x1a\\nbad')\n"
+                "    print(json.dumps({'ok': False, 'summary': 'TypeError on /tools/vk', 'details': 'cannot read property x', 'screenshots': ['broken.png']}))\n"
+                "    sys.exit(1)\n"
+                "sdir.mkdir(parents=True, exist_ok=True)\n"
+                "(sdir / 'ok.png').write_bytes(b'\\x89PNG\\r\\n\\x1a\\nok')\n"
+                "print(json.dumps({'ok': True, 'summary': 'UI healthy', 'screenshots': ['ok.png']}))\n",
+                encoding="utf-8",
+            )
+            ui_cmd = f"python3 {ui_script}"
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="WEB"))
+                soft_profile = ProjectProfile(
+                    id="web-soft",
+                    tracker=tracker.config,
+                    repos={"web": RepoConfig("web", repo, base="main")},
+                    autonomy=AutonomyPolicy(
+                        auto_merge="safe",
+                        ui_path_patterns=("views/**",),
+                        ui_post_merge_cmd=ui_cmd,
+                        ui_post_merge_delay_min=10,
+                        ui_post_merge_always=False,
+                        ui_post_merge_hard_gate=False,
+                        auto_revert_on_post_merge_failure=True,
+                    ),
+                )
+                hard_profile = ProjectProfile(
+                    id="web-hard",
+                    tracker=tracker.config,
+                    repos={"web": RepoConfig("web", repo, base="main")},
+                    autonomy=AutonomyPolicy(
+                        auto_merge="safe",
+                        ui_path_patterns=("views/**",),
+                        ui_post_merge_cmd=ui_cmd,
+                        ui_post_merge_delay_min=10,
+                        ui_post_merge_always=True,
+                        ui_post_merge_hard_gate=True,
+                        auto_revert_on_post_merge_failure=True,
+                    ),
+                )
+                ts_20m = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+                ts_26h = (datetime.now(timezone.utc) - timedelta(hours=26)).isoformat().replace("+00:00", "Z")
+                ui_diff = "--- a/views/form.html\n+++ b/views/form.html\n@@ -1 +1 @@\n-<div>ok</div>\n+<div>new</div>\n"
+                be_diff = "--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1 +1 @@\n-1\n+2\n"
+
+                # 1) Non-UI run -> skipped completely
+                store.upsert_run(
+                    run_id="r-be", project_id="web-soft", board_id="b1", task_key="WEB-BE", task_version=1,
+                    status="merged", branch="repair/be", repos={"web": sha}, diff_text=be_diff,
+                )
+                # 2) UI run already confirmed live by ui_stage_verify -> covered_by_staging when always=False
+                store.upsert_run(
+                    run_id="r-cov", project_id="web-soft", board_id="b1", task_key="WEB-COV", task_version=1,
+                    status="merged", branch="repair/cov", repos={"web": sha}, diff_text=ui_diff,
+                )
+                from uuid import uuid4
+
+                journal.emit(
+                    str(uuid4()), "ui_stage_verify", "confirmed",
+                    {"ok": True, "skipped": False, "summary": "staging live ok"},
+                    project_id="web-soft", run_id="r-cov", task_key="WEB-COV", task_version=1,
+                )
+                # 3) UI run (ok)
+                store.upsert_run(
+                    run_id="r-ok", project_id="web-soft", board_id="b1", task_key="WEB-OK", task_version=1,
+                    status="merged", branch="repair/ok", repos={"web": sha}, diff_text=ui_diff,
+                )
+                for rid in ("r-be", "r-cov", "r-ok"):
+                    store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (ts_20m, rid))
+                store._conn.commit()
+
+                mode_file.write_text("ok", encoding="utf-8")
+                alerts: list[str] = []
+                photos: list[tuple[Path, str]] = []
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[soft_profile, hard_profile],
+                    trackers_by_board={"b1": tracker},
+                    notify_fn=alerts.append,
+                    notify_photo_fn=lambda p, c: photos.append((p, c)),
+                    state_dir=root,
+                )
+                rep1 = sup.sweep(apply=True)
+                self.assertEqual(store.get_flag("supervisor:ui_post_merge:r-cov"), "covered_by_staging")
+                self.assertIsNone(store.get_flag("supervisor:ui_post_merge:r-be"))
+                self.assertEqual(store.get_flag("supervisor:ui_post_merge:r-ok"), "ok")
+                self.assertEqual(len(rep1["ui_post_merge_checks"]), 1)
+                self.assertEqual(rep1["ui_post_merge_checks"][0]["run_id"], "r-ok")
+                self.assertEqual(rep1["ui_post_merge_checks"][0]["screenshots"], ["ok.png"])
+                self.assertEqual(store.count_post_merge_checks(project_id="web-soft"), {"passed": 0, "failed": 0, "total": 0})
+
+                # 4) Soft-mode failure -> photo alert + single requeue + NO auto_merge_paused + NO revert PR
+                store.upsert_run(
+                    run_id="r-soft-fail", project_id="web-soft", board_id="b1", task_key="WEB-SF", task_version=1,
+                    status="merged", branch="repair/sf", repos={"web": sha}, diff_text=ui_diff, task_title="Soft UI bug",
+                )
+                store.set_internal_task_stage("b1", "WEB-SF", "done", project_id="web-soft")
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'r-soft-fail'", (ts_20m,))
+                store._conn.commit()
+                mode_file.write_text("fail", encoding="utf-8")
+                with patch("autofixer.workflows.supervisor.create_revert_pr_chain") as mock_rev:
+                    rep2 = sup.sweep(apply=True)
+                    mock_rev.assert_not_called()
+                self.assertIsNone(store.get_flag("auto_merge_paused:web-soft"))
+                self.assertEqual(store.get_flag("supervisor:ui_post_merge:r-soft-fail"), "fail")
+                self.assertEqual(len(photos), 1)
+                self.assertEqual(photos[0][0].name, "broken.png")
+                self.assertIn("TypeError on /tools/vk", photos[0][1])
+                it_sf = store.get_internal_task("b1", "WEB-SF")
+                assert it_sf is not None
+                self.assertEqual(it_sf["stage"], "ready")
+                ctx_sf = store.get_task_context("web-soft", "WEB-SF")
+                assert ctx_sf is not None
+                self.assertIn("TypeError on /tools/vk", str(ctx_sf.get("handoff_summary") or ""))
+                self.assertEqual(rep2["ui_post_merge_checks"][0]["rework_action"], "requeued")
+
+                # 5) Hard-mode failure -> trips auto_merge_paused + calls create_revert_pr_chain
+                store.upsert_run(
+                    run_id="r-hard-fail", project_id="web-hard", board_id="b1", task_key="WEB-HF", task_version=1,
+                    status="merged", branch="repair/hf", repos={"web": sha}, diff_text=ui_diff, task_title="Hard UI bug",
+                )
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'r-hard-fail'", (ts_20m,))
+                store._conn.commit()
+                with patch(
+                    "autofixer.workflows.supervisor.create_revert_pr_chain",
+                    return_value={"ok": True, "errors": [], "pr_urls": {"web": "https://example.org/revert/1"}},
+                ) as mock_rev_hard:
+                    sup.sweep(apply=True)
+                    mock_rev_hard.assert_called_once()
+                self.assertIsNotNone(store.get_flag("auto_merge_paused:web-hard"))
+                self.assertEqual(len(photos), 2)
+
+                # 6) auth_expired (recent -> deferred + deduplicated auth alert, old >24h -> skipped_outage) without breaker
+                store.delete_flag("auto_merge_paused:web-soft")
+                store.upsert_run(
+                    run_id="r-auth", project_id="web-soft", board_id="b1", task_key="WEB-AUTH", task_version=1,
+                    status="merged", branch="repair/auth", repos={"web": sha}, diff_text=ui_diff,
+                )
+                store.upsert_run(
+                    run_id="r-auth-old", project_id="web-soft", board_id="b1", task_key="WEB-OLD", task_version=1,
+                    status="merged", branch="repair/old", repos={"web": sha}, diff_text=ui_diff,
+                )
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'r-auth'", (ts_20m,))
+                store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = 'r-auth-old'", (ts_26h,))
+                store._conn.commit()
+                mode_file.write_text("auth_expired", encoding="utf-8")
+                rep_auth = sup.sweep(apply=True)
+                self.assertIsNone(store.get_flag("auto_merge_paused:web-soft"))
+                self.assertIsNotNone(store.get_flag("ui_post_merge_backoff:r-auth"))
+                self.assertIsNone(store.get_flag("supervisor:ui_post_merge:r-auth"))
+                self.assertEqual(store.get_flag("supervisor:ui_post_merge:r-auth-old"), "skipped_outage")
+                self.assertIsNotNone(store.get_flag("outage_alert:ui_auth:web-soft"))
+                auth_alerts = [a for a in alerts if "UI" in a and ("авторизац" in a.lower() or "сесси" in a.lower())]
+                self.assertEqual(len(auth_alerts), 1)
+                by_rid = {x["run_id"]: x for x in rep_auth["ui_post_merge_checks"]}
+                self.assertEqual(by_rid["r-auth"]["status"], "deferred")
+                self.assertTrue(by_rid["r-auth"]["auth_expired"])
+                self.assertEqual(by_rid["r-auth-old"]["status"], "skipped_outage")
+
+                # 7) Step 0a1 notifies once when engine sets outage_alert:ui_auth:<pid>
+                store.set_flag("outage_alert:ui_auth:web-hard", "staging cookie expired")
+                sup.sweep(apply=True)
+                self.assertIsNotNone(store.get_flag("supervisor:notified:ui_auth:web-hard"))
+            finally:
+                store.close()
+
+    def test_cleanup_prunes_expired_ui_artifacts(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_root = root / "ui-artifacts"
+            old_dir = ui_root / "run-old"
+            mid_dir = ui_root / "run-mid"
+            fresh_dir = ui_root / "run-fresh"
+            for d in (old_dir, mid_dir, fresh_dir):
+                d.mkdir(parents=True)
+                (d / "shot.png").write_bytes(b"png")
+            now_dt = datetime.now(timezone.utc)
+            old_ts = (now_dt - timedelta(days=20)).timestamp()
+            mid_ts = (now_dt - timedelta(days=5)).timestamp()
+            os.utime(old_dir, (old_ts, old_ts))
+            os.utime(mid_dir, (mid_ts, mid_ts))
+
+            store = StateStore(root / "state.db")
+            try:
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=EventJournal(store, component="control"),
+                    budgets=BudgetManager(store),
+                    profiles=[],
+                    trackers_by_board={},
+                    state_dir=root,
+                )
+                r1 = sup._cleanup_workspaces_and_orphans(now_dt, aggressive_disk=False, prune_git_worktrees=False)
+                self.assertEqual(r1["removed_ui_artifacts"], 1)
+                self.assertFalse(old_dir.exists())
+                self.assertTrue(mid_dir.exists())
+                self.assertTrue(fresh_dir.exists())
+
+                r2 = sup._cleanup_workspaces_and_orphans(now_dt, aggressive_disk=True, prune_git_worktrees=False)
+                self.assertEqual(r2["removed_ui_artifacts"], 1)
+                self.assertFalse(mid_dir.exists())
+                self.assertTrue(fresh_dir.exists())
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

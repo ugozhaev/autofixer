@@ -191,6 +191,100 @@ class TestResilienceCore(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_ui_verification_policy_path_matching_and_hook_screenshots_containment(self):
+        from autofixer.core.profiles import load_profile
+        from autofixer.workflows.hooks import match_ui_files, validate_hook_screenshots
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            prof_file = root / "ui.toml"
+            prof_file.write_text(
+                f'schema_version = 1\n[project]\nid = "p-ui"\n'
+                f'[project.autonomy]\nauto_merge = "safe"\n'
+                f'ui_path_patterns = ["**/view/**", "**/*.js", "**/*.css"]\n'
+                f'ui_stage_verify_cmd = "echo ok"\n'
+                f'ui_post_merge_cmd = "echo ok"\n'
+                f'ui_verify_timeout_s = 120\n'
+                f'ui_post_merge_delay_min = 10\n'
+                f'ui_post_merge_always = true\n'
+                f'ui_post_merge_hard_gate = false\n'
+                f'[tracker]\nboard_id = "b1"\ntype = "memory"\n'
+                f'[repos.web]\npath = "{repo_dir}"\n',
+                encoding="utf-8",
+            )
+            prof = load_profile(prof_file)
+            self.assertEqual(prof.autonomy.ui_path_patterns, ("**/view/**", "**/*.js", "**/*.css"))
+            self.assertEqual(prof.autonomy.ui_stage_verify_cmd, "echo ok")
+            self.assertEqual(prof.autonomy.ui_post_merge_cmd, "echo ok")
+            self.assertEqual(prof.autonomy.ui_verify_timeout_s, 120)
+            self.assertEqual(prof.autonomy.ui_post_merge_delay_min, 10)
+            self.assertTrue(prof.autonomy.ui_post_merge_always)
+            self.assertFalse(prof.autonomy.ui_post_merge_hard_gate)
+
+            # Invalid timeout > 600 rejected
+            bad_to = root / "bad_to.toml"
+            bad_to.write_text(
+                f'schema_version = 1\n[project]\nid = "p-bad"\n[project.autonomy]\nui_verify_timeout_s = 999\n'
+                f'[tracker]\nboard_id = "b1"\ntype = "memory"\n[repos.web]\npath = "{repo_dir}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_profile(bad_to)
+
+            # match_ui_files supports dict[repo, list] and flat list, skips backend-only files
+            self.assertEqual(
+                match_ui_files({"node3": ["lib/Worker.php"]}, prof.autonomy.ui_path_patterns),
+                [],
+            )
+            self.assertEqual(
+                match_ui_files(
+                    {"web": ["app/lib/Service.php", "app/view/tools/vk/55.php", "template/app/js/nav.js"]},
+                    prof.autonomy.ui_path_patterns,
+                ),
+                ["web/app/view/tools/vk/55.php", "web/template/app/js/nav.js"],
+            )
+
+            # Screenshot containment: valid PNG passes, traversal / symlink / non-image / >5MB rejected
+            sdir = root / "shots"
+            sdir.mkdir()
+            good_png = sdir / "fail_1.png"
+            good_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            outside = root / "outside.png"
+            outside.write_bytes(b"\x89PNG\r\n\x1a\noutside")
+            sym_png = sdir / "sym.png"
+            sym_png.symlink_to(outside)
+            bad_ext = sdir / "notes.txt"
+            bad_ext.write_text("hi", encoding="utf-8")
+            big_png = sdir / "huge.png"
+            big_png.write_bytes(b"\x00" * (5 * 1024 * 1024 + 10))
+
+            kept = validate_hook_screenshots(
+                ["fail_1.png", "../outside.png", "sym.png", "notes.txt", "huge.png", str(outside)],
+                sdir,
+            )
+            self.assertEqual(kept, ("fail_1.png",))
+
+            # run_external_check_hook parses auth_expired, skipped, and validated screenshots
+            r_auth = run_external_check_hook(
+                'python3 -c \'import json; print(json.dumps({"ok": False, "auth_expired": True, "summary": "redirected to login"}))\' && exit 1',
+                {"task_key": "UI-1"},
+                screenshots_dir=sdir,
+            )
+            self.assertFalse(r_auth.ok)
+            self.assertTrue(r_auth.auth_expired)
+            self.assertTrue(r_auth.infra_error)
+
+            r_skip = run_external_check_hook(
+                'python3 -c \'import json; print(json.dumps({"ok": True, "skipped": True, "summary": "staging diverged", "screenshots": ["fail_1.png", "../outside.png"]}))\'',
+                {"task_key": "UI-1"},
+                screenshots_dir=sdir,
+            )
+            self.assertTrue(r_skip.ok)
+            self.assertTrue(r_skip.skipped)
+            self.assertEqual(r_skip.screenshots, ("fail_1.png",))
+
 
 if __name__ == "__main__":
     unittest.main()

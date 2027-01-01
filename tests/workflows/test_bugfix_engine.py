@@ -1352,6 +1352,183 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_ui_stage_verify_path_gating_feedback_loop_and_auth_deferral(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "web"
+            _init_repo(
+                repo,
+                {
+                    "src/calc.py": "X = 1\n",
+                    "views/form.html": "<div>v1</div>\n",
+                    "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            log_file = root / "ui_hook_calls.jsonl"
+            mode_file = root / "ui_hook_mode.txt"
+            ui_hook_script = root / "ui_hook.py"
+            ui_hook_script.write_text(
+                "import json, os, pathlib, sys\n"
+                "payload = json.load(sys.stdin)\n"
+                f"log_p = pathlib.Path({str(log_file)!r})\n"
+                "with log_p.open('a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(payload, ensure_ascii=False) + '\\n')\n"
+                f"mode = pathlib.Path({str(mode_file)!r}).read_text(encoding='utf-8').strip()\n"
+                "sdir = pathlib.Path(payload.get('screenshots_dir') or '')\n"
+                "if mode == 'auth_expired':\n"
+                "    print(json.dumps({'ok': False, 'auth_expired': True, 'summary': 'session cookie expired'}))\n"
+                "    sys.exit(1)\n"
+                "if mode == 'infra_error':\n"
+                "    print(json.dumps({'ok': False, 'infra_error': True, 'summary': 'chrome crashed'}))\n"
+                "    sys.exit(1)\n"
+                "if mode == 'skipped':\n"
+                "    print(json.dumps({'ok': True, 'skipped': True, 'summary': 'staging diverged'}))\n"
+                "    sys.exit(0)\n"
+                "if 'v3' in payload.get('unified_diff', ''):\n"
+                "    if sdir:\n"
+                "        sdir.mkdir(parents=True, exist_ok=True)\n"
+                "        (sdir / 'pass_form.png').write_bytes(b'\\x89PNG\\r\\n\\x1a\\nok')\n"
+                "    print(json.dumps({'ok': True, 'summary': 'form renders cleanly', 'screenshots': ['pass_form.png', '../escape.png']}))\n"
+                "    sys.exit(0)\n"
+                "if sdir:\n"
+                "    sdir.mkdir(parents=True, exist_ok=True)\n"
+                "    (sdir / 'fail_form.png').write_bytes(b'\\x89PNG\\r\\n\\x1a\\nfail')\n"
+                "print(json.dumps({'ok': False, 'summary': 'missing v3 button', 'details': 'Console error: v3 not found', 'screenshots': ['fail_form.png']}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            ui_cmd = f"python3 {ui_hook_script}"
+            base_repo = RepoConfig(
+                alias="web",
+                path=repo,
+                base="main",
+                read_paths=("src/**", "views/**", "tests/**"),
+                verify_commands=("python3 -m unittest discover -s tests",),
+            )
+            catalog = ModelCatalog(tiers={"w1": TierSpec("w1", "fake", "m-w")}, network=NetworkConfig())
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                profile = ProjectProfile(
+                    id="p-ui",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={"web": base_repo},
+                    models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=3),
+                    autonomy=AutonomyPolicy(
+                        auto_merge="off",
+                        ui_path_patterns=("views/**", "web/views/**"),
+                        ui_stage_verify_cmd=ui_cmd,
+                        ui_verify_timeout_s=20,
+                    ),
+                )
+
+                # (a) Backend-only patch -> ui_stage_verify_cmd MUST NOT run
+                mode_file.write_text("check", encoding="utf-8")
+
+                class _BackendRouter(ModelRouter):
+                    def invoke(self, *, agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nOK"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                        assert agentic is not None
+                        (agentic.workspace_dir / "web/src/calc.py").write_text("X = 2\n", encoding="utf-8")
+                        return ProviderResult(reply={"text": "Set X=2"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
+
+                eng = WorkflowEngine(
+                    router=_BackendRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out_be = eng.execute(
+                    profile,
+                    Task(board_id="b1", key="UI-BE", version=1, title="Backend tweak", description="Calc fix", status="TO DO"),
+                )
+                self.assertEqual(out_be.status, "published")
+                self.assertFalse(log_file.exists())
+
+                # (b, c, d) UI patch fails attempt 1 (genuine UI failure), fixes to v3 on attempt 2 -> confirmed & published
+                attempts_seen = {"n": 0}
+                prompts_seen: list[str] = []
+
+                class _UiFixRouter(ModelRouter):
+                    def invoke(self, *, prompt="", agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nOK"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                        assert agentic is not None
+                        attempts_seen["n"] += 1
+                        prompts_seen.append(prompt)
+                        body = "<div>v3</div>\n" if attempts_seen["n"] >= 2 else "<div>v2</div>\n"
+                        (agentic.workspace_dir / "web/views/form.html").write_text(body, encoding="utf-8")
+                        return ProviderResult(reply={"text": f"Updated form attempt {attempts_seen['n']}"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
+
+                eng_ui = WorkflowEngine(
+                    router=_UiFixRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out_ui = eng_ui.execute(
+                    profile,
+                    Task(board_id="b1", key="UI-1", version=1, title="Fix form", description="Render v3 button", status="TO DO"),
+                )
+                self.assertEqual(out_ui.status, "published")
+                self.assertEqual(out_ui.attempts, 2)
+                calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0]["ui_files"], ["web/views/form.html"])
+                self.assertEqual(calls[0]["task_title"], "Fix form")
+                self.assertIn("Render v3 button", calls[0]["task_description"])
+                self.assertTrue(calls[0]["screenshots_dir"])
+                self.assertIn("missing v3 button", prompts_seen[1])
+                ui_evs = [ev for ev in store.list_events(run_id=out_ui.run_id, limit=50) if ev["stage"] == "ui_stage_verify"]
+                self.assertEqual(len(ui_evs), 2)
+                states = {ev["state"] for ev in ui_evs}
+                self.assertEqual(states, {"rejected", "confirmed"})
+                confirmed_ev = next(ev for ev in ui_evs if ev["state"] == "confirmed")
+                self.assertEqual(confirmed_ev["details"]["screenshots"], ["pass_form.png"])
+
+                # (c2) skipped=True emits state='info' and still publishes
+                mode_file.write_text("skipped", encoding="utf-8")
+                out_skip = eng_ui.execute(
+                    profile,
+                    Task(board_id="b1", key="UI-SKIP", version=1, title="Form skip", description="Skip check", status="TO DO"),
+                )
+                self.assertEqual(out_skip.status, "published")
+                skip_evs = [ev for ev in store.list_events(run_id=out_skip.run_id, limit=50) if ev["stage"] == "ui_stage_verify"]
+                self.assertEqual(len(skip_evs), 1)
+                self.assertEqual(skip_evs[0]["state"], "info")
+                self.assertTrue(skip_evs[0]["details"]["skipped"])
+
+                # (e1) auth_expired=True -> deferred_infra + checkpoint preserved + outage_alert:ui_auth:p-ui set
+                mode_file.write_text("auth_expired", encoding="utf-8")
+                out_auth = eng_ui.execute(
+                    profile,
+                    Task(board_id="b1", key="UI-AUTH", version=1, title="Auth test", description="UI fix", status="TO DO"),
+                )
+                self.assertEqual(out_auth.status, "deferred_infra")
+                self.assertIsNotNone(store.get_flag("checkpoint:p-ui:UI-AUTH"))
+                self.assertIsNotNone(store.get_flag("outage_alert:ui_auth:p-ui"))
+                auth_evs = [ev for ev in store.list_events(run_id=out_auth.run_id, limit=50) if ev["stage"] == "ui_stage_verify"]
+                self.assertTrue(any(ev["state"] == "deferred" and ev["details"].get("auth_expired") for ev in auth_evs))
+
+                # (e2) infra_error=True -> deferred_infra without setting outage_alert:ui_auth
+                store.delete_flag("outage_alert:ui_auth:p-ui")
+                mode_file.write_text("infra_error", encoding="utf-8")
+                out_inf = eng_ui.execute(
+                    profile,
+                    Task(board_id="b1", key="UI-INF", version=1, title="Infra test", description="UI fix", status="TO DO"),
+                )
+                self.assertEqual(out_inf.status, "deferred_infra")
+                self.assertIsNotNone(store.get_flag("checkpoint:p-ui:UI-INF"))
+                self.assertIsNone(store.get_flag("outage_alert:ui_auth:p-ui"))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
