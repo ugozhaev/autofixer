@@ -986,6 +986,9 @@ class TestControlApi(unittest.TestCase):
                     [(t["task_key"], t["effective_status"], t["queue_position"]) for t in res_l3["tasks"]],
                     [("Q-2", "queued", 1), ("Q-1", "queued", 2), ("Q-3", "held", None)],
                 )
+                q3_row = next(t for t in res_l3["tasks"] if t["task_key"] == "Q-3")
+                self.assertEqual(q3_row["simple_status"], "deferred")
+                self.assertEqual(q3_row["status_reason"], "Отложено вручную (не брать)")
 
                 # Unhold Q-3 -> back at #1 (priority preserved)
                 st_uh, uh_res = self._req(f"{base}/api/v1/tasks/proj-q/Q-3/queue", method="POST", token="t-ctrl", body={"action": "unhold"}, idem="q-unhold-1")

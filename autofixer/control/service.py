@@ -113,7 +113,7 @@ def canonical_task_status(
         return "fixing"
     if s in ("running", "in_progress"):
         return "in_progress"
-    if s in ("deferred", "feature"):
+    if s in ("deferred", "feature", "held"):
         return "deferred"
     if s in ("ready", "bug", "deferred_infra"):
         return "ready"
@@ -150,7 +150,7 @@ def canonical_task_status(
         return "ready"
     if bs in ("готово", "done"):
         return "done"
-    if s in ("queued", "approved", "held", "paused") or bs in ("не размечено", "to do"):
+    if s in ("queued", "approved", "paused") or bs in ("не размечено", "to do"):
         return "unlabeled"
     return "needs_attention"
 

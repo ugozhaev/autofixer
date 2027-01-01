@@ -356,7 +356,9 @@ def format_status_reason(
             return "Пропущено по типу"
         return "Завершено"
 
-    if ss == "deferred" or eff in ("deferred", "feature"):
+    if ss == "deferred" or eff in ("deferred", "feature", "held"):
+        if eff == "held":
+            return "Отложено вручную (не брать)"
         if "исключена политикой" in sum_low or "запрещённая тема" in sum_low:
             return "Исключено политикой"
         if wt == "feature":
