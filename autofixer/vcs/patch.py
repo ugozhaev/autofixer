@@ -91,7 +91,13 @@ def build_unified_diff(
                 fromfile=f"a/{alias}/{rel}",
                 tofile=f"b/{alias}/{rel}",
             )
-            chunks.append("".join(diff))
+            norm_lines: list[str] = []
+            for line in diff:
+                if line.endswith("\n"):
+                    norm_lines.append(line)
+                else:
+                    norm_lines.append(line + "\n\\ No newline at end of file\n")
+            chunks.append("".join(norm_lines))
     return "".join(chunks)
 
 

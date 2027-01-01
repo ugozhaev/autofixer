@@ -1321,6 +1321,22 @@ class WorkflowEngine:
                                     if conflict_plan is None:
                                         self._persist_checkpoint(profile, task.key, exc.patch)
                                     last_error = str(exc)
+                                    llm_kind = classify_error(exc, text=last_error, llm_context=True)
+                                    is_mid_run_turn_timeout = (
+                                        llm_kind == "transient_infra"
+                                        and attempt < max_attempts
+                                        and "timed out" in last_error.lower()
+                                    )
+                                    if llm_kind in ("transient_infra", "auth_expired") and not is_mid_run_turn_timeout:
+                                        return _defer_for_infra(
+                                            stage_name="edit",
+                                            reason=last_error,
+                                            err_kind=llm_kind,
+                                            attempt_num=attempt,
+                                            set_global_llm=True,
+                                            bases_map=ws.bases,
+                                            checkpoint_patch=exc.patch,
+                                        )
                                     partial_files = sorted(f"{r}/{p}" for r, m in exc.patch.files_by_repo.items() for p in m)
                                     history.append({
                                         "attempt": attempt,

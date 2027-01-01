@@ -45,6 +45,17 @@ class TestResilienceCore(unittest.TestCase):
             classify_error(OSError("author container failed (rc=1): model overloaded"), llm_context=True),
             "transient_infra",
         )
+        self.assertEqual(
+            classify_error(OSError("codex did not return a valid result"), llm_context=True),
+            "transient_infra",
+        )
+        self.assertEqual(
+            classify_error(
+                OSError("agy exited with status 3: upgrade your subscription to increase your limits. Resets in 56h0m31s."),
+                llm_context=True,
+            ),
+            "transient_infra",
+        )
 
     def test_classify_error_auth_expired_in_llm_context(self):
         self.assertEqual(
@@ -145,6 +156,40 @@ class TestResilienceCore(unittest.TestCase):
         )
         self.assertFalse(r_code.ok)
         self.assertFalse(r_code.infra_error)
+
+    def test_build_unified_diff_handles_missing_trailing_newline_for_git_apply(self):
+        from autofixer.vcs.patch import build_unified_diff
+        from autofixer.vcs.workspace import git_run
+
+        orig = {"web": {"a.php": "<?php\nreturn 1;"}}
+        changed = {
+            "web": {
+                "a.php": "<?php\nreturn 2;",
+                "b.php": "<?php\nreturn 3;\n",
+            }
+        }
+        ud = build_unified_diff(orig, changed)
+        # Every file header must start at column 0 (never glued onto previous file's last line)
+        for line in ud.splitlines():
+            if "--- a/" in line:
+                self.assertTrue(line.startswith("--- a/"), f"glued diff header: {line!r}")
+        self.assertIn("\\ No newline at end of file", ud)
+
+        # Verify real `git apply --check` applies the repo-scoped diff cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git_run(repo, "init", "-b", "main")
+            (repo / "a.php").write_text("<?php\nreturn 1;", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+            scoped = ud.replace("--- a/web/", "--- a/").replace("+++ b/web/", "+++ b/").replace("--- a/b.php", "--- /dev/null")
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "apply", "--check", "-"],
+                input=scoped,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

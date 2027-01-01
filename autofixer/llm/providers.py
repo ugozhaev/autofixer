@@ -684,12 +684,15 @@ class AgyProvider:
         # Hard-block container auth/system paths anywhere in the command.
         if re.search(r"(?:^|[\s\"'=:/;(&|])(?:/run(?:/|$|[\s\"'|;&)])|/etc/|/proc/|/sys/|/root(?:/|$|[\s\"'|;&)]))", raw):
             return False
-        allowed_gemini_prefix = "/tmp/.gemini/antigravity-cli/mcp"
+        allowed_gemini_prefixes = (
+            "/tmp/.gemini/antigravity-cli/mcp",
+            "/tmp/.gemini/antigravity-cli/brain",
+        )
         for m in re.finditer(r"/tmp/\.gemini[^\s\"'|;&)]*", raw):
             tok = m.group(0)
             if ".." in tok:
                 return False
-            if not (tok == allowed_gemini_prefix or tok.startswith(allowed_gemini_prefix + "/")):
+            if not any(tok == pref or tok.startswith(pref + "/") for pref in allowed_gemini_prefixes):
                 return False
 
         # Block only network exfiltration / credential-dumping binaries.

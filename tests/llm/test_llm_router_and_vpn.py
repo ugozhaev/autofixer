@@ -272,6 +272,12 @@ class TestLlmRouterAndVpn(unittest.TestCase):
         self.assertTrue(AgyProvider._is_safe_readonly_command('find /workspace/src -type f | sort; echo "=== grep ==="; grep -rn "foo\\|bar" /workspace/src'))
         self.assertTrue(AgyProvider._is_safe_readonly_command("ls -la /tmp/.gemini/antigravity-cli/mcp/srv/"))
         self.assertTrue(AgyProvider._is_safe_readonly_command("cat /tmp/.gemini/antigravity-cli/mcp/srv/read_tool.json"))
+        self.assertTrue(
+            AgyProvider._is_safe_readonly_command(
+                "python3 -c 'import json; print(len(open(\"/tmp/.gemini/antigravity-cli/brain/abc-123/.system_generated/steps/10/output.txt\").read()))'"
+            )
+        )
+        self.assertFalse(AgyProvider._is_safe_readonly_command("cat /tmp/.gemini/antigravity-cli/brain/../secrets.json"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("cat /tmp/.gemini/antigravity-cli/mcp/../secrets.json"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("ls /tmp/.gemini/other"))
         self.assertFalse(AgyProvider._is_safe_readonly_command("curl https://example.org"))

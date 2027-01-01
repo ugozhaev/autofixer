@@ -121,7 +121,18 @@ def canonical_task_status(
         return "done"
     if s == "unlabeled":
         return "unlabeled"
-    if s in ("needs_attention", "failed", "rejected", "needs_info", "needs_human", "budget_exhausted", "error", "timed_out", "blocked"):
+    if s in (
+        "needs_attention",
+        "failed",
+        "rejected",
+        "needs_info",
+        "needs_human",
+        "budget_exhausted",
+        "error",
+        "timed_out",
+        "blocked",
+        "quarantined",
+    ):
         return "needs_attention"
 
     # 2. Fallback to external board_status only when status is empty or generic (queued/approved/held/paused).
@@ -338,6 +349,8 @@ class ControlService:
             return "fixing", "queued"
         if st == "deferred_infra":
             return "ready", "queued"
+        if st == "paused":
+            return "paused", "attention"
         if st in ("published", "ready_to_merge") or bs == "на мердже":
             return "published", "attention"
         if st in ("deferred", "feature") or bs == "отложено":
@@ -932,12 +945,21 @@ class ControlService:
                 waiting_blockers=[b["label"] for b in blockers],
             )
             it_row_run = internal_by_bk.get((bid, tk))
+            rs_proj = self.receipt_stores.get(pid)
+            is_quarantined = bool(rs_proj is not None and rs_proj.is_quarantined(tk))
             if it_row_run is not None and not is_held and not blockers and matched_ap is None:
                 ist = str(it_row_run.get("stage") or "")
                 if ist == "ready" and group != "active":
-                    eff_status, group = "ready", "queued"
+                    if is_quarantined:
+                        eff_status, group = "quarantined", "problem"
+                    else:
+                        eff_status, group = "ready", "queued"
                 elif ist == "unlabeled" and group != "active":
                     eff_status, group = "queued", "queued"
+                elif ist == "needs_attention" and group != "active":
+                    eff_status, group = (st if st in _PROBLEM_STATUSES else "needs_attention"), "problem"
+                elif ist == "deferred" and group != "active":
+                    eff_status, group = "deferred", "queued"
                 elif ist == "done":
                     eff_status, group = (st if st in ("merged", "done", "already_done", "obsolete") else "closed_externally"), "done"
             if eff_status in ("queued", "ready", "pr_conflict", "fixing") and bid:
@@ -1461,13 +1483,22 @@ class ControlService:
             if (bid and hasattr(self.store, "get_internal_task"))
             else None
         )
+        rs_det = self.receipt_stores.get(project_id)
+        is_det_quarantined = bool(rs_det is not None and rs_det.is_quarantined(task_key))
         if it_row is not None and not is_held and not blockers and pending_ap is None:
             ist = str(it_row.get("stage") or "")
             last_st = str(latest.get("status") or "")
             if ist == "ready" and status_group != "active":
-                eff_status, status_group = "ready", "queued"
+                if is_det_quarantined:
+                    eff_status, status_group = "quarantined", "problem"
+                else:
+                    eff_status, status_group = "ready", "queued"
             elif ist == "unlabeled" and status_group != "active":
                 eff_status, status_group = "queued", "queued"
+            elif ist == "needs_attention" and status_group != "active":
+                eff_status, status_group = (last_st if last_st in _PROBLEM_STATUSES else "needs_attention"), "problem"
+            elif ist == "deferred" and status_group != "active":
+                eff_status, status_group = "deferred", "queued"
             elif ist == "done":
                 eff_status, status_group = (
                     last_st if last_st in ("merged", "done", "already_done", "obsolete") else "closed_externally"

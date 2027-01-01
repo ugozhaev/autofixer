@@ -1317,6 +1317,38 @@ class TestWorkflowEngine(unittest.TestCase):
                 it_obs = store.get_internal_task("b1", "OBS-1")
                 assert it_obs is not None
                 self.assertEqual(it_obs["stage"], "done")
+
+                # 4) PartialAgenticEditError caused by transient LLM failure (codex/agy quota) defers as deferred_infra
+                from autofixer.core.resilience import clear_backoff_flag, read_backoff_flag
+                from autofixer.workflows.stages import PartialAgenticEditError
+
+                partial_calls = {"n": 0}
+
+                class _PartialOutageRouter(ModelRouter):
+                    def invoke(self, *, agentic=None, **_kw):
+                        partial_calls["n"] += 1
+                        assert agentic is not None
+                        (agentic.workspace_dir / "app/src/app.py").write_text("X = 77\n", encoding="utf-8")
+                        raise OSError("codex did not return a valid result")
+
+                eng_p = WorkflowEngine(
+                    router=_PartialOutageRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out_p = eng_p.execute(
+                    prof_drift,
+                    Task(board_id="b1", key="PRT-1", version=1, title="Partial outage", description="Fix", status="TO DO"),
+                )
+                self.assertEqual(out_p.status, "deferred_infra")
+                self.assertEqual(out_p.attempts, 1)
+                self.assertEqual(partial_calls["n"], 1)
+                self.assertIsNotNone(store.get_flag("checkpoint:p-fix:PRT-1"))
+                self.assertIsNotNone(read_backoff_flag(store, "infra_backoff:llm"))
+                clear_backoff_flag(store, "infra_backoff:llm")
+                del PartialAgenticEditError
             finally:
                 store.close()
 

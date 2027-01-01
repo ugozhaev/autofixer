@@ -17,7 +17,9 @@ _STATUS_LABELS: dict[str, str] = {
     "unlabeled": "Не размечено",
     "queued": "Не размечено",
     "approved": "Не размечено",
-    "paused": "Не размечено",
+    "paused": "На паузе",
+    "held": "Не брать",
+    "quarantined": "Карантин публикации",
     "deferred": "Отложено",
     "feature": "Отложено",
     "ready": "В очереди",
@@ -376,10 +378,13 @@ def format_status_reason(
         "not_reproducible",
         "budget_exhausted",
         "blocked",
+        "quarantined",
     ):
         if "стенд:" in sum_low:
             return "Не прошла проверка стенда"
         for code in (eff, last):
+            if code == "quarantined":
+                return "Карантин публикации (нужен сброс)"
             if code == "budget_exhausted":
                 return "Исчерпан бюджет"
             if code == "needs_info":

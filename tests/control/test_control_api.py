@@ -2802,6 +2802,66 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(feed["SH-2"]["status_reason"], "Отложено: ручная задача")
             store.close()
 
+    def test_needs_attention_not_overridden_by_todo_paused_label_and_quarantine_visibility(self):
+        from autofixer.control.service import AuthContext
+        from autofixer.core.models import ProjectProfile, RepoConfig, TrackerConfig
+        from autofixer.core.receipts import ReceiptStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            store = StateStore(root / "state.db")
+            journal = EventJournal(store, component="control")
+            budgets = BudgetManager(store)
+            tcfg = TrackerConfig(board_id="b-vis", type="memory", todo="TO DO")
+            prof = ProjectProfile(
+                id="p-vis",
+                tracker=tcfg,
+                repos={"r": RepoConfig(alias="r", path=repo, base="main")},
+            )
+            rstore = ReceiptStore(root / "receipts" / "p-vis.json")
+            rstore.quarantine("VIS-Q", {"key": "VIS-Q"}, "partial_publish_recovery_failed")
+            service = ControlService(
+                store=store,
+                journal=journal,
+                budgets=budgets,
+                profiles=[prof],
+                receipt_stores={"p-vis": rstore},
+            )
+            read = AuthContext(actor="op", scope="read")
+
+            # 1) failed run with internal_tasks.stage=needs_attention + board_status="TO DO" must stay needs_attention (no queue_pos!)
+            store.upsert_run(
+                run_id="r-na", project_id="p-vis", board_id="b-vis", task_key="VIS-NA",
+                task_version=1, work_type="bug", status="failed", summary="Failed after 4 attempts",
+            )
+            store.sync_task_board_state("p-vis", "VIS-NA", board_status="TO DO")
+            store.set_internal_task_stage("b-vis", "VIS-NA", "needs_attention", project_id="p-vis", board_status="TO DO")
+
+            # 2) paused run summary must say "На паузе", NOT "Не размечено"
+            store.upsert_run(
+                run_id="r-p", project_id="p-vis", board_id="b-vis", task_key="VIS-P",
+                task_version=1, work_type="bug", status="paused", summary="Сессия на паузе (ожидает оператора)",
+            )
+            store.set_internal_task_stage("b-vis", "VIS-P", "in_progress", project_id="p-vis")
+
+            # 3) ready task quarantined in ReceiptStore must surface as needs_attention with clear reason
+            store.upsert_run(
+                run_id="r-q", project_id="p-vis", board_id="b-vis", task_key="VIS-Q",
+                task_version=1, work_type="bug", status="failed", summary="Recovered by supervisor",
+            )
+            store.set_internal_task_stage("b-vis", "VIS-Q", "ready", project_id="p-vis")
+
+            feed = {t["task_key"]: t for t in service.list_tasks(read, limit=20)["tasks"]}
+            self.assertEqual(feed["VIS-NA"]["simple_status"], "needs_attention")
+            self.assertIsNone(feed["VIS-NA"].get("queue_position"))
+            self.assertNotIn("Не размечено", feed["VIS-P"]["human_summary"])
+            self.assertIn("На паузе", feed["VIS-P"]["human_summary"])
+            self.assertEqual(feed["VIS-Q"]["simple_status"], "needs_attention")
+            self.assertEqual(feed["VIS-Q"]["status_reason"], "Карантин публикации (нужен сброс)")
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
