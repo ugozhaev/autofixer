@@ -259,12 +259,19 @@ class TestResilienceCore(unittest.TestCase):
             bad_ext.write_text("hi", encoding="utf-8")
             big_png = sdir / "huge.png"
             big_png.write_bytes(b"\x00" * (5 * 1024 * 1024 + 10))
+            sub_dir = sdir / "nested"
+            sub_dir.mkdir()
+            (sub_dir / "nested.png").write_bytes(b"\x89PNG\r\n\x1a\nnested")
 
             kept = validate_hook_screenshots(
-                ["fail_1.png", "../outside.png", "sym.png", "notes.txt", "huge.png", str(outside)],
+                ["fail_1.png", "nested/nested.png", "../outside.png", "sym.png", "notes.txt", "huge.png", str(outside)],
                 sdir,
             )
             self.assertEqual(kept, ("fail_1.png",))
+
+            sym_root = root / "shots_link"
+            sym_root.symlink_to(sdir)
+            self.assertEqual(validate_hook_screenshots(["fail_1.png"], sym_root), ())
 
             # run_external_check_hook parses auth_expired, skipped, and validated screenshots
             r_auth = run_external_check_hook(

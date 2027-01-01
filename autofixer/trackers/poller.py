@@ -78,6 +78,7 @@ class MultiBoardPoller:
         task: Task,
         *,
         mutate_external: bool = False,
+        allow_closed_rework: bool = False,
     ) -> tuple[Task, LeaseBackend | None, str] | None:
         """Acquire exclusive internal lease and verify task is still open without moving external columns."""
         adapter = self.adapters[board_id]
@@ -89,7 +90,7 @@ class MultiBoardPoller:
                 lease.acquire(lease_key, token)
             current = adapter.get_task(task.key)
             done_statuses = {adapter.config.done.strip().lower(), "done", "closed", "готово"}
-            if current.status.strip().lower() in done_statuses:
+            if not allow_closed_rework and current.status.strip().lower() in done_statuses:
                 if lease is not None:
                     lease.close()
                 return None

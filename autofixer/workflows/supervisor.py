@@ -347,7 +347,7 @@ class SupervisorEngine:
                         it_stage = ""
                 is_active = (
                     latest_st in ("running", "in_progress", "in_review", "fixing", "paused", "deferred_infra")
-                    or it_stage in ("unlabeled", "ready", "in_progress", "in_review", "fixing")
+                    or it_stage in ("unlabeled", "ready", "in_progress", "in_review", "fixing", "needs_attention")
                 )
                 if is_active:
                     continue
@@ -408,24 +408,28 @@ class SupervisorEngine:
                     except (OSError, subprocess.SubprocessError):
                         pass
 
-        # Prune expired UI verification screenshot directories.
+        # Prune expired UI verification screenshot directories (never follow symlinked artifact roots).
         ui_root = (self.state_dir if self.state_dir is not None else self.store.db_path.parent) / "ui-artifacts"
-        if ui_root.is_dir():
+        if not ui_root.is_symlink() and ui_root.is_dir():
+            ui_root_resolved = ui_root.resolve()
             ui_ttl_s = float(2 * 86400 if aggressive_disk else 14 * 86400)
             now_epoch = now.timestamp()
             try:
-                ui_entries = list(ui_root.iterdir())
+                ui_entries = list(ui_root_resolved.iterdir())
             except OSError:
                 ui_entries = []
             for entry in ui_entries:
                 if not entry.is_dir() or entry.is_symlink():
                     continue
                 try:
+                    resolved_entry = entry.resolve()
+                    if not resolved_entry.is_relative_to(ui_root_resolved) or resolved_entry == ui_root_resolved:
+                        continue
                     age = now_epoch - entry.stat().st_mtime
                 except OSError:
                     continue
                 if age >= ui_ttl_s:
-                    shutil.rmtree(entry, ignore_errors=True)
+                    shutil.rmtree(resolved_entry, ignore_errors=True)
                     removed_ui_artifacts += 1
 
         return {
@@ -1234,7 +1238,7 @@ class SupervisorEngine:
                 })
 
         # 3b. Post-merge production verification, trust telemetry, circuit breaker, and auto-revert.
-        for run in self.store.list_runs(limit=40):
+        for run in self.store.list_runs(status="merged", limit=200):
             if run.get("status") != "merged":
                 continue
             pid = str(run.get("project_id") or "")
@@ -1375,37 +1379,43 @@ class SupervisorEngine:
                 if not hook_res.ok:
                     self.store.set_flag(f"auto_merge_paused:{pid}", f"{tk}: {hook_res.summary}"[:240])
                     if prof.autonomy.auto_revert_on_post_merge_failure:
-                        try:
-                            revert_info = create_revert_pr_chain(
-                                prof,
-                                run=run,
-                                reason=hook_res.summary,
-                                hosting_factory=self.hosting_factory,
-                            )
-                        except Exception as exc:
-                            revert_info = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
-                        if not revert_info.get("ok"):
-                            rev_errs = [str(e) for e in (revert_info.get("errors") or [])]
-                            if not rev_errs or any(classify_error(text=e) == "transient_infra" for e in rev_errs):
-                                self.store.set_flag(
-                                    f"pending_revert:{rid}",
-                                    json.dumps(
-                                        {
-                                            "run_id": rid,
-                                            "project_id": pid,
-                                            "task_key": tk,
-                                            "reason": hook_res.summary[:400],
-                                        },
-                                        ensure_ascii=False,
-                                    ),
+                        if (
+                            self.store.get_flag(f"supervisor:revert_created:{rid}") is None
+                            and self.store.get_flag(f"pending_revert:{rid}") is None
+                        ):
+                            try:
+                                revert_info = create_revert_pr_chain(
+                                    prof,
+                                    run=run,
+                                    reason=hook_res.summary,
+                                    hosting_factory=self.hosting_factory,
                                 )
-                                record_backoff_failure(
-                                    self.store,
-                                    f"delivery_backoff:revert:{rid}",
-                                    reason="; ".join(rev_errs) or "revert failed",
-                                    kind="transient_infra",
-                                    now=now,
-                                )
+                            except Exception as exc:
+                                revert_info = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
+                            if revert_info.get("ok"):
+                                self.store.set_flag(f"supervisor:revert_created:{rid}", "1")
+                            else:
+                                rev_errs = [str(e) for e in (revert_info.get("errors") or [])]
+                                if not rev_errs or any(classify_error(text=e) == "transient_infra" for e in rev_errs):
+                                    self.store.set_flag(
+                                        f"pending_revert:{rid}",
+                                        json.dumps(
+                                            {
+                                                "run_id": rid,
+                                                "project_id": pid,
+                                                "task_key": tk,
+                                                "reason": hook_res.summary[:400],
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                    )
+                                    record_backoff_failure(
+                                        self.store,
+                                        f"delivery_backoff:revert:{rid}",
+                                        reason="; ".join(rev_errs) or "revert failed",
+                                        kind="transient_infra",
+                                        now=now,
+                                    )
                     # Bounded single auto-requeue for rework with the prod failure report attached to task_context.
                     requeue_flag = f"supervisor:post_merge_requeue:{pid}:{tk}"
                     bid = str(run.get("board_id") or prof.tracker.board_id)
@@ -1427,6 +1437,7 @@ class SupervisorEngine:
                             pass
                     if self.store.get_flag(requeue_flag) is None:
                         self.store.set_flag(requeue_flag, "1")
+                        self.store.set_flag(f"rework_after_merge:{bid}:{tk}", rid)
                         rework_action = "requeued"
                         if hasattr(self.store, "set_internal_task_stage"):
                             self.store.set_internal_task_stage(bid, tk, "ready", project_id=pid)
@@ -1521,6 +1532,7 @@ class SupervisorEngine:
                     rev_res = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
                 if rev_res.get("ok"):
                     self.store.delete_flag(flag_key)
+                    self.store.set_flag(f"supervisor:revert_created:{p_rid}", "1")
                     clear_backoff_flag(self.store, rev_backoff_key)
                     self.journal.emit(
                         str(uuid4()),
@@ -1549,7 +1561,7 @@ class SupervisorEngine:
                     )
 
         # 3d. Post-merge production browser UI verification (path-gated, soft-mode default, auth-aware).
-        for run in self.store.list_runs(limit=40):
+        for run in self.store.list_runs(status="merged", limit=200):
             if run.get("status") != "merged":
                 continue
             pid = str(run.get("project_id") or "")
@@ -1624,6 +1636,7 @@ class SupervisorEngine:
                 "pr_urls": run.get("pr_urls") or {},
                 "files": diff_files,
                 "ui_files": ui_files,
+                "unified_diff": str(run.get("diff_text") or ""),
                 "merged_at": str(run.get("updated_at") or ""),
                 "screenshots_dir": str(screenshots_dir),
             }
@@ -1758,42 +1771,47 @@ class SupervisorEngine:
                 continue
 
             # Genuine UI regression on production
-            self.store.set_flag(ui_check_flag, "fail")
             revert_info_ui: dict[str, Any] = {}
             if prof.autonomy.ui_post_merge_hard_gate:
                 self.store.set_flag(f"auto_merge_paused:{pid}", f"{tk}: UI: {hook_res.summary}"[:240])
                 if prof.autonomy.auto_revert_on_post_merge_failure:
-                    try:
-                        revert_info_ui = create_revert_pr_chain(
-                            prof,
-                            run=run,
-                            reason=f"UI: {hook_res.summary}",
-                            hosting_factory=self.hosting_factory,
-                        )
-                    except Exception as exc:
-                        revert_info_ui = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
-                    if not revert_info_ui.get("ok"):
-                        rev_errs = [str(e) for e in (revert_info_ui.get("errors") or [])]
-                        if not rev_errs or any(classify_error(text=e) == "transient_infra" for e in rev_errs):
-                            self.store.set_flag(
-                                f"pending_revert:{rid}",
-                                json.dumps(
-                                    {
-                                        "run_id": rid,
-                                        "project_id": pid,
-                                        "task_key": tk,
-                                        "reason": f"UI: {hook_res.summary}"[:400],
-                                    },
-                                    ensure_ascii=False,
-                                ),
+                    if (
+                        self.store.get_flag(f"supervisor:revert_created:{rid}") is None
+                        and self.store.get_flag(f"pending_revert:{rid}") is None
+                    ):
+                        try:
+                            revert_info_ui = create_revert_pr_chain(
+                                prof,
+                                run=run,
+                                reason=f"UI: {hook_res.summary}",
+                                hosting_factory=self.hosting_factory,
                             )
-                            record_backoff_failure(
-                                self.store,
-                                f"delivery_backoff:revert:{rid}",
-                                reason="; ".join(rev_errs) or "revert failed",
-                                kind="transient_infra",
-                                now=now,
-                            )
+                        except Exception as exc:
+                            revert_info_ui = {"ok": False, "errors": [redact_text(str(exc))[:200]]}
+                        if revert_info_ui.get("ok"):
+                            self.store.set_flag(f"supervisor:revert_created:{rid}", "1")
+                        else:
+                            rev_errs = [str(e) for e in (revert_info_ui.get("errors") or [])]
+                            if not rev_errs or any(classify_error(text=e) == "transient_infra" for e in rev_errs):
+                                self.store.set_flag(
+                                    f"pending_revert:{rid}",
+                                    json.dumps(
+                                        {
+                                            "run_id": rid,
+                                            "project_id": pid,
+                                            "task_key": tk,
+                                            "reason": f"UI: {hook_res.summary}"[:400],
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                )
+                                record_backoff_failure(
+                                    self.store,
+                                    f"delivery_backoff:revert:{rid}",
+                                    reason="; ".join(rev_errs) or "revert failed",
+                                    kind="transient_infra",
+                                    now=now,
+                                )
 
             ui_requeue_flag = f"supervisor:ui_post_merge_requeue:{pid}:{tk}"
             ui_feedback = (
@@ -1810,6 +1828,7 @@ class SupervisorEngine:
                     pass
             if self.store.get_flag(ui_requeue_flag) is None:
                 self.store.set_flag(ui_requeue_flag, "1")
+                self.store.set_flag(f"rework_after_merge:{bid}:{tk}", rid)
                 ui_rework_action = "requeued"
                 if hasattr(self.store, "set_internal_task_stage"):
                     self.store.set_internal_task_stage(bid, tk, "ready", project_id=pid)
@@ -1817,6 +1836,28 @@ class SupervisorEngine:
                 ui_rework_action = "escalated"
                 if hasattr(self.store, "set_internal_task_stage"):
                     self.store.set_internal_task_stage(bid, tk, "needs_attention", project_id=pid)
+
+            # Persist UI failure verdict BEFORE Telegram notification so delivery errors never lose the event.
+            self.journal.emit(
+                str(uuid4()),
+                "ui_post_merge",
+                "rejected",
+                {
+                    "ok": False,
+                    "summary": hook_res.summary,
+                    "details": hook_res.details[:1000],
+                    "screenshots": list(hook_res.screenshots),
+                    "ui_files": ui_files,
+                    "hard_gate": prof.autonomy.ui_post_merge_hard_gate,
+                    "rework_action": ui_rework_action,
+                    **({"revert": revert_info_ui} if revert_info_ui else {}),
+                },
+                project_id=pid,
+                run_id=rid,
+                task_key=tk,
+                task_version=int(run.get("task_version") or 1),
+            )
+            self.store.set_flag(ui_check_flag, "fail")
 
             type_suffix, problem_line = self._task_notification_context(run)
             rev_prs_ui = revert_info_ui.get("pr_urls") if isinstance(revert_info_ui.get("pr_urls"), dict) else {}
@@ -1843,38 +1884,24 @@ class SupervisorEngine:
                 f"{gate_note_ui}{rework_note_ui}{rev_block_ui}"
             )
             if self.store.get_flag(alert_flag_ui) is None:
-                sent_photo = False
+                sent_ok = False
                 if hook_res.screenshots and self.notify_photo_fn is not None:
                     first_shot = screenshots_dir / hook_res.screenshots[0]
                     if first_shot.is_file() and not first_shot.is_symlink():
                         try:
                             self.notify_photo_fn(first_shot, caption_ui)
-                            sent_photo = True
-                        except Exception:
-                            sent_photo = False
-                if not sent_photo and self.notify_fn is not None:
-                    self.notify_fn(caption_ui)
-                self.store.set_flag(alert_flag_ui, "1")
+                            sent_ok = True
+                        except Exception as exc:
+                            report["errors"].append(f"ui_notify_photo:{rid}: {redact_text(str(exc))[:180]}")
+                if not sent_ok and self.notify_fn is not None:
+                    try:
+                        self.notify_fn(caption_ui)
+                        sent_ok = True
+                    except Exception as exc:
+                        report["errors"].append(f"ui_notify_text:{rid}: {redact_text(str(exc))[:180]}")
+                if sent_ok or (self.notify_photo_fn is None and self.notify_fn is None):
+                    self.store.set_flag(alert_flag_ui, "1")
 
-            self.journal.emit(
-                str(uuid4()),
-                "ui_post_merge",
-                "rejected",
-                {
-                    "ok": False,
-                    "summary": hook_res.summary,
-                    "details": hook_res.details[:1000],
-                    "screenshots": list(hook_res.screenshots),
-                    "ui_files": ui_files,
-                    "hard_gate": prof.autonomy.ui_post_merge_hard_gate,
-                    "rework_action": ui_rework_action,
-                    **({"revert": revert_info_ui} if revert_info_ui else {}),
-                },
-                project_id=pid,
-                run_id=rid,
-                task_key=tk,
-                task_version=int(run.get("task_version") or 1),
-            )
             report["ui_post_merge_checks"].append(
                 {
                     "project_id": pid,

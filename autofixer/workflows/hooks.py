@@ -65,8 +65,10 @@ def validate_hook_screenshots(
     raw_paths: Any,
     screenshots_dir: Path | None,
 ) -> tuple[str, ...]:
-    """Keep only verified regular image files strictly inside `screenshots_dir` (no symlinks/traversal)."""
+    """Keep only verified regular image basenames directly inside `screenshots_dir` (no symlinks/traversal)."""
     if screenshots_dir is None or not isinstance(raw_paths, list):
+        return ()
+    if screenshots_dir.is_symlink():
         return ()
     try:
         root = screenshots_dir.resolve()
@@ -82,7 +84,7 @@ def validate_hook_screenshots(
         if not isinstance(item, str):
             continue
         raw = item.strip()
-        if not raw or raw.startswith("/") or "\\" in raw or ".." in Path(raw).parts:
+        if not raw or "/" in raw or "\\" in raw or ".." in Path(raw).parts:
             continue
         cand = root / raw
         try:
@@ -91,6 +93,8 @@ def validate_hook_screenshots(
             resolved = cand.resolve()
             rel = resolved.relative_to(root).as_posix()
         except (OSError, ValueError):
+            continue
+        if "/" in rel:
             continue
         if resolved.suffix.lower() not in _ALLOWED_SCREENSHOT_EXTS:
             continue

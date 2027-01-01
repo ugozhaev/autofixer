@@ -416,6 +416,7 @@ def build_delivery_status(
     stage_verify_enabled: bool = False,
     post_merge_enabled: bool = False,
     ui_verify_enabled: bool = False,
+    ui_verify_pending: bool = False,
     auto_merge_mode: str = "off",
     auto_merge_paused: bool = False,
 ) -> dict[str, Any] | None:
@@ -512,8 +513,11 @@ def build_delivery_status(
             ui_at = at
             ui_summary = str(det.get("summary") or "")[:240]
             raw_shots = det.get("screenshots")
-            if isinstance(raw_shots, list):
-                ui_screenshots = [str(s).strip() for s in raw_shots if str(s).strip()][:5]
+            ui_screenshots = (
+                [str(s).strip() for s in raw_shots if str(s).strip()][:5]
+                if isinstance(raw_shots, list)
+                else []
+            )
             if state == "deferred":
                 ui_status = "auth_expired" if bool(det.get("auth_expired")) else "deferred"
             elif state == "info" or (bool(det.get("skipped")) and bool(det.get("ok", True))):
@@ -587,6 +591,10 @@ def build_delivery_status(
 
     pr_status = "merged" if is_merged else ("open" if pr_map else "missing")
 
+    if ui_status == "none" and ui_verify_pending and is_merged:
+        ui_status = "pending"
+        ui_phase = "prod"
+
     # Determine concise Russian badge + semantic tone for feed card
     badge = ""
     badge_tone = "queued"
@@ -599,7 +607,7 @@ def build_delivery_status(
     elif ui_status == "auth_expired":
         badge = "UI 🔑"
         badge_tone = "attention"
-    elif ui_status == "deferred":
+    elif ui_status in ("deferred", "pending"):
         badge = "UI ⏳"
         badge_tone = "attention"
     elif is_merged:

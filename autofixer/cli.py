@@ -839,10 +839,18 @@ def _run_poll_cycle(
             receipt_store = ReceiptStore(state_dir / "receipts" / f"{profile.id}.json")
             if receipt_store.is_quarantined(candidate.key):
                 continue
-            claimed_tuple = poller.claim_with_lease(bid, candidate)
+            rework_flag_key = f"rework_after_merge:{bid}:{candidate.key}"
+            is_post_merge_rework = store.get_flag(rework_flag_key) is not None
+            claimed_tuple = poller.claim_with_lease(
+                bid,
+                candidate,
+                allow_closed_rework=is_post_merge_rework,
+            )
             if claimed_tuple is None:
                 continue
             claimed, lease, _ = claimed_tuple
+            if is_post_merge_rework:
+                store.delete_flag(rework_flag_key)
             store.set_internal_task_stage(
                 bid,
                 claimed.key,

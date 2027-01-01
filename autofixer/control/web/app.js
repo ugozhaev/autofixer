@@ -858,7 +858,7 @@
         ? "done"
         : ui.status === "failed"
           ? "problem"
-          : ui.status === "deferred" || ui.status === "auth_expired"
+          : ui.status === "deferred" || ui.status === "auth_expired" || ui.status === "pending"
             ? "attention"
             : "muted";
     const uiLabel =
@@ -868,9 +868,29 @@
           ? "UI ✗"
           : ui.status === "auth_expired"
             ? "UI 🔑"
-            : ui.status === "deferred"
+            : ui.status === "deferred" || ui.status === "pending"
               ? "UI ⏳"
               : "UI —";
+
+    async function openUiArtifact(url) {
+      try {
+        const headers = {};
+        const t = token();
+        if (t) headers.Authorization = "Bearer " + t;
+        const resp = await fetch(url, { credentials: "same-origin", headers });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const blob = await resp.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        window.open(blobUrl, "_blank", "noopener,noreferrer");
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      } catch (err) {
+        if (typeof setStatus === "function") {
+          setStatus(`Не удалось открыть скриншот: ${err.message || err}`, true);
+        }
+      }
+    }
 
     if (uiHasStep && (ui.summary || (Array.isArray(ui.screenshots) && ui.screenshots.length))) {
       const uiPhase = ui.phase === "staging" ? "стенд" : ui.phase === "prod" ? "прод" : "";
@@ -883,22 +903,27 @@
           ...(shots.length && runId
             ? [
                 " · ",
-                ...shots.map((shot, idx) =>
-                  h(
+                ...shots.map((shot, idx) => {
+                  const artUrl = `/api/v1/runs/${encodeURIComponent(runId)}/ui-artifacts/${encodeURIComponent(shot)}`;
+                  return h(
                     "span",
                     {},
                     idx > 0 ? ", " : "",
                     h(
                       "a",
                       {
-                        href: `/api/v1/runs/${encodeURIComponent(runId)}/ui-artifacts/${encodeURIComponent(shot)}`,
+                        href: artUrl,
                         target: "_blank",
                         rel: "noopener noreferrer",
+                        onClick: (ev) => {
+                          ev.preventDefault();
+                          openUiArtifact(artUrl);
+                        },
                       },
                       `📷 ${shot}`
                     )
-                  )
-                ),
+                  );
+                }),
               ]
             : [])
         )

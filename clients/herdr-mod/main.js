@@ -3255,7 +3255,7 @@ export default class AutofixerPanel extends View {
                         ? "UI ✗"
                         : ui.status === "auth_expired"
                           ? "UI 🔑"
-                          : ui.status === "deferred"
+                          : ui.status === "deferred" || ui.status === "pending"
                             ? "UI ⏳"
                             : "UI —",
                   col: toneCol(
@@ -3263,7 +3263,7 @@ export default class AutofixerPanel extends View {
                       ? "done"
                       : ui.status === "failed"
                         ? "problem"
-                        : ui.status === "deferred" || ui.status === "auth_expired"
+                        : ui.status === "deferred" || ui.status === "auth_expired" || ui.status === "pending"
                           ? "attention"
                           : "muted"
                   ),

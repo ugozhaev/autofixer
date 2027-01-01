@@ -3137,7 +3137,11 @@ class StateStore:
             if existing is not None:
                 ex = dict(existing)
                 eff_pid = str(ex.get("project_id") or "") or project_id
-                eff_stage = "done" if is_closed else str(ex.get("stage") or "unlabeled")
+                rework_row = self._conn.execute(
+                    "SELECT 1 FROM runtime_flags WHERE flag_key = ?",
+                    (f"rework_after_merge:{board_id}:{task_key}",),
+                ).fetchone()
+                eff_stage = "done" if (is_closed and rework_row is None) else str(ex.get("stage") or "unlabeled")
                 eff_title = clean_title or str(ex.get("title") or "")
                 eff_desc = clean_desc or str(ex.get("description") or "")
                 eff_url = clean_url or str(ex.get("ticket_url") or "")

@@ -1153,6 +1153,7 @@ class TestSupervisor(unittest.TestCase):
 
     def test_cleanup_prunes_expired_ui_artifacts(self):
         import os
+        import shutil
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1189,6 +1190,134 @@ class TestSupervisor(unittest.TestCase):
                 self.assertEqual(r2["removed_ui_artifacts"], 1)
                 self.assertFalse(mid_dir.exists())
                 self.assertTrue(fresh_dir.exists())
+
+                # Symlinked ui-artifacts root must NEVER be traversed or pruned
+                ext_target = root / "external_dir"
+                ext_child = ext_target / "old-important"
+                ext_child.mkdir(parents=True)
+                os.utime(ext_child, (old_ts, old_ts))
+                shutil.rmtree(ui_root)
+                ui_root.symlink_to(ext_target)
+                r3 = sup._cleanup_workspaces_and_orphans(now_dt, aggressive_disk=True, prune_git_worktrees=False)
+                self.assertEqual(r3["removed_ui_artifacts"], 0)
+                self.assertTrue(ext_child.exists())
+            finally:
+                store.close()
+
+    def test_ui_post_merge_codex_regressions_rework_claim_notify_err_and_dedup_revert(self):
+        from unittest.mock import patch
+        from autofixer.core.models import AutonomyPolicy
+        from autofixer.trackers.poller import MultiBoardPoller
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "web"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "views").mkdir()
+            (repo / "views/form.html").write_text("<div>ok</div>\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+            sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+            seen_payloads = root / "seen.jsonl"
+            ui_script = root / "ui_fail.py"
+            ui_script.write_text(
+                "import json, pathlib, sys\n"
+                "p = json.load(sys.stdin)\n"
+                f"with pathlib.Path({str(seen_payloads)!r}).open('a', encoding='utf-8') as f: f.write(json.dumps(p) + '\\n')\n"
+                "print(json.dumps({'ok': False, 'summary': 'Broken form', 'details': 'ReferenceError'}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="WEB", done="DONE"))
+                tracker.seed(Task(board_id="b1", key="WEB-R1", version=1, title="Closed bug", description="", status="DONE"))
+                tracker.seed(Task(board_id="b1", key="WEB-R2", version=1, title="Escalated bug", description="", status="DONE"))
+                profile = ProjectProfile(
+                    id="web",
+                    tracker=tracker.config,
+                    repos={"web": RepoConfig("web", repo, base="main")},
+                    autonomy=AutonomyPolicy(
+                        auto_merge="safe",
+                        post_merge_check_cmd='python3 -c \'import json; print(json.dumps({"ok": False, "summary": "PHP Fatal"}))\'',
+                        post_merge_check_delays_min=(10,),
+                        ui_path_patterns=("views/**",),
+                        ui_post_merge_cmd=f"python3 {ui_script}",
+                        ui_post_merge_delay_min=10,
+                        ui_post_merge_always=True,
+                        ui_post_merge_hard_gate=True,
+                        auto_revert_on_post_merge_failure=True,
+                    ),
+                )
+                ts_20m = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+                ui_diff = "--- a/views/form.html\n+++ b/views/form.html\n@@ -1 +1 @@\n-<div>ok</div>\n+<div>bad</div>\n"
+                store.upsert_run(
+                    run_id="r-rework", project_id="web", board_id="b1", task_key="WEB-R1", task_version=1,
+                    status="merged", branch="repair/r1", repos={"web": sha}, diff_text=ui_diff,
+                )
+                store.set_internal_task_stage("b1", "WEB-R1", "done", project_id="web", board_status="DONE")
+                # Pre-exhaust rework flag for WEB-R2 so it escalates to needs_attention
+                store.set_flag("supervisor:ui_post_merge_requeue:web:WEB-R2", "1")
+                store.set_flag("supervisor:post_merge:r-esc:10", "ok")
+                store.upsert_run(
+                    run_id="r-esc", project_id="web", board_id="b1", task_key="WEB-R2", task_version=1,
+                    status="merged", branch="repair/r2", repos={"web": sha}, diff_text=ui_diff,
+                )
+                store.set_internal_task_stage("b1", "WEB-R2", "done", project_id="web", board_status="DONE")
+                for rid in ("r-rework", "r-esc"):
+                    store._conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (ts_20m, rid))
+                store._conn.commit()
+
+                def _boom_notify(_msg: str) -> None:
+                    raise OSError("telegram timeout")
+
+                sup = SupervisorEngine(
+                    store=store, journal=journal, budgets=budgets,
+                    profiles=[profile], trackers_by_board={"b1": tracker},
+                    notify_fn=_boom_notify, state_dir=root,
+                    disk_check_fn=lambda: {"ok": True},
+                )
+                with patch(
+                    "autofixer.workflows.supervisor.create_revert_pr_chain",
+                    return_value={"ok": True, "errors": [], "pr_urls": {"web": "https://example.org/revert/1"}},
+                ) as mock_rev:
+                    # Step 3b raises in notify_fn? No, test UI step specifically by marking 3b ok on r-esc and letting 3b+3d both run on r-rework
+                    sup.store.set_flag("supervisor:post_merge_alert:r-rework:10", "1")
+                    sup.sweep(apply=True)
+                    # Even though BOTH Step 3b and Step 3d rejected r-rework, create_revert_pr_chain is called ONCE for r-rework (+ once for r-esc)
+                    rev_rids = [call.kwargs["run"]["run_id"] for call in mock_rev.call_args_list]
+                    self.assertEqual(rev_rids.count("r-rework"), 1)
+
+                # 1) Notification failure did NOT drop ui_post_merge rejected event; alert flag remains unset
+                evs_r1 = [e for e in store.list_events(run_id="r-rework", limit=30) if e["stage"] == "ui_post_merge"]
+                self.assertTrue(any(e["state"] == "rejected" for e in evs_r1))
+                self.assertEqual(store.get_flag("supervisor:ui_post_merge:r-rework"), "fail")
+                self.assertIsNone(store.get_flag("supervisor:ui_post_merge_alert:r-rework"))
+
+                # 2) Payload included unified_diff
+                import json as _json
+                payloads = [_json.loads(ln) for ln in seen_payloads.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertTrue(all("<div>bad</div>" in p.get("unified_diff", "") for p in payloads))
+
+                # 3) Requeued closed ticket stays ready across sync_external_task and is claimable ONLY with allow_closed_rework=True
+                self.assertIsNotNone(store.get_flag("rework_after_merge:b1:WEB-R1"))
+                store.sync_external_task("b1", "WEB-R1", board_status="DONE")
+                self.assertEqual(store.get_internal_task("b1", "WEB-R1")["stage"], "ready")
+                poller = MultiBoardPoller([tracker])
+                t_r1 = tracker.get_task("WEB-R1")
+                self.assertIsNone(poller.claim_with_lease("b1", t_r1, allow_closed_rework=False))
+                self.assertIsNotNone(poller.claim_with_lease("b1", t_r1, allow_closed_rework=True))
+
+                # 4) Escalated needs_attention preserves task_context after cleanup in the same sweep
+                self.assertEqual(store.get_internal_task("b1", "WEB-R2")["stage"], "needs_attention")
+                ctx_esc = store.get_task_context("web", "WEB-R2")
+                self.assertIsNotNone(ctx_esc)
+                assert ctx_esc is not None
+                self.assertIn("Broken form", str(ctx_esc.get("handoff_summary") or ""))
             finally:
                 store.close()
 

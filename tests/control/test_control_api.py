@@ -3019,6 +3019,34 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(len(sent_json), 1)
             self.assertEqual(sent_json[0][0], "sendMessage")
             self.assertEqual(sent_json[0][1]["text"], "Fallback caption")
+
+            # (d) Merged eligible UI run with no UI events yet reports ui_verify.status == "pending" & stale screenshots reset on newer event
+            store.upsert_run(
+                run_id="r-pend", project_id="p-ui", board_id="b-ui", task_key="UI-PEND",
+                task_version=1, work_type="bug", status="merged",
+                branch="repair/ui-pend", pr_urls={"web": "https://example.org/pr/pend"},
+                diff_text="--- a/views/btn.html\n+++ b/views/btn.html\n@@ -1 +1 @@\n-a\n+b\n",
+            )
+            feed_p = {t["task_key"]: t for t in service.list_tasks(read_auth, limit=30)["tasks"]}
+            self.assertEqual(feed_p["UI-PEND"]["delivery_status"]["ui_verify"]["status"], "pending")
+            self.assertIn("UI ⏳", feed_p["UI-PEND"]["delivery_status"]["badge"])
+            det_p = service.get_task_detail(read_auth, "p-ui", "UI-PEND")["task"]["delivery_status"]
+            self.assertEqual(det_p["ui_verify"]["status"], "pending")
+
+            # Newer deferred event clears stale screenshots from earlier staging event
+            journal.emit(
+                str(uuid4()), "ui_stage_verify", "confirmed",
+                {"ok": True, "summary": "stg ok", "screenshots": ["old_stg.png"]},
+                project_id="p-ui", run_id="r-pend", task_key="UI-PEND", task_version=1,
+            )
+            journal.emit(
+                str(uuid4()), "ui_post_merge", "deferred",
+                {"ok": False, "auth_expired": True, "summary": "cookie expired"},
+                project_id="p-ui", run_id="r-pend", task_key="UI-PEND", task_version=1,
+            )
+            det_p2 = service.get_task_detail(read_auth, "p-ui", "UI-PEND")["task"]["delivery_status"]
+            self.assertEqual(det_p2["ui_verify"]["status"], "auth_expired")
+            self.assertEqual(det_p2["ui_verify"]["screenshots"], [])
             store.close()
 
 

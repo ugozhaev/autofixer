@@ -27,6 +27,7 @@ from ..observability.store import ACTIVE_LIVE_SESSION_STATUSES, TERMINAL_BOARD_S
 from ..trackers.base import ConflictError
 from ..triage.classifier import TaskClassifier
 from ..vcs.merge import execute_run_merge_chain, preflight_run_merge_chain
+from ..workflows.hooks import match_ui_files
 from ..workflows.stages import cleanup_session_runtime_dirs
 from .dialog_usage import collect_session_usage_delta, session_marker
 from .health import ServiceHealthMonitor
@@ -980,6 +981,24 @@ class ControlService:
                 ev_det: dict[str, Any] = raw_ev_det if isinstance(raw_ev_det, dict) else {}
                 if ev_det.get("eligible") is False:
                     gate_reason = str(ev_det.get("reason") or "")
+            ui_pending_feed = False
+            if (
+                prof_obj is not None
+                and st == "merged"
+                and prof_obj.autonomy.ui_post_merge_cmd
+                and prof_obj.autonomy.ui_path_patterns
+                and self.store.get_flag(f"supervisor:ui_post_merge:{run_id}") is None
+            ):
+                raw_diff_feed = str(latest.get("diff_text") or "")
+                if not raw_diff_feed:
+                    full_r = self.store.get_run(run_id)
+                    raw_diff_feed = str((full_r or {}).get("diff_text") or "")
+                diff_files_feed = [
+                    ln[6:].strip()
+                    for ln in raw_diff_feed.splitlines()
+                    if ln.startswith("+++ b/") and ln[6:].strip() != "/dev/null"
+                ]
+                ui_pending_feed = bool(match_ui_files(diff_files_feed, prof_obj.autonomy.ui_path_patterns))
             delivery_st = build_delivery_status(
                 events=delivery_events_by_run.get(run_id, []),
                 run_status=st,
@@ -993,6 +1012,7 @@ class ControlService:
                     if prof_obj is not None
                     else False
                 ),
+                ui_verify_pending=ui_pending_feed,
                 auto_merge_mode=prof_obj.autonomy.auto_merge if prof_obj is not None else "off",
                 auto_merge_paused=cb_paused_projects.get(pid, False),
             )
@@ -1533,6 +1553,21 @@ class ControlService:
             if hasattr(self.store, "get_delivery_events_for_runs")
             else []
         )
+        det_ui_pending = False
+        if (
+            prof is not None
+            and str(latest.get("status") or "") == "merged"
+            and prof.autonomy.ui_post_merge_cmd
+            and prof.autonomy.ui_path_patterns
+            and self.store.get_flag(f"supervisor:ui_post_merge:{latest['run_id']}") is None
+        ):
+            full_latest = self.store.get_run(str(latest["run_id"]))
+            diff_files_det = [
+                ln[6:].strip()
+                for ln in str((full_latest or {}).get("diff_text") or "").splitlines()
+                if ln.startswith("+++ b/") and ln[6:].strip() != "/dev/null"
+            ]
+            det_ui_pending = bool(match_ui_files(diff_files_det, prof.autonomy.ui_path_patterns))
         det_delivery_st = build_delivery_status(
             events=det_delivery_events,
             run_status=str(latest.get("status") or ""),
@@ -1546,6 +1581,7 @@ class ControlService:
                 if prof is not None
                 else False
             ),
+            ui_verify_pending=det_ui_pending,
             auto_merge_mode=prof.autonomy.auto_merge if prof is not None else "off",
             auto_merge_paused=bool(self.store.get_flag(f"auto_merge_paused:{project_id}")),
         )
