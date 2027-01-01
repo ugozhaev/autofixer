@@ -1529,6 +1529,121 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_stale_checkpoint_discarded_when_base_branch_moves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            _init_repo(
+                repo,
+                {
+                    "src/app.py": "BASE = 1\n",
+                    "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            base_repo = RepoConfig(
+                alias="app",
+                path=repo,
+                base="main",
+                read_paths=("src/**", "tests/**"),
+                verify_commands=("python3 -m unittest discover -s tests",),
+            )
+            catalog = ModelCatalog(tiers={"w1": TierSpec("w1", "fake", "m-w")}, network=NetworkConfig())
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                profile = ProjectProfile(
+                    id="p-cp",
+                    tracker=TrackerConfig(board_id="b1", type="memory"),
+                    repos={"app": base_repo},
+                    models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=2),
+                    autonomy=AutonomyPolicy(auto_merge="off"),
+                )
+
+                # Run 1: worker edits src/app.py then hits transient LLM error -> saves checkpoint on commit A
+                class _OutageRun1(ModelRouter):
+                    def invoke(self, *, agentic=None, **_kw):
+                        assert agentic is not None
+                        (agentic.workspace_dir / "app/src/app.py").write_text("BASE = 1\nFIX_OLD = True\n", encoding="utf-8")
+                        raise OSError("agy exited with status 3: upgrade your subscription")
+
+                eng1 = WorkflowEngine(
+                    router=_OutageRun1(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out1 = eng1.execute(
+                    profile,
+                    Task(board_id="b1", key="CP-1", version=1, title="Checkpoint test", description="Fix", status="TO DO"),
+                )
+                self.assertEqual(out1.status, "deferred_infra")
+                self.assertIsNotNone(store.get_flag("checkpoint:p-cp:CP-1"))
+
+                # Clear LLM backoff; first verify same-base run DOES preserve checkpoint
+                from autofixer.core.resilience import clear_backoff_flag
+                clear_backoff_flag(store, "infra_backoff:llm")
+                clear_backoff_flag(store, "infra_backoff:p-cp:CP-1")
+
+                seen_same_base: list[str] = []
+
+                class _SameBaseInspect(ModelRouter):
+                    def invoke(self, *, agentic=None, **_kw):
+                        assert agentic is not None
+                        seen_same_base.append((agentic.workspace_dir / "app/src/app.py").read_text(encoding="utf-8"))
+                        raise OSError("agy exited with status 3: upgrade your subscription")
+
+                eng_same = WorkflowEngine(
+                    router=_SameBaseInspect(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                eng_same.execute(
+                    profile,
+                    Task(board_id="b1", key="CP-1", version=1, title="Checkpoint test", description="Fix", status="TO DO"),
+                )
+                self.assertIn("FIX_OLD = True", seen_same_base[0])
+
+                # Now main advances with a new merged PR commit B!
+                (repo / "src/app.py").write_text("BASE = 1\nNEW_MASTER_FEATURE = True\n", encoding="utf-8")
+                git_run(repo, "add", "-A")
+                git_run(repo, "commit", "-m", "new master feature")
+
+                clear_backoff_flag(store, "infra_backoff:llm")
+                clear_backoff_flag(store, "infra_backoff:p-cp:CP-1")
+
+                seen_new_base: list[str] = []
+
+                class _NewBaseInspect(ModelRouter):
+                    def invoke(self, *, agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nOK"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                        assert agentic is not None
+                        cur = (agentic.workspace_dir / "app/src/app.py").read_text(encoding="utf-8")
+                        seen_new_base.append(cur)
+                        (agentic.workspace_dir / "app/src/app.py").write_text(cur + "FIX_CLEAN = True\n", encoding="utf-8")
+                        return ProviderResult(reply={"text": "Applied fix cleanly on top of new master"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
+
+                eng2 = WorkflowEngine(
+                    router=_NewBaseInspect(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out2 = eng2.execute(
+                    profile,
+                    Task(board_id="b1", key="CP-1", version=1, title="Checkpoint test", description="Fix", status="TO DO"),
+                )
+                self.assertEqual(out2.status, "published")
+                self.assertIn("NEW_MASTER_FEATURE = True", seen_new_base[0])
+                self.assertNotIn("FIX_OLD = True", seen_new_base[0])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

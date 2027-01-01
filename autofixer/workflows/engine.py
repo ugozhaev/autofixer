@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 import inspect
+import json
 from pathlib import Path
 import subprocess
 import time
@@ -235,12 +236,39 @@ class WorkflowEngine:
         )
         return replace(task, comments=merged_comments)
 
-    def _load_saved_checkpoint(self, profile: ProjectProfile, task_key: str) -> PatchSet | None:
+    def _load_saved_checkpoint(
+        self,
+        profile: ProjectProfile,
+        task_key: str,
+        *,
+        current_bases: dict[str, str] | None = None,
+        fallback_bases: dict[str, str] | None = None,
+    ) -> PatchSet | None:
         if not hasattr(self.store, "load_patch_checkpoint"):
             return None
         saved = self.store.load_patch_checkpoint(profile.id, task_key)
         if not saved:
             return None
+        if current_bases:
+            cp_bases: dict[str, str] = {}
+            if hasattr(self.store, "get_flag"):
+                raw_b = self.store.get_flag(f"checkpoint_bases:{profile.id}:{task_key}")
+                if raw_b:
+                    try:
+                        parsed_b = json.loads(raw_b)
+                        if isinstance(parsed_b, dict):
+                            cp_bases = {str(k): str(v) for k, v in parsed_b.items() if str(v)}
+                    except Exception:
+                        cp_bases = {}
+            if not cp_bases and fallback_bases:
+                cp_bases = {str(k): str(v) for k, v in fallback_bases.items() if str(v)}
+            for alias in saved:
+                cur_sha = current_bases.get(alias)
+                if cur_sha and cp_bases.get(alias) != cur_sha:
+                    # Base branch moved since this full-file checkpoint was saved: discard stale snapshot
+                    # so we never revert merged commits from master (handoff_summary is still preserved).
+                    self._clear_checkpoint(profile, task_key)
+                    return None
         valid_files: dict[str, dict[str, str]] = {}
         for alias, rel_map in saved.items():
             repo_cfg = profile.repos.get(alias)
@@ -254,13 +282,27 @@ class WorkflowEngine:
                     continue
         return PatchSet(files_by_repo=valid_files) if valid_files else None
 
-    def _persist_checkpoint(self, profile: ProjectProfile, task_key: str, patch: PatchSet | None) -> None:
+    def _persist_checkpoint(
+        self,
+        profile: ProjectProfile,
+        task_key: str,
+        patch: PatchSet | None,
+        *,
+        bases: dict[str, str] | None = None,
+    ) -> None:
         if patch is not None and patch.files_by_repo and hasattr(self.store, "save_patch_checkpoint"):
             self.store.save_patch_checkpoint(profile.id, task_key, patch.files_by_repo)
+            if bases and hasattr(self.store, "set_flag"):
+                self.store.set_flag(
+                    f"checkpoint_bases:{profile.id}:{task_key}",
+                    json.dumps(bases, ensure_ascii=False, sort_keys=True),
+                )
 
     def _clear_checkpoint(self, profile: ProjectProfile, task_key: str) -> None:
         if hasattr(self.store, "clear_patch_checkpoint"):
             self.store.clear_patch_checkpoint(profile.id, task_key)
+        if hasattr(self.store, "delete_flag"):
+            self.store.delete_flag(f"checkpoint_bases:{profile.id}:{task_key}")
 
     def _build_conflict_plan(
         self,
@@ -827,7 +869,7 @@ class WorkflowEngine:
         ) -> WorkflowOutcome:
             clean_reason = redact_text(reason)[:280]
             if checkpoint_patch is not None and conflict_plan is None:
-                self._persist_checkpoint(profile, task.key, checkpoint_patch)
+                self._persist_checkpoint(profile, task.key, checkpoint_patch, bases=bases_map)
             if bases_map is not None:
                 _save_task_ctx(bases=bases_map)
             task_bo = record_backoff_failure(
@@ -954,7 +996,16 @@ class WorkflowEngine:
                         )
                         _sync_stage("fixing", "conflict-start")
                     max_attempts = profile.models.max_attempts
-                    last_patch: PatchSet | None = None if conflict_plan is not None else self._load_saved_checkpoint(profile, task.key)
+                    last_patch: PatchSet | None = (
+                        None
+                        if conflict_plan is not None
+                        else self._load_saved_checkpoint(
+                            profile,
+                            task.key,
+                            current_bases=ws.bases,
+                            fallback_bases=saved_base_commits,
+                        )
+                    )
                     pending_resume = dict(resume_session) if resume_session is not None else None
 
                     for attempt in range(1, max_attempts + 1):
@@ -1264,7 +1315,7 @@ class WorkflowEngine:
                                         try:
                                             partial = collect_patch_from_dir(profile, ws.files_by_repo(), active_session_dir / "workspace")
                                             if conflict_plan is None:
-                                                self._persist_checkpoint(profile, task.key, partial)
+                                                self._persist_checkpoint(profile, task.key, partial, bases=ws.bases)
                                         except ValueError:
                                             pass
                                     pause_summary = "Сессия на паузе (ожидает оператора)"
@@ -1324,7 +1375,7 @@ class WorkflowEngine:
                                 except PartialAgenticEditError as exc:
                                     last_patch = exc.patch
                                     if conflict_plan is None:
-                                        self._persist_checkpoint(profile, task.key, exc.patch)
+                                        self._persist_checkpoint(profile, task.key, exc.patch, bases=ws.bases)
                                     last_error = str(exc)
                                     llm_kind = classify_error(exc, text=last_error, llm_context=True)
                                     is_mid_run_turn_timeout = (
@@ -1389,7 +1440,7 @@ class WorkflowEngine:
 
                         changed_qpaths = sorted(f"{r}/{p}" for r, m in patch.files_by_repo.items() for p in m)
                         if conflict_plan is None:
-                            self._persist_checkpoint(profile, task.key, patch)
+                            self._persist_checkpoint(profile, task.key, patch, bases=ws.bases)
                         self.journal.emit(
                             run_id, "edit", "confirmed",
                             {
@@ -1806,7 +1857,7 @@ class WorkflowEngine:
                                 raise
                             drift_msg = str(pub_exc)
                             if conflict_plan is None:
-                                self._persist_checkpoint(profile, task.key, patch)
+                                self._persist_checkpoint(profile, task.key, patch, bases=ws.bases)
                             handoff_summary = build_handoff_summary(
                                 task_key=task.key,
                                 cause=last_cause,
