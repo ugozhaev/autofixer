@@ -42,7 +42,7 @@ from ..vcs.publish import (
     publish_merge_resolution,
     publish_multi_repo,
 )
-from ..vcs.workspace import MultiRepoWorkspace, open_multi_repo_workspace
+from ..vcs.workspace import MultiRepoWorkspace, git_run, open_multi_repo_workspace
 from .hooks import match_ui_files, run_external_check_hook
 from .reviewer import IndependentReviewer, MAX_REVIEWER_SESSION_TURNS
 from .stages import (
@@ -347,11 +347,29 @@ class WorkflowEngine:
                 seeds[alias] = seed
         if not seeds:
             return None
+        old_commits: dict[str, str] = {}
+        for alias in seed_aliases:
+            if alias in seeds:
+                old_commits[alias] = seeds[alias].old_branch_sha
+                continue
+            prior_sha = ""
+            try:
+                prior_sha = git_run(
+                    profile.repos[alias].path.resolve(),
+                    "rev-parse",
+                    "--verify",
+                    f"refs/heads/{prior_branch}",
+                    timeout=10,
+                ).decode("utf-8").strip()
+            except (OSError, subprocess.SubprocessError):
+                prior_sha = str(prior_repos.get(alias) or "").strip()
+            if prior_sha:
+                old_commits[alias] = prior_sha
         return _ConflictPlan(
             branch=prior_branch,
             prior_pr_urls=prior_pr_urls,
             prior_repos=prior_repos,
-            old_commits={a: s.old_branch_sha for a, s in seeds.items()},
+            old_commits=old_commits,
             seeds=seeds,
             seed_overlay={a: dict(s.merged_files) for a, s in seeds.items()},
             context={
@@ -1871,7 +1889,24 @@ class WorkflowEngine:
                             )
                         except ValueError as pub_exc:
                             if "base branch drifted" not in str(pub_exc):
-                                raise
+                                pub_err = redact_text(str(pub_exc))[:400]
+                                self.journal.emit(
+                                    str(uuid4()), "publish", "rejected", {"error": pub_err},
+                                    project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
+                                )
+                                fail_summary = f"Ошибка публикации патча: {pub_err}"
+                                self.store.upsert_run(
+                                    run_id=run_id, project_id=profile.id, board_id=task.board_id,
+                                    task_key=task.key, task_version=task.version, work_type=work_type, complexity=complexity,
+                                    status="failed", summary=fail_summary, task_title=task.title,
+                                    tokens_used=total_tokens, cost_usd=total_cost, is_backlog=is_backlog,
+                                )
+                                _sync_stage("needs_attention", f"publish-error-{attempt}")
+                                return WorkflowOutcome(
+                                    run_id=run_id, status="failed", summary=fail_summary,
+                                    attempts=attempt, tokens_used=total_tokens, cost_usd=total_cost,
+                                    final_task=task,
+                                )
                             drift_msg = str(pub_exc)
                             if conflict_plan is None:
                                 self._persist_checkpoint(profile, task.key, patch, bases=ws.bases)
@@ -1905,6 +1940,9 @@ class WorkflowEngine:
                             )
 
                         self._clear_checkpoint(profile, task.key)
+                        if hasattr(self.store, "delete_flag"):
+                            self.store.delete_flag(f"supervisor:crash_requeue:{profile.id}:{task.key}:{task.version}")
+                            self.store.delete_flag(f"supervisor:crash_escalated:{profile.id}:{task.key}:{task.version}")
                         outcome = self._maybe_auto_merge(
                             profile=profile,
                             task=task,

@@ -3211,7 +3211,9 @@ export default class AutofixerPanel extends View {
                               ? "Ручной мердж"
                               : mg.status === "blocked"
                                 ? "Мердж ✗"
-                                : "Ждёт мерджа",
+                                : mg.status === "none"
+                                  ? "Мердж —"
+                                  : "Ждёт мерджа",
                   col: toneCol(
                     mg.status === "auto_merged" || mg.status === "merged"
                       ? "done"

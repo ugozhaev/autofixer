@@ -552,10 +552,18 @@ def build_delivery_status(
     deferred_cnt = sum(1 for c in checks if c.get("deferred"))
     expected_cnt = len(expected_post_merge_windows) if post_merge_enabled else 0
 
+    is_failed_unpub = (
+        (not is_merged)
+        and (not pr_map)
+        and (r_st in ("failed", "rejected", "error", "budget_exhausted") or s_st in ("needs_attention", "failed"))
+    )
+
     if is_merged:
         merge_status = (
             "auto_merged" if merged_actor in ("autofixer:auto_merge", "supervisor:auto_merge") else "merged"
         )
+    elif is_failed_unpub:
+        merge_status = "none"
     elif auto_merge_paused and auto_merge_mode != "off":
         merge_status = "paused"
     elif gate_eligible is False:
@@ -649,6 +657,8 @@ def build_delivery_status(
         elif pr_status == "missing" and s_st == "ready_to_merge":
             badge = "Нет PR"
             badge_tone = "problem"
+        elif is_failed_unpub:
+            badge = ""
         elif stage_status == "passed":
             badge = "Стенд ✓ · UI ✓" if ui_status == "passed" else "Стенд ✓"
             badge_tone = "done"

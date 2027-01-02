@@ -3047,6 +3047,21 @@ class TestControlApi(unittest.TestCase):
             det_p2 = service.get_task_detail(read_auth, "p-ui", "UI-PEND")["task"]["delivery_status"]
             self.assertEqual(det_p2["ui_verify"]["status"], "auth_expired")
             self.assertEqual(det_p2["ui_verify"]["screenshots"], [])
+
+            # (e) Failed/needs_attention run with no PR must NOT show green "Стенд ✓" badge or merge.status == "ready"
+            store.upsert_run(
+                run_id="r-fail-stg", project_id="p-ui", board_id="b-ui", task_key="UI-FAIL-STG",
+                task_version=1, work_type="bug", status="failed", summary="Publish crashed",
+            )
+            store.set_internal_task_stage("b-ui", "UI-FAIL-STG", "needs_attention", project_id="p-ui")
+            journal.emit(
+                str(uuid4()), "stage_verify", "confirmed",
+                {"ok": True, "summary": "Staging ok"},
+                project_id="p-ui", run_id="r-fail-stg", task_key="UI-FAIL-STG", task_version=1,
+            )
+            det_fs = service.get_task_detail(read_auth, "p-ui", "UI-FAIL-STG")["task"]["delivery_status"]
+            self.assertEqual(det_fs["merge"]["status"], "none")
+            self.assertEqual(det_fs["badge"], "")
             store.close()
 
 

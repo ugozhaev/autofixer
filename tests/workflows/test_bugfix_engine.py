@@ -1644,6 +1644,111 @@ class TestWorkflowEngine(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_multi_repo_conflict_resolution_handles_edits_in_non_conflicting_sibling_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            web_repo = root / "web"
+            node_repo = root / "node3"
+            _init_repo(
+                web_repo,
+                {
+                    "src/task.py": "VAL = 1\n",
+                    "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            _init_repo(
+                node_repo,
+                {
+                    "src/worker.py": "VER = 1\n",
+                    "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                },
+            )
+            profile = ProjectProfile(
+                id="p-mr",
+                tracker=TrackerConfig(board_id="b1", type="memory"),
+                repos={
+                    "web": RepoConfig(
+                        alias="web",
+                        path=web_repo,
+                        base="main",
+                        read_paths=("src/**", "tests/**"),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                    ),
+                    "node3": RepoConfig(
+                        alias="node3",
+                        path=node_repo,
+                        base="main",
+                        read_paths=("src/**", "tests/**"),
+                        verify_commands=("python3 -m unittest discover -s tests",),
+                    ),
+                },
+                models=ModelPolicy(worker="w1", reviewer="w1", fast="w1", max_attempts=2),
+                autonomy=AutonomyPolicy(auto_merge="off"),
+            )
+            # Publish initial multi-repo branch touching BOTH web and node3
+            with open_multi_repo_workspace(profile, "MR-1", 1) as ws1:
+                p1 = apply_edits(
+                    profile,
+                    ws1.files_by_repo(),
+                    [
+                        FileEdit("web", "src/task.py", "VAL = 1", "VAL = 2"),
+                        FileEdit("node3", "src/worker.py", "VER = 1", "VER = 2"),
+                    ],
+                )
+                pub1 = publish_multi_repo(profile, ws1.bases, p1, "MR-1", 1)
+
+            # Advance ONLY web main to create a conflict in web, while node3 stays conflict-free!
+            (web_repo / "src/task.py").write_text("VAL = 99\n", encoding="utf-8")
+            git_run(web_repo, "add", "-A")
+            git_run(web_repo, "commit", "-m", "conflicting web change")
+
+            catalog = ModelCatalog(tiers={"w1": TierSpec("w1", "fake", "m-w")}, network=NetworkConfig())
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="worker")
+                budgets = BudgetManager(store)
+                store.upsert_run(
+                    run_id="r-prev",
+                    project_id="p-mr",
+                    board_id="b1",
+                    task_key="MR-1",
+                    task_version=1,
+                    status="pr_conflict",
+                    branch=pub1.branch,
+                    repos=pub1.commits,
+                    pr_urls={"web": "https://example.org/web/pr/1", "node3": "https://example.org/node3/pr/1"},
+                )
+                store.set_flag("supervisor:crash_requeue:p-mr:MR-1:1", "2")
+                store.set_flag("supervisor:crash_escalated:p-mr:MR-1:1", "1")
+
+                class _ConflictEditBothRouter(ModelRouter):
+                    def invoke(self, *, agentic=None, stage="", **_kw):
+                        if stage == "review":
+                            return ProviderResult(reply={"text": "APPROVE\nClean"}, metadata={}, input_tokens=10, output_tokens=5), 0.01
+                        assert agentic is not None
+                        (agentic.workspace_dir / "web/src/task.py").write_text("VAL = 101\n", encoding="utf-8")
+                        (agentic.workspace_dir / "node3/src/worker.py").write_text("VER = 3\n", encoding="utf-8")
+                        return ProviderResult(reply={"text": "Resolved web conflict and adjusted node3"}, metadata={}, input_tokens=20, output_tokens=10), 0.01
+
+                eng = WorkflowEngine(
+                    router=_ConflictEditBothRouter(catalog, lambda t: FakeProvider(lambda p, s: {}, model=t.model), budgets=budgets),
+                    runner=LocalSandboxRunner(),
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                )
+                out = eng.execute(
+                    profile,
+                    Task(board_id="b1", key="MR-1", version=1, title="Multi-repo conflict", description="Fix", status="TO DO"),
+                )
+                self.assertEqual(out.status, "published")
+                self.assertIn("web", out.commits)
+                self.assertIn("node3", out.commits)
+                self.assertIsNone(store.get_flag("supervisor:crash_requeue:p-mr:MR-1:1"))
+                self.assertIsNone(store.get_flag("supervisor:crash_escalated:p-mr:MR-1:1"))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

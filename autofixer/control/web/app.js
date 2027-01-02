@@ -806,7 +806,9 @@
                 ? "Ручной мердж"
                 : mg.status === "blocked"
                   ? "Мердж ✗"
-                  : "Ждёт мерджа";
+                  : mg.status === "none"
+                    ? "Мердж —"
+                    : "Ждёт мерджа";
 
     const pmExp = Number(pm.expected || 0);
     const pmPass = Number(pm.passed || 0);
