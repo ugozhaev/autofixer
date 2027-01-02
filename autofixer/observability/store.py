@@ -3054,6 +3054,14 @@ class StateStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def delete_board_queue_item(self, board_id: str, task_key: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM board_queue_items WHERE board_id = ? AND task_key = ?",
+                (board_id, task_key),
+            )
+            self._conn.commit()
+
     @staticmethod
     def _run_status_to_internal_stage(status: str) -> str:
         st = (status or "").strip().lower()

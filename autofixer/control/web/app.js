@@ -1121,12 +1121,23 @@
                         { action: "unhold" },
                         ""
                       ),
+                      queueBtn(
+                        "✕ Закрыть",
+                        "Закрыть задачу в Autofixer и перевести в DONE на доске",
+                        { action: "close" },
+                        "btn-danger"
+                      ),
                     ]
                   : [
                       queueBtn("⤒", "Поднять в начало очереди", { action: "top" }),
                       queueBtn("↑", "Подвинуть на позицию выше в очереди", { action: "up" }),
                       queueBtn("↓", "Опустить на позицию ниже в очереди", { action: "down" }),
-                      queueBtn("⏸ Не брать", "Исключить задачу из автоматического запуска", { action: "hold" }),
+                      queueBtn(
+                        "✕ Закрыть",
+                        "Закрыть задачу в Autofixer и перевести в DONE на доске",
+                        { action: "close" },
+                        "btn-danger"
+                      ),
                     ])
               )
             : null
@@ -1377,6 +1388,12 @@
                     { action: "unhold" },
                     ""
                   ),
+                  detQBtn(
+                    "✕ Закрыть",
+                    "Закрыть задачу в Autofixer и перевести в DONE на доске",
+                    { action: "close" },
+                    "btn-danger"
+                  ),
                 ]
               : [
                   detQBtn("⤒ В начало", "Поставить задачу первой в очереди", { action: "top" }),
@@ -1384,7 +1401,12 @@
                   detQBtn("↓ Ниже", "Опустить на одну позицию ниже в очереди", { action: "down" }),
                   detQBtn("⤓ В конец", "Поставить задачу последней в очереди", { action: "bottom" }),
                   qPrio !== 0 ? detQBtn("Сброс", "Сбросить ручной приоритет к обычному порядку", { action: "reset" }) : null,
-                  detQBtn("⏸ Не брать в работу", "Исключить задачу из автоматического запуска", { action: "hold" }, "btn-danger"),
+                  detQBtn(
+                    "✕ Закрыть",
+                    "Закрыть задачу в Autofixer и перевести в DONE на доске",
+                    { action: "close" },
+                    "btn-danger"
+                  ),
                 ])
           )
         )

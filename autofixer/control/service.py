@@ -25,6 +25,7 @@ from ..llm.providers import RejectedReply
 from ..observability.journal import EventJournal
 from ..observability.store import ACTIVE_LIVE_SESSION_STATUSES, TERMINAL_BOARD_STATUSES, StateStore
 from ..trackers.base import ConflictError
+from ..trackers.outbox import safe_transition
 from ..triage.classifier import TaskClassifier
 from ..vcs.merge import execute_run_merge_chain, preflight_run_merge_chain
 from ..workflows.hooks import match_ui_files
@@ -1365,6 +1366,17 @@ class ControlService:
             _, pos_map = self._compute_board_queue_order(bid, b_ctrls, extra_queued_keys=[task_key])
             ist = str(it_row.get("stage") or "") if it_row is not None else ""
             eff_st = "held" if is_held else (ist if ist in ("ready", "deferred", "done", "needs_attention", "in_progress", "in_review", "fixing", "ready_to_merge") else ("ready" if str(bq.get("status") or "").strip().lower() == "в очереди" else "queued"))
+            u_group = (
+                "done"
+                if eff_st == "done"
+                else "problem"
+                if eff_st == "needs_attention"
+                else "active"
+                if eff_st in ("in_progress", "in_review", "fixing")
+                else "attention"
+                if eff_st == "ready_to_merge"
+                else "queued"
+            )
             eff_wt = str((it_row.get("work_type") if it_row else "") or bq.get("work_type") or bq.get("task_type") or "").lower()
             eff_tt = str((it_row.get("task_type") if it_row else "") or bq.get("task_type") or "")
             simple_st_u = ist if (ist and not is_held) else canonical_task_status(eff_st, board_status=str(bq.get("status") or ""))
@@ -1392,7 +1404,7 @@ class ControlService:
                     ),
                     "board_status": str(bq.get("status") or ""),
                     "board_synced_at": str(bq.get("synced_at") or ""),
-                    "status_group": "queued",
+                    "status_group": u_group,
                     "blocked_by": [],
                     "current_stage": "",
                     "current_stage_state": "",
@@ -1786,13 +1798,136 @@ class ControlService:
             raise NotFoundError(f"project or board not found for {project_id}/{task_key}")
 
         act = str(action or "").strip().lower()
-        valid_actions = ("", "top", "up", "down", "bottom", "reset", "hold", "unhold")
+        valid_actions = ("", "top", "up", "down", "bottom", "reset", "hold", "unhold", "close")
         if act not in valid_actions:
             raise ValueError(f"unsupported queue action: {act!r}")
         if not act and priority is None and held is None:
             raise ValueError("provide action, priority, or held")
 
         def _do() -> dict[str, Any]:
+            if act == "close":
+                it_cur = (
+                    self.store.get_internal_task(bid, task_key)
+                    if hasattr(self.store, "get_internal_task")
+                    else None
+                )
+                if it_cur is None and hasattr(self.store, "find_internal_task_by_key"):
+                    it_cur = self.store.find_internal_task_by_key(task_key, project_id=project_id)
+                target_bid = str(it_cur.get("board_id") or bid) if it_cur is not None else bid
+                tcfg = (
+                    next((t for t in prof.all_trackers if t.board_id == target_bid), prof.tracker)
+                    if prof is not None
+                    else None
+                )
+                done_col = str(tcfg.done or "DONE") if tcfg is not None else "DONE"
+                adapter = None
+                if self.tracker_lookup is not None:
+                    adapter = self.tracker_lookup(target_bid) or self.tracker_lookup(project_id)
+                external_closed = False
+                queued_outbox = False
+                if adapter is not None:
+                    idem_tr = f"close-task-{project_id}-{task_key}-{idempotency_key or uuid4().hex[:8]}"
+                    external_closed = safe_transition(
+                        self.store,
+                        adapter,
+                        project_id=project_id,
+                        board_id=target_bid,
+                        task=None,
+                        task_key=task_key,
+                        target_column=done_col,
+                        idempotency_key=idem_tr,
+                    )
+                    queued_outbox = not external_closed
+                ctrl_c = self.store.upsert_task_queue_control(
+                    board_id=target_bid,
+                    task_key=task_key,
+                    project_id=project_id,
+                    held=False,
+                    reason="",
+                    updated_by=auth.actor,
+                )
+                if target_bid != bid:
+                    self.store.upsert_task_queue_control(
+                        board_id=bid,
+                        task_key=task_key,
+                        project_id=project_id,
+                        held=False,
+                        reason="",
+                        updated_by=auth.actor,
+                    )
+                if hasattr(self.store, "set_internal_task_stage"):
+                    seed_title: str | None = None
+                    seed_wt: str | None = None
+                    if it_cur is None:
+                        bq_cur = self.store.get_board_queue_item(target_bid, task_key)
+                        runs_cur = self.store.list_runs_for_task(project_id, task_key, limit=1)
+                        latest_cur = runs_cur[0] if runs_cur else None
+                        seed_title = (
+                            str((latest_cur.get("task_title") if latest_cur else "") or (bq_cur.get("title") if bq_cur else "") or "")
+                            or None
+                        )
+                        seed_wt = (
+                            str((latest_cur.get("work_type") if latest_cur else "") or (bq_cur.get("work_type") if bq_cur else "") or "")
+                            or None
+                        )
+                    self.store.set_internal_task_stage(
+                        target_bid,
+                        task_key,
+                        "done",
+                        project_id=project_id,
+                        title=seed_title,
+                        work_type=seed_wt,
+                        board_status=done_col,
+                    )
+                if hasattr(self.store, "delete_board_queue_item"):
+                    self.store.delete_board_queue_item(target_bid, task_key)
+                    if target_bid != bid:
+                        self.store.delete_board_queue_item(bid, task_key)
+                self.store.sync_task_board_state(project_id, task_key, board_status=done_col)
+                for ap in self.store.list_approvals(status="pending"):
+                    if str(ap.get("project_id") or "") != project_id:
+                        continue
+                    raw_ap_p = ap.get("payload")
+                    ap_payload: dict[str, Any] = raw_ap_p if isinstance(raw_ap_p, dict) else {}
+                    ap_run = self.store.get_run(str(ap.get("run_id") or "")) if ap.get("run_id") else None
+                    ap_tk = str(ap_payload.get("task_key") or (ap_run.get("task_key") if ap_run else "") or "").strip()
+                    if ap_tk == task_key:
+                        self.store.decide_approval(str(ap["approval_id"]), "rejected", auth.actor)
+                for dep in self.store.list_dependencies(status="waiting", project_id=project_id):
+                    if str(dep.get("blocked_key") or "") == task_key:
+                        self.store.mark_dependency_unblocked(str(dep["dep_id"]))
+                if hasattr(self.store, "delete_flag"):
+                    self.store.delete_flag(f"classifier_skip:{target_bid}:{task_key}")
+                    if target_bid != bid:
+                        self.store.delete_flag(f"classifier_skip:{bid}:{task_key}")
+                    self.store.delete_flag(f"infra_backoff:{project_id}:{task_key}")
+                self.journal.emit(
+                    str(uuid4()),
+                    "task_closed",
+                    "deferred" if queued_outbox else "confirmed",
+                    {
+                        "board_id": target_bid,
+                        "task_key": task_key,
+                        "board_status": done_col,
+                        "external_closed": external_closed,
+                        "queued_outbox": queued_outbox,
+                        "actor": auth.actor,
+                    },
+                    project_id=project_id,
+                    task_key=task_key,
+                )
+                return {
+                    "project_id": project_id,
+                    "board_id": target_bid,
+                    "task_key": task_key,
+                    "control": ctrl_c,
+                    "queue_position": None,
+                    "closed": True,
+                    "board_status": done_col,
+                    "external_closed": external_closed,
+                    "queued_outbox": queued_outbox,
+                }
+
             b_ctrls = self.store.get_queue_controls_for_board(bid)
             cur = b_ctrls.get(task_key) or {}
             next_prio = priority

@@ -181,7 +181,7 @@ def build_openapi_spec() -> dict[str, Any]:
                 "post": {"summary": "Post task dialog message (chat, note, or note_and_requeue)", "responses": {"200": {"description": "OK"}}},
             },
             "/api/v1/tasks/{project_id}/{task_key}/sync": {"post": {"summary": "Synchronize live tracker board status for a single task", "responses": {"200": {"description": "OK"}}}},
-            "/api/v1/tasks/{project_id}/{task_key}/queue": {"post": {"summary": "Move task in execution queue (top/up/down/bottom/reset) or toggle execution hold", "responses": {"200": {"description": "OK"}}}},
+            "/api/v1/tasks/{project_id}/{task_key}/queue": {"post": {"summary": "Move task in execution queue (top/up/down/bottom/reset), toggle hold, or close task (DONE)", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/tasks/{project_id}/{task_key}/tracker": {"get": {"summary": "Read full live ticket details and comments via tracker adapter", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/tasks/{project_id}/{task_key}/tracker/comment": {"post": {"summary": "Post sanitized comment to tracker ticket and sync dialog thread", "responses": {"200": {"description": "OK"}}}},
             "/api/v1/tasks/{project_id}/{task_key}/tracker/update": {"post": {"summary": "Update ticket description/column/requeue via tracker adapter", "responses": {"200": {"description": "OK"}}}},

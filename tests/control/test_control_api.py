@@ -3182,6 +3182,145 @@ class TestControlApi(unittest.TestCase):
                 server.stop()
                 store.close()
 
+    def test_close_queue_action_closes_internally_and_transitions_tracker_to_done(self):
+        from autofixer.core.models import BudgetPolicy, ModelPolicy, ProjectProfile, RepoConfig, Task, TrackerConfig
+        from autofixer.trackers.base import InMemoryTracker, TrackerError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            store = StateStore(root / "state.db")
+            tcfg = TrackerConfig(board_id="b-c", type="vibe", project="CL", todo="TO DO", done="DONE")
+            prof = ProjectProfile(
+                id="proj-c",
+                mode="standard",
+                tracker=tcfg,
+                repos={"app": RepoConfig(alias="app", path=repo_dir)},
+                models=ModelPolicy(),
+                budgets=BudgetPolicy(),
+            )
+            board = InMemoryTracker(tcfg)
+            board.seed(Task(board_id="b-c", key="CL-1", version=1, title="Deferred feat", description="D", status="TO DO"))
+            board.seed(Task(board_id="b-c", key="CL-2", version=1, title="Queued bug", description="D", status="TO DO"))
+            board.seed(Task(board_id="b-c", key="CL-3", version=1, title="Held with approval", description="D", status="APPROVAL"))
+
+            store.replace_board_queue_items(
+                "b-c",
+                [
+                    {"task_key": "CL-1", "title": "Deferred feat", "status": "TO DO", "board_position": 0},
+                    {"task_key": "CL-2", "title": "Queued bug", "status": "TO DO", "board_position": 1},
+                ],
+            )
+            store.set_internal_task_stage("b-c", "CL-1", "deferred", project_id="proj-c", title="Deferred feat", work_type="feature")
+            store.set_flag("classifier_skip:b-c:CL-1", "1:skip")
+            store.set_flag("infra_backoff:proj-c:CL-1", "9999999999:err")
+            store.set_internal_task_stage("b-c", "CL-2", "ready", project_id="proj-c", title="Queued bug", work_type="bug")
+
+            store.upsert_task_queue_control(board_id="b-c", task_key="CL-3", project_id="proj-c", held=True, reason="hold")
+            store.set_internal_task_stage("b-c", "CL-3", "needs_attention", project_id="proj-c", title="Held with approval", work_type="bug")
+            store.upsert_run(
+                run_id="r-cl3", project_id="proj-c", board_id="b-c", task_key="CL-3",
+                task_version=1, work_type="bug", complexity="low", status="awaiting_approval",
+                task_title="Held with approval",
+            )
+            store.create_approval(
+                approval_id="ap-cl3", run_id="r-cl3", project_id="proj-c",
+                kind="risk_path", payload={"task_key": "CL-3"},
+            )
+
+            fail_next = {"flag": False}
+            orig_transition = board.transition
+
+            def _flaky_transition(task_obj, column, *, idempotency_key):
+                if fail_next["flag"]:
+                    raise TrackerError("temporary tracker outage")
+                return orig_transition(task_obj, column, idempotency_key=idempotency_key)
+
+            board.transition = _flaky_transition  # type: ignore[method-assign]
+
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[prof],
+                tracker_lookup=lambda key: board if key in ("b-c", "proj-c") else None,
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # 1) Close deferred CL-1 -> DONE on board + done internally + flags/queue cleared
+                st1, res1 = self._req(
+                    f"{base}/api/v1/tasks/proj-c/CL-1/queue",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"action": "close"},
+                    idem="close-cl1",
+                )
+                self.assertEqual(st1, 200)
+                self.assertTrue(res1["closed"])
+                self.assertTrue(res1["external_closed"])
+                self.assertFalse(res1["queued_outbox"])
+                self.assertIsNone(res1["queue_position"])
+                self.assertEqual(board.get_task("CL-1").status, "DONE")
+                self.assertEqual(store.get_internal_task("b-c", "CL-1")["stage"], "done")
+                self.assertIsNone(store.get_board_queue_item("b-c", "CL-1"))
+                self.assertIsNone(store.get_flag("classifier_skip:b-c:CL-1"))
+                self.assertIsNone(store.get_flag("infra_backoff:proj-c:CL-1"))
+
+                st_det1, det1 = self._req(f"{base}/api/v1/tasks/proj-c/CL-1", token="t-read")
+                self.assertEqual(st_det1, 200)
+                self.assertEqual(det1["task"]["status_group"], "done")
+                self.assertEqual(det1["task"]["simple_status"], "done")
+                self.assertIsNone(det1["task"]["queue_position"])
+
+                # 2) Close CL-2 during tracker outage -> closes internally + queues outbox transition to DONE
+                fail_next["flag"] = True
+                st2, res2 = self._req(
+                    f"{base}/api/v1/tasks/proj-c/CL-2/queue",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"action": "close"},
+                    idem="close-cl2",
+                )
+                self.assertEqual(st2, 200)
+                self.assertTrue(res2["closed"])
+                self.assertFalse(res2["external_closed"])
+                self.assertTrue(res2["queued_outbox"])
+                self.assertEqual(store.get_internal_task("b-c", "CL-2")["stage"], "done")
+                ops = store.list_pending_tracker_ops(status="pending")
+                self.assertTrue(
+                    any(
+                        op["task_key"] == "CL-2"
+                        and op["op_kind"] == "transition"
+                        and op["payload"].get("target_column") == "DONE"
+                        for op in ops
+                    )
+                )
+
+                # 3) Close held CL-3 with pending approval -> clears hold, rejects approval, closes on board
+                fail_next["flag"] = False
+                st3, res3 = self._req(
+                    f"{base}/api/v1/tasks/proj-c/CL-3/queue",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"action": "close"},
+                    idem="close-cl3",
+                )
+                self.assertEqual(st3, 200)
+                self.assertTrue(res3["closed"])
+                self.assertFalse(res3["control"]["held"])
+                self.assertEqual(board.get_task("CL-3").status, "DONE")
+                self.assertEqual(store.get_approval("ap-cl3")["status"], "rejected")
+                st_det3, det3 = self._req(f"{base}/api/v1/tasks/proj-c/CL-3", token="t-read")
+                self.assertEqual(st_det3, 200)
+                self.assertEqual(det3["task"]["status_group"], "done")
+                self.assertEqual(det3["task"]["simple_status"], "done")
+            finally:
+                server.stop()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

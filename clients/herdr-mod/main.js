@@ -2916,30 +2916,40 @@ export default class AutofixerPanel extends View {
                       .child(
                         this.renderBtn(
                           t,
-                          `${cardId}-qhold`,
-                          "⏸ Не брать",
-                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "hold" }),
-                          { compact: true, stopProp: true, tooltip: "Исключить задачу из автоматического запуска" }
+                          `${cardId}-qclose`,
+                          "✕ Закрыть",
+                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "close" }),
+                          { danger: true, compact: true, stopProp: true, tooltip: "Закрыть задачу в Autofixer и перевести в DONE на доске" }
                         )
                       )
                   )
                   .when(isHeld || isDeferred, (row) =>
-                    row.child(
-                      this.renderBtn(
-                        t,
-                        `${cardId}-qunhold`,
-                        "▶ В очередь",
-                        (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "unhold" }),
-                        {
-                          active: true,
-                          compact: true,
-                          stopProp: true,
-                          tooltip: isHeld
-                            ? "Снять блокировку и вернуть задачу в очередь исполнения"
-                            : "Перенести задачу из отложенных в очередь исполнения",
-                        }
+                    row
+                      .child(
+                        this.renderBtn(
+                          t,
+                          `${cardId}-qunhold`,
+                          "▶ В очередь",
+                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "unhold" }),
+                          {
+                            active: true,
+                            compact: true,
+                            stopProp: true,
+                            tooltip: isHeld
+                              ? "Снять блокировку и вернуть задачу в очередь исполнения"
+                              : "Перенести задачу из отложенных в очередь исполнения",
+                          }
+                        )
                       )
-                    )
+                      .child(
+                        this.renderBtn(
+                          t,
+                          `${cardId}-qclose`,
+                          "✕ Закрыть",
+                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "close" }),
+                          { danger: true, compact: true, stopProp: true, tooltip: "Закрыть задачу в Autofixer и перевести в DONE на доске" }
+                        )
+                      )
                   )
               )
             );
@@ -3589,29 +3599,39 @@ export default class AutofixerPanel extends View {
                         .child(
                           this.renderBtn(
                             t,
-                            "af-det-qhold",
-                            "⏸ Не брать",
-                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "hold" }),
-                            { danger: true, compact: true, tooltip: "Исключить задачу из автоматического запуска (можно вернуть в любой момент)" }
+                            "af-det-qclose",
+                            "✕ Закрыть",
+                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "close" }),
+                            { danger: true, compact: true, tooltip: "Закрыть задачу в Autofixer и перевести в DONE на доске" }
                           )
                         )
                     )
                     .when(isHeld || isDeferred, (row) =>
-                      row.child(
-                        this.renderBtn(
-                          t,
-                          "af-det-qunhold",
-                          "▶ Вернуть в очередь",
-                          (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "unhold" }),
-                          {
-                            active: true,
-                            compact: true,
-                            tooltip: isHeld
-                              ? "Разрешить Autofixer снова брать эту задачу в работу"
-                              : "Перенести задачу из отложенных в очередь исполнения",
-                          }
+                      row
+                        .child(
+                          this.renderBtn(
+                            t,
+                            "af-det-qunhold",
+                            "▶ Вернуть в очередь",
+                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "unhold" }),
+                            {
+                              active: true,
+                              compact: true,
+                              tooltip: isHeld
+                                ? "Разрешить Autofixer снова брать эту задачу в работу"
+                                : "Перенести задачу из отложенных в очередь исполнения",
+                            }
+                          )
                         )
-                      )
+                        .child(
+                          this.renderBtn(
+                            t,
+                            "af-det-qclose",
+                            "✕ Закрыть",
+                            (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "close" }),
+                            { danger: true, compact: true, tooltip: "Закрыть задачу в Autofixer и перевести в DONE на доске" }
+                          )
+                        )
                     )
                 )
             )

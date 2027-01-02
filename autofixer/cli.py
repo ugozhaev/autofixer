@@ -1397,6 +1397,8 @@ def main(argv: list[str] | None = None) -> int:
         return {"commented": False, "requeued": False, "queued": False, "board_status": ""}
 
     def tracker_lookup(project_id: str) -> Any:
+        if project_id in unique_trackers:
+            return unique_trackers[project_id]
         prof = {p.id: p for p in profiles}.get(project_id)
         if prof is None:
             return None
