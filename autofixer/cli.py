@@ -849,6 +849,7 @@ def _run_poll_cycle(
             if claimed_tuple is None:
                 continue
             claimed, lease, _ = claimed_tuple
+            started_as_ready = bool(it_row and str(it_row.get("stage") or "") == "ready")
             if is_post_merge_rework:
                 store.delete_flag(rework_flag_key)
             store.set_internal_task_stage(
@@ -912,6 +913,7 @@ def _run_poll_cycle(
                     can_publish=_check_owned,
                     is_backlog=is_stale,
                     tracker=adapter,
+                    started_as_ready=started_as_ready,
                 )
                 if outcome.status != "deferred_infra":
                     clear_backoff_flag(store, f"infra_backoff:{profile.id}:{claimed.key}")

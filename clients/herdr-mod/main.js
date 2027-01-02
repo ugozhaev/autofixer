@@ -2696,7 +2696,8 @@ export default class AutofixerPanel extends View {
             qPos !== null && qPos !== undefined
               ? `Позиция в очереди: #${qPos}${qPrio ? ` (приоритет ${qPrio > 0 ? "+" : ""}${qPrio})` : ""}`
               : "";
-          const canQueueCtrl = task.status_group === "queued" || isHeld;
+          const isDeferred = task.simple_status === "deferred" || effStatus === "deferred";
+          const canQueueCtrl = task.status_group === "queued" || isHeld || isDeferred;
           const blockedHint =
             effStatus === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length
               ? `Ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`
@@ -2883,7 +2884,7 @@ export default class AutofixerPanel extends View {
                   .flex_wrap()
                   .items_center()
                   .gap(4)
-                  .when(!isHeld, (row) =>
+                  .when(!isHeld && !isDeferred, (row) =>
                     row
                       .child(
                         this.renderBtn(
@@ -2922,14 +2923,21 @@ export default class AutofixerPanel extends View {
                         )
                       )
                   )
-                  .when(isHeld, (row) =>
+                  .when(isHeld || isDeferred, (row) =>
                     row.child(
                       this.renderBtn(
                         t,
                         `${cardId}-qunhold`,
                         "▶ В очередь",
                         (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "unhold" }),
-                        { active: true, compact: true, stopProp: true, tooltip: "Снять блокировку и вернуть задачу в очередь исполнения" }
+                        {
+                          active: true,
+                          compact: true,
+                          stopProp: true,
+                          tooltip: isHeld
+                            ? "Снять блокировку и вернуть задачу в очередь исполнения"
+                            : "Перенести задачу из отложенных в очередь исполнения",
+                        }
                       )
                     )
                   )
@@ -3146,16 +3154,19 @@ export default class AutofixerPanel extends View {
       .when(Boolean(task), (el) => {
         const effStatus = task.effective_status || task.status;
         const isHeld = Boolean(task.held) || effStatus === "held";
+        const isDeferred = task.simple_status === "deferred" || effStatus === "deferred";
         const qPos = task.queue_position;
         const qPrio = Number(task.queue_priority || 0);
         const col = this.statusColor(t, effStatus, task.status_group);
         const queueSummary = isHeld
           ? `Исключена из автозапуска${task.hold_reason ? ` (${task.hold_reason})` : ""}`
-          : qPos !== null && qPos !== undefined
-            ? `Позиция #${qPos}${qPrio ? ` · приоритет ${qPrio > 0 ? "+" : ""}${qPrio}` : ""}`
-            : qPrio
-              ? `Приоритет ${qPrio > 0 ? "+" : ""}${qPrio}`
-              : "Обычный порядок";
+          : isDeferred
+            ? `Отложено${task.status_reason ? ` (${task.status_reason})` : ""}`
+            : qPos !== null && qPos !== undefined
+              ? `Позиция #${qPos}${qPrio ? ` · приоритет ${qPrio > 0 ? "+" : ""}${qPrio}` : ""}`
+              : qPrio
+                ? `Приоритет ${qPrio > 0 ? "+" : ""}${qPrio}`
+                : "Обычный порядок";
         const detWtRaw = String(task.work_type || "").trim().toLowerCase();
         const detWtFallback = { bug: "Баг", feature: "Фича", chore: "Задача", task: "Задача", research: "Исследование", needs_info: "Уточнение", manual: "Ручная" }[detWtRaw] || "";
         const detWtLabel = String(task.work_type_label || detWtFallback || "").trim();
@@ -3526,7 +3537,7 @@ export default class AutofixerPanel extends View {
                     .min_w(0)
                     .flex_wrap()
                     .gap(4)
-                    .when(!isHeld, (row) =>
+                    .when(!isHeld && !isDeferred, (row) =>
                       row
                         .child(
                           this.renderBtn(
@@ -3585,14 +3596,20 @@ export default class AutofixerPanel extends View {
                           )
                         )
                     )
-                    .when(isHeld, (row) =>
+                    .when(isHeld || isDeferred, (row) =>
                       row.child(
                         this.renderBtn(
                           t,
                           "af-det-qunhold",
                           "▶ Вернуть в очередь",
                           (_ev, clickCx) => this.setTaskQueue(clickCx, task.project_id, task.task_key, { action: "unhold" }),
-                          { active: true, compact: true, tooltip: "Разрешить Autofixer снова брать эту задачу в работу" }
+                          {
+                            active: true,
+                            compact: true,
+                            tooltip: isHeld
+                              ? "Разрешить Autofixer снова брать эту задачу в работу"
+                              : "Перенести задачу из отложенных в очередь исполнения",
+                          }
                         )
                       )
                     )

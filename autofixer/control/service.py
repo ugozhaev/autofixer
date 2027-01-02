@@ -1414,7 +1414,7 @@ class ControlService:
                     "workspace_root": workspace_root,
                     "project_repos": project_repos,
                     "queue_priority": int(ctrl.get("priority") or 0),
-                    "queue_position": None if is_held else pos_map.get(task_key),
+                    "queue_position": pos_map.get(task_key) if (not is_held and eff_st in ("queued", "ready")) else None,
                     "held": is_held,
                     "hold_reason": str(ctrl.get("reason") or ""),
                 },
@@ -1727,6 +1727,9 @@ class ControlService:
 
             if hasattr(self.store, "set_internal_task_stage"):
                 self.store.set_internal_task_stage(bid, task_key, "ready", project_id=project_id)
+            if hasattr(self.store, "delete_flag"):
+                self.store.delete_flag(f"classifier_skip:{bid}:{task_key}")
+                self.store.delete_flag(f"infra_backoff:{project_id}:{task_key}")
             moved = True
             queued_outbox = False
             self.store.sync_task_board_state(project_id, task_key, board_status=prof.tracker.todo)
@@ -1889,6 +1892,49 @@ class ControlService:
                 reason=reason,
                 updated_by=auth.actor,
             )
+            if act == "unhold" or next_held is False:
+                if hasattr(self.store, "set_internal_task_stage"):
+                    it_cur = (
+                        self.store.get_internal_task(bid, task_key)
+                        if hasattr(self.store, "get_internal_task")
+                        else None
+                    )
+                    if it_cur is None and hasattr(self.store, "find_internal_task_by_key"):
+                        it_cur = self.store.find_internal_task_by_key(task_key, project_id=project_id)
+                    if it_cur is not None:
+                        it_bid = str(it_cur.get("board_id") or bid)
+                        if str(it_cur.get("stage") or "") in ("deferred", "needs_attention", "unlabeled", ""):
+                            self.store.set_internal_task_stage(it_bid, task_key, "ready", project_id=project_id)
+                        if it_bid != bid and hasattr(self.store, "delete_flag"):
+                            self.store.delete_flag(f"classifier_skip:{it_bid}:{task_key}")
+                    else:
+                        bq_cur = self.store.get_board_queue_item(bid, task_key)
+                        runs_cur = self.store.list_runs_for_task(project_id, task_key, limit=1)
+                        latest_cur = runs_cur[0] if runs_cur else None
+                        bq_deferred = bool(bq_cur and str(bq_cur.get("status") or "").strip().lower() == "отложено")
+                        run_deferred = bool(latest_cur and str(latest_cur.get("status") or "") == "deferred")
+                        if bq_deferred or run_deferred:
+                            seed_title = str(
+                                (latest_cur.get("task_title") if latest_cur else "")
+                                or (bq_cur.get("title") if bq_cur else "")
+                                or ""
+                            ) or None
+                            seed_wt = str(
+                                (latest_cur.get("work_type") if latest_cur else "")
+                                or (bq_cur.get("work_type") if bq_cur else "")
+                                or ""
+                            ) or None
+                            self.store.set_internal_task_stage(
+                                bid,
+                                task_key,
+                                "ready",
+                                project_id=project_id,
+                                title=seed_title,
+                                work_type=seed_wt,
+                            )
+                if hasattr(self.store, "delete_flag"):
+                    self.store.delete_flag(f"classifier_skip:{bid}:{task_key}")
+                    self.store.delete_flag(f"infra_backoff:{project_id}:{task_key}")
             refreshed = self.store.get_queue_controls_for_board(bid)
             _, pos_map = self._compute_board_queue_order(bid, refreshed, extra_queued_keys=[task_key])
             new_pos = None if ctrl["held"] else pos_map.get(task_key)

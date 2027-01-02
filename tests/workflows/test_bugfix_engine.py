@@ -677,6 +677,22 @@ class TestWorkflowEngine(unittest.TestCase):
                 resynced = store.sync_external_task("b1", "DEMO-1", project_id="demo", title=ext.title, board_status="TO DO")
                 self.assertEqual(resynced["stage"], "deferred")
                 self.assertEqual(store.list_internal_tasks(board_id="b1", stages=("unlabeled", "ready")), [])
+
+                # Moving deferred task back to ready and passing started_as_ready=True (as cli.py does after
+                # marking in_progress) disables allow_defer so the worker executes instead of re-deferring.
+                store.set_internal_task_stage("b1", "DEMO-1", "in_progress", project_id="demo")
+                seen_allow_defer: list[bool] = []
+                orig_run_edit = engine.stages.run_agentic_edit
+
+                def _spy_run_edit(*args, **kwargs):
+                    seen_allow_defer.append(bool(kwargs.get("allow_defer")))
+                    return orig_run_edit(*args, **kwargs)
+
+                engine.stages.run_agentic_edit = _spy_run_edit  # type: ignore[method-assign]
+                out_ready = engine.execute(prof, raw_task, tracker=tracker, started_as_ready=True)
+                self.assertTrue(seen_allow_defer)
+                self.assertTrue(all(v is False for v in seen_allow_defer))
+                self.assertNotEqual(out_ready.status, "deferred")
             finally:
                 store.close()
 

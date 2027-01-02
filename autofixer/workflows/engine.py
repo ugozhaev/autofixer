@@ -147,6 +147,7 @@ class WorkflowEngine:
         can_publish: Callable[[], bool] | None = None,
         is_backlog: bool = False,
         tracker: Any | None = None,
+        started_as_ready: bool | None = None,
     ) -> WorkflowOutcome:
         base_run_id = str(uuid5(NAMESPACE_URL, f"autofixer/{profile.id}/{task.board_id}/{task.key}/{task.version}"))
         run_id = str(uuid4()) if self.store.get_run(base_run_id) is not None else base_run_id
@@ -162,6 +163,7 @@ class WorkflowEngine:
                 can_publish=can_publish,
                 is_backlog=is_backlog,
                 tracker=tracker,
+                started_as_ready=started_as_ready,
             )
         finally:
             elapsed = max(0.0, time.monotonic() - exec_t0)
@@ -713,6 +715,7 @@ class WorkflowEngine:
         is_backlog: bool = False,
         resume_session: dict[str, Any] | None = None,
         tracker: Any | None = None,
+        started_as_ready: bool | None = None,
     ) -> WorkflowOutcome:
         raw_original_description = task.description
         task = self._prepare_ticket_context(profile, task)
@@ -826,7 +829,11 @@ class WorkflowEngine:
             if hasattr(self.store, "get_internal_task")
             else None
         )
-        _started_as_ready = bool(_internal_row and str(_internal_row.get("stage") or "") == "ready")
+        _started_as_ready = (
+            bool(started_as_ready)
+            if started_as_ready is not None
+            else bool(_internal_row and str(_internal_row.get("stage") or "") == "ready")
+        )
         _sync_stage("in_progress", "start")
 
         if profile.mode == "self_repair" and self.self_repair_guard is not None:

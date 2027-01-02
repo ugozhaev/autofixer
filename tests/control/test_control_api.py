@@ -3064,6 +3064,124 @@ class TestControlApi(unittest.TestCase):
             self.assertEqual(det_fs["badge"], "")
             store.close()
 
+    def test_unhold_moves_deferred_task_to_ready_and_clears_skip_flags(self):
+        from autofixer.core.models import BudgetPolicy, ModelPolicy, ProjectProfile, RepoConfig, TrackerConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            store = StateStore(root / "state.db")
+            prof = ProjectProfile(
+                id="proj-d",
+                mode="standard",
+                tracker=TrackerConfig(board_id="b-d", type="vibe", project="PRJ", todo="TO DO", progress="IN PROGRESS"),
+                repos={"app": RepoConfig(alias="app", path=repo_dir)},
+                models=ModelPolicy(),
+                budgets=BudgetPolicy(),
+            )
+            # D-1: unrun deferred feature with classifier_skip + infra_backoff flags (not held)
+            store.set_internal_task_stage(
+                "b-d", "D-1", "deferred", project_id="proj-d", title="Deferred feature", work_type="feature"
+            )
+            store.set_flag("classifier_skip:b-d:D-1", "1:deferred_feature")
+            store.set_flag("infra_backoff:proj-d:D-1", "9999999999:quota")
+            # D-2: already done task (must not be reverted to ready)
+            store.set_internal_task_stage(
+                "b-d", "D-2", "done", project_id="proj-d", title="Completed task", work_type="bug"
+            )
+            # D-3: deferred task with a prior deferred run
+            store.set_internal_task_stage(
+                "b-d", "D-3", "deferred", project_id="proj-d", title="Deferred manual", work_type="manual"
+            )
+            store.upsert_run(
+                run_id="r-d3", project_id="proj-d", board_id="b-d", task_key="D-3",
+                task_version=1, work_type="manual", complexity="low", status="deferred",
+                summary="Deferred by triage", task_title="Deferred manual",
+            )
+
+            service = ControlService(
+                store=store,
+                journal=EventJournal(store, component="control"),
+                budgets=BudgetManager(store),
+                profiles=[prof],
+            )
+            server = ControlHttpServer(service, tokens={"t-read": "read", "t-ctrl": "control"}, host="127.0.0.1", port=0)
+            host, port = server.start_background()
+            base = f"http://{host}:{port}"
+            try:
+                # Before unhold: D-1 is deferred with queue_position=None in both list and detail
+                st_l, res_l = self._req(f"{base}/api/v1/tasks", token="t-read")
+                self.assertEqual(st_l, 200)
+                by_k = {t["task_key"]: t for t in res_l["tasks"]}
+                self.assertEqual(by_k["D-1"]["simple_status"], "deferred")
+                self.assertIsNone(by_k["D-1"]["queue_position"])
+                self.assertFalse(by_k["D-1"]["held"])
+
+                st_d1_pre, det_d1_pre = self._req(f"{base}/api/v1/tasks/proj-d/D-1", token="t-read")
+                self.assertEqual(st_d1_pre, 200)
+                self.assertEqual(det_d1_pre["task"]["simple_status"], "deferred")
+                self.assertIsNone(det_d1_pre["task"]["queue_position"])
+
+                # Unhold D-1 -> moves internal stage to ready, preserves work_type, clears skip/backoff flags
+                st_u1, u1 = self._req(
+                    f"{base}/api/v1/tasks/proj-d/D-1/queue",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"action": "unhold"},
+                    idem="unhold-d1",
+                )
+                self.assertEqual(st_u1, 200)
+                self.assertFalse(u1["control"]["held"])
+                self.assertIsNotNone(u1["queue_position"])
+                it1 = store.get_internal_task("b-d", "D-1")
+                self.assertIsNotNone(it1)
+                self.assertEqual(it1["stage"], "ready")
+                self.assertEqual(it1["work_type"], "feature")
+                self.assertIsNone(store.get_flag("classifier_skip:b-d:D-1"))
+                self.assertIsNone(store.get_flag("infra_backoff:proj-d:D-1"))
+
+                st_l2, res_l2 = self._req(f"{base}/api/v1/tasks", token="t-read")
+                self.assertEqual(st_l2, 200)
+                by_k2 = {t["task_key"]: t for t in res_l2["tasks"]}
+                self.assertEqual(by_k2["D-1"]["simple_status"], "ready")
+                self.assertEqual(by_k2["D-1"]["queue_position"], 1)
+
+                st_d1_post, det_d1_post = self._req(f"{base}/api/v1/tasks/proj-d/D-1", token="t-read")
+                self.assertEqual(st_d1_post, 200)
+                self.assertEqual(det_d1_post["task"]["simple_status"], "ready")
+                self.assertEqual(det_d1_post["task"]["queue_position"], 1)
+
+                # Unhold D-3 (with prior deferred run) -> also moves stage to ready
+                st_u3, u3 = self._req(
+                    f"{base}/api/v1/tasks/proj-d/D-3/queue",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"action": "unhold"},
+                    idem="unhold-d3",
+                )
+                self.assertEqual(st_u3, 200)
+                self.assertIsNotNone(u3["queue_position"])
+                self.assertEqual(store.get_internal_task("b-d", "D-3")["stage"], "ready")
+                st_d3, det_d3 = self._req(f"{base}/api/v1/tasks/proj-d/D-3", token="t-read")
+                self.assertEqual(st_d3, 200)
+                self.assertEqual(det_d3["task"]["simple_status"], "ready")
+                self.assertIsNotNone(det_d3["task"]["queue_position"])
+
+                # Unhold D-2 (done) -> must NOT revert completed task back to ready
+                st_u2, _ = self._req(
+                    f"{base}/api/v1/tasks/proj-d/D-2/queue",
+                    method="POST",
+                    token="t-ctrl",
+                    body={"action": "unhold"},
+                    idem="unhold-d2",
+                )
+                self.assertEqual(st_u2, 200)
+                self.assertEqual(store.get_internal_task("b-d", "D-2")["stage"], "done")
+            finally:
+                server.stop()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

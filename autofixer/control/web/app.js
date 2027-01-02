@@ -1030,7 +1030,8 @@
         qPos !== null && qPos !== undefined
           ? `Позиция в очереди: #${qPos}${qPrio ? ` (приоритет ${qPrio > 0 ? "+" : ""}${qPrio})` : ""}`
           : "";
-      const canQueueCtrl = task.status_group === "queued" || isHeld;
+      const isDeferred = task.simple_status === "deferred" || eff === "deferred";
+      const canQueueCtrl = task.status_group === "queued" || isHeld || isDeferred;
       const blockedHint =
         eff === "blocked" && Array.isArray(task.blocked_by) && task.blocked_by.length
           ? `Ждёт ${task.blocked_by[0].label || task.blocked_by[0].blocker_key}`
@@ -1110,8 +1111,17 @@
             ? h(
                 "div",
                 { class: "queue-actions" },
-                ...(isHeld
-                  ? [queueBtn("▶ В очередь", "Снять блокировку и вернуть задачу в очередь исполнения", { action: "unhold" }, "")]
+                ...(isHeld || isDeferred
+                  ? [
+                      queueBtn(
+                        "▶ В очередь",
+                        isHeld
+                          ? "Снять блокировку и вернуть задачу в очередь исполнения"
+                          : "Перенести задачу из отложенных в очередь исполнения",
+                        { action: "unhold" },
+                        ""
+                      ),
+                    ]
                   : [
                       queueBtn("⤒", "Поднять в начало очереди", { action: "top" }),
                       queueBtn("↑", "Подвинуть на позицию выше в очереди", { action: "up" }),
@@ -1166,6 +1176,7 @@
       : null;
 
     const isHeld = Boolean(task.held) || (task.effective_status || task.status) === "held";
+    const isDeferred = task.simple_status === "deferred" || (task.effective_status || task.status) === "deferred";
     const blockers = Array.isArray(task.blocked_by) ? task.blocked_by : [];
     const canUnblock =
       task.status_group === "problem" ||
@@ -1325,11 +1336,13 @@
     if (task.status_group !== "done") {
       const qSummary = isHeld
         ? `Исключена из автозапуска${task.hold_reason ? ` (${task.hold_reason})` : ""}`
-        : qPos !== null && qPos !== undefined
-          ? `Позиция #${qPos}${qPrio ? ` · приоритет ${qPrio > 0 ? "+" : ""}${qPrio}` : ""}`
-          : qPrio
-            ? `Приоритет ${qPrio > 0 ? "+" : ""}${qPrio}`
-            : "Обычный порядок";
+        : isDeferred
+          ? `Отложено${task.status_reason ? ` (${task.status_reason})` : ""}`
+          : qPos !== null && qPos !== undefined
+            ? `Позиция #${qPos}${qPrio ? ` · приоритет ${qPrio > 0 ? "+" : ""}${qPrio}` : ""}`
+            : qPrio
+              ? `Приоритет ${qPrio > 0 ? "+" : ""}${qPrio}`
+              : "Обычный порядок";
       const detQBtn = (label, tip, payload, extraClass = "btn-secondary") =>
         h(
           "button",
@@ -1354,8 +1367,17 @@
           h(
             "div",
             { class: "queue-actions" },
-            ...(isHeld
-              ? [detQBtn("▶ Вернуть в очередь", "Разрешить Autofixer снова брать эту задачу в работу", { action: "unhold" }, "")]
+            ...(isHeld || isDeferred
+              ? [
+                  detQBtn(
+                    "▶ Вернуть в очередь",
+                    isHeld
+                      ? "Разрешить Autofixer снова брать эту задачу в работу"
+                      : "Перенести задачу из отложенных в очередь исполнения",
+                    { action: "unhold" },
+                    ""
+                  ),
+                ]
               : [
                   detQBtn("⤒ В начало", "Поставить задачу первой в очереди", { action: "top" }),
                   detQBtn("↑ Выше", "Подвинуть на одну позицию выше в очереди", { action: "up" }),
