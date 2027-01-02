@@ -27,7 +27,12 @@ from ..observability.journal import EventJournal
 from ..observability.store import StateStore
 from ..runners.base import VerificationRunner
 from ..vcs.hosting.base import push_branch_for_pr
-from ..vcs.merge import evaluate_auto_merge_eligibility, execute_run_merge_chain, match_forbidden_topic
+from ..vcs.merge import (
+    close_superseded_prs_for_task,
+    evaluate_auto_merge_eligibility,
+    execute_run_merge_chain,
+    match_forbidden_topic,
+)
 from ..vcs.patch import collect_patch_from_dir, validate_edit_path
 from ..vcs.publish import (
     ConflictResolutionSeed,
@@ -648,6 +653,18 @@ class WorkflowEngine:
                             {"repo": alias, "branch": pub.branch, "error": err_s},
                             project_id=profile.id, run_id=run_id, task_key=task.key, task_version=task.version, attempt=attempt,
                         )
+            if pr_urls:
+                close_superseded_prs_for_task(
+                    store=self.store,
+                    journal=self.journal,
+                    profile=profile,
+                    task_key=task.key,
+                    keep_pr_urls=set(pr_urls.values()),
+                    hosting_factory=self.hosting_factory,
+                    reason=f"Superseded by {pub.branch}",
+                    apply=True,
+                    active_run_id=run_id,
+                )
         self.journal.emit(
             run_id, "publish", "confirmed",
             {"branch": pub.branch, "commits": pub.commits, "pr_urls": pr_urls, **({"pr_errors": pr_errors} if pr_errors else {})},

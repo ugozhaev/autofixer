@@ -56,6 +56,7 @@ class TestHostingAndSummary(unittest.TestCase):
             http_call=lambda m, p, b: (bb_calls.append((m, p, b)) or {"links": {"html": {"href": "https://bitbucket.org/org/web/pull-requests/4"}}})
         )
         self.assertIn("/pull-requests/4", bb.open_draft_pr(repo_cfg=bb_repo, branch="repair/x-v1", title="Fix", body="B"))
+        self.assertEqual(bb_calls[0][2]["title"], "Fix")
         self.assertEqual(bb_calls[0][2]["destination"]["branch"]["name"], "master")
 
         self.assertEqual(resolve_base_ref("origin/master"), "refs/remotes/origin/master")
@@ -103,6 +104,48 @@ class TestHostingAndSummary(unittest.TestCase):
         self.assertTrue(fj_m.get_pr_status(repo_cfg=repo_cfg, pr_url="https://git.example.com/org/api/pulls/42").mergeable)
         fj_m.merge_pr(repo_cfg=repo_cfg, pr_url="https://git.example.com/org/api/pulls/42")
         self.assertEqual(fj_merge_calls[-1][0], "POST")
+
+        # close_pr on Bitbucket, GitHub, and Forgejo (skips already merged/declined cleanly)
+        bb_close_calls = []
+        bb_c = BitbucketHostingProvider(
+            http_call=lambda m, p, b: (
+                bb_close_calls.append((m, p, b))
+                or ({"state": "OPEN", "draft": False, "title": "Old"} if m == "GET" else {"state": "DECLINED"})
+            )
+        )
+        cres_bb = bb_c.close_pr(repo_cfg=bb_repo, pr_url="https://bitbucket.org/org/web/pull-requests/4455", reason="superseded")
+        self.assertTrue(cres_bb["closed"])
+        self.assertEqual(bb_close_calls[-1][0], "POST")
+        self.assertTrue(bb_close_calls[-1][1].endswith("/pullrequests/4455/decline"))
+
+        bb_merged_c = BitbucketHostingProvider(
+            http_call=lambda m, p, b: {"state": "MERGED", "draft": False, "title": "Done"} if m == "GET" else (_ for _ in ()).throw(AssertionError("must not decline merged PR"))
+        )
+        cres_merged = bb_merged_c.close_pr(repo_cfg=bb_repo, pr_url="https://bitbucket.org/org/web/pull-requests/4482")
+        self.assertFalse(cres_merged["closed"])
+        self.assertTrue(cres_merged["already_closed"])
+
+        gh_close_calls = []
+        gh_c = GitHubHostingProvider(
+            http_call=lambda m, p, b: (
+                gh_close_calls.append((m, p, b))
+                or ({"state": "open", "merged": False, "draft": False, "title": "Old"} if m == "GET" else {"state": "closed"})
+            )
+        )
+        self.assertTrue(gh_c.close_pr(repo_cfg=repo_cfg, pr_url="https://github.com/org/api/pull/9")["closed"])
+        self.assertEqual(gh_close_calls[-1][0], "PATCH")
+        self.assertEqual(gh_close_calls[-1][2], {"state": "closed"})
+
+        fj_close_calls = []
+        fj_c = ForgejoHostingProvider(
+            http_call=lambda m, p, b: (
+                fj_close_calls.append((m, p, b))
+                or ({"state": "open", "merged": False, "draft": False, "title": "Old"} if m == "GET" else {"state": "closed"})
+            )
+        )
+        self.assertTrue(fj_c.close_pr(repo_cfg=repo_cfg, pr_url="https://git.example.com/org/api/pulls/8")["closed"])
+        self.assertEqual(fj_close_calls[-1][0], "PATCH")
+        self.assertEqual(fj_close_calls[-1][2], {"state": "closed"})
 
     def test_hosting_retries_transient_errors_and_idempotent_open_draft_pr(self):
         from io import BytesIO

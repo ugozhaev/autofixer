@@ -104,7 +104,7 @@ class BitbucketHostingProvider:
                 "POST",
                 f"/repositories/{repo_cfg.delivery.repo}/pullrequests",
                 {
-                    "title": f"[DRAFT] {title}",
+                    "title": title,
                     "source": {"branch": {"name": branch}},
                     "destination": {"branch": {"name": target}},
                     "description": format_pr_body(body, sibling_prs=sibling_prs, merge_order=merge_order),
@@ -162,4 +162,31 @@ class BitbucketHostingProvider:
             "number": pr_id,
             "state": str(res.get("state") or "MERGED").lower(),
             "merge_commit": str((res.get("merge_commit") or {}).get("hash") or ""),
+        }
+
+    def close_pr(self, *, repo_cfg: RepoConfig, pr_url: str, reason: str = "") -> dict[str, Any]:
+        """Decline an open PR on Bitbucket (idempotent: skips already merged/declined PRs)."""
+        pr_id = parse_pr_number(pr_url)
+        st = self.get_pr_status(repo_cfg=repo_cfg, pr_url=pr_url)
+        if st.state != "open":
+            return {
+                "provider": "bitbucket",
+                "number": pr_id,
+                "state": st.state,
+                "closed": False,
+                "already_closed": True,
+            }
+        res = self._request(
+            repo_cfg,
+            "POST",
+            f"/repositories/{repo_cfg.delivery.repo}/pullrequests/{pr_id}/decline",
+            {},
+        )
+        _ = reason
+        return {
+            "provider": "bitbucket",
+            "number": pr_id,
+            "state": str((res or {}).get("state") or "DECLINED").lower() if isinstance(res, dict) else "declined",
+            "closed": True,
+            "already_closed": False,
         }

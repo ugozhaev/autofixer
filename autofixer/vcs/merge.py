@@ -466,3 +466,115 @@ def create_revert_pr_chain(
         "pr_urls": revert_pr_urls,
         "errors": errors,
     }
+
+
+def close_superseded_prs_for_task(
+    *,
+    store: Any,
+    journal: Any | None,
+    profile: ProjectProfile,
+    task_key: str,
+    keep_pr_urls: set[str],
+    hosting_factory: Callable[[str], Any] | None,
+    reason: str = "superseded by newer PR",
+    apply: bool = True,
+    active_run_id: str = "",
+) -> list[dict[str, Any]]:
+    """Close/decline open PRs from strictly older non-merged runs of the same task once superseded."""
+    if hosting_factory is None or not hasattr(store, "list_runs_for_task"):
+        return []
+    from uuid import uuid4
+    from .hosting.base import parse_pr_number
+
+    runs = store.list_runs_for_task(profile.id, task_key, limit=25)
+    # Runs are ordered newest-first; if active_run_id is provided, never close runs newer than it!
+    if active_run_id:
+        idx_active = next((i for i, r in enumerate(runs) if str(r.get("run_id") or "") == active_run_id), -1)
+        if idx_active >= 0:
+            runs = runs[idx_active + 1 :]
+    closed_entries: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    for old_run in runs:
+        old_status = str(old_run.get("status") or "").lower()
+        if old_status == "merged":
+            continue
+        raw_prs = old_run.get("pr_urls")
+        if not isinstance(raw_prs, dict) or not raw_prs:
+            continue
+        old_rid = str(old_run.get("run_id") or "")
+        for alias, raw_url in sorted(raw_prs.items()):
+            pr_url = str(raw_url or "").strip()
+            if not pr_url or pr_url in keep_pr_urls or pr_url in seen_urls:
+                continue
+            seen_urls.add(pr_url)
+            repo_cfg = profile.repos.get(str(alias))
+            if repo_cfg is None or repo_cfg.delivery.mode != "draft_pr" or not repo_cfg.delivery.provider:
+                continue
+            try:
+                pr_num = parse_pr_number(pr_url)
+            except ValueError:
+                continue
+            flag_key = f"supervisor:pr_closed:{profile.id}:{alias}:{pr_num}"
+            if hasattr(store, "get_flag") and store.get_flag(flag_key) is not None:
+                continue
+            if not apply:
+                closed_entries.append(
+                    {
+                        "project_id": profile.id,
+                        "task_key": task_key,
+                        "run_id": old_rid,
+                        "repo": str(alias),
+                        "pr_url": pr_url,
+                        "status": "due",
+                    }
+                )
+                continue
+            try:
+                provider = hosting_factory(repo_cfg.delivery.provider)
+                if not hasattr(provider, "close_pr"):
+                    continue
+                res = provider.close_pr(repo_cfg=repo_cfg, pr_url=pr_url, reason=reason)
+                if hasattr(store, "set_flag"):
+                    store.set_flag(flag_key, "1")
+                did_close = bool(isinstance(res, dict) and res.get("closed"))
+                if did_close:
+                    if journal is not None:
+                        journal.emit(
+                            str(uuid4()),
+                            "pr_closed",
+                            "confirmed",
+                            {
+                                "repo": str(alias),
+                                "pr_url": pr_url,
+                                "reason": redact_text(reason)[:240],
+                                "state": str(res.get("state") or "closed"),
+                            },
+                            project_id=profile.id,
+                            run_id=old_rid,
+                            task_key=task_key,
+                            task_version=int(old_run.get("task_version") or 1),
+                        )
+                    closed_entries.append(
+                        {
+                            "project_id": profile.id,
+                            "task_key": task_key,
+                            "run_id": old_rid,
+                            "repo": str(alias),
+                            "pr_url": pr_url,
+                            "status": "closed",
+                        }
+                    )
+            except Exception as exc:
+                closed_entries.append(
+                    {
+                        "project_id": profile.id,
+                        "task_key": task_key,
+                        "run_id": old_rid,
+                        "repo": str(alias),
+                        "pr_url": pr_url,
+                        "status": "error",
+                        "error": redact_text(str(exc))[:200],
+                    }
+                )
+    return closed_entries

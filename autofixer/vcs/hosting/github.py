@@ -142,3 +142,30 @@ class GitHubHostingProvider:
             "state": "merged" if (isinstance(res, dict) and res.get("merged", True)) else "unknown",
             "merge_commit": str((res or {}).get("sha") or "") if isinstance(res, dict) else "",
         }
+
+    def close_pr(self, *, repo_cfg: RepoConfig, pr_url: str, reason: str = "") -> dict[str, Any]:
+        """Close an open PR on GitHub (idempotent: skips already merged/closed PRs)."""
+        pr_num = parse_pr_number(pr_url)
+        st = self.get_pr_status(repo_cfg=repo_cfg, pr_url=pr_url)
+        if st.state != "open":
+            return {
+                "provider": "github",
+                "number": pr_num,
+                "state": st.state,
+                "closed": False,
+                "already_closed": True,
+            }
+        res = self._request(
+            repo_cfg,
+            "PATCH",
+            f"/repos/{repo_cfg.delivery.repo}/pulls/{pr_num}",
+            {"state": "closed"},
+        )
+        _ = reason
+        return {
+            "provider": "github",
+            "number": pr_num,
+            "state": str((res or {}).get("state") or "closed").lower() if isinstance(res, dict) else "closed",
+            "closed": True,
+            "already_closed": False,
+        }

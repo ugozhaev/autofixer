@@ -1321,6 +1321,109 @@ class TestSupervisor(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_closes_superseded_prs_from_older_runs_on_merged_and_published_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "web"
+            repo.mkdir()
+            git_run(repo, "init", "-b", "main")
+            (repo / "a.txt").write_text("1\n", encoding="utf-8")
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-m", "init")
+            sha = git_run(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+            store = StateStore(root / "state.db")
+            try:
+                journal = EventJournal(store, component="control")
+                budgets = BudgetManager(store)
+                tracker = InMemoryTracker(TrackerConfig(board_id="b1", type="memory", project="WEB", done="DONE"))
+                profile = ProjectProfile(
+                    id="web",
+                    tracker=tracker.config,
+                    repos={
+                        "web": RepoConfig(
+                            "web",
+                            repo,
+                            base="main",
+                            delivery=DeliveryPolicy(mode="draft_pr", provider="bitbucket", repo="org/web", target_branch="master"),
+                        )
+                    },
+                )
+                # WEB-S1: old failed PR #10 superseded by newer merged PR #20
+                store.upsert_run(
+                    run_id="r-s1-old", project_id="web", board_id="b1", task_key="WEB-S1", task_version=1,
+                    status="failed", branch="repair/web-s1-v1", repos={"web": sha},
+                    pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/10"},
+                )
+                store.upsert_run(
+                    run_id="r-s1-new", project_id="web", board_id="b1", task_key="WEB-S1", task_version=1,
+                    status="merged", branch="repair/web-s1-v1-r2", repos={"web": sha},
+                    pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/20"},
+                )
+                # WEB-S2: old failed PR #30 superseded by newer published PR #31
+                store.upsert_run(
+                    run_id="r-s2-old", project_id="web", board_id="b1", task_key="WEB-S2", task_version=1,
+                    status="failed", branch="repair/web-s2-v1", repos={"web": sha},
+                    pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/30"},
+                )
+                store.upsert_run(
+                    run_id="r-s2-new", project_id="web", board_id="b1", task_key="WEB-S2", task_version=1,
+                    status="published", branch="repair/web-s2-v1-r2", repos={"web": sha},
+                    pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/31"},
+                )
+                # WEB-C1: ONLY pr_conflict PR #40 (not superseded) -> MUST NOT be closed
+                store.upsert_run(
+                    run_id="r-c1", project_id="web", board_id="b1", task_key="WEB-C1", task_version=1,
+                    status="pr_conflict", branch="repair/web-c1-v1", repos={"web": sha},
+                    pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/40"},
+                )
+                # WEB-RW: merged PR #50 followed by NEWER post-merge rework published PR #51 -> MUST NOT close #51!
+                store.upsert_run(
+                    run_id="r-rw-1", project_id="web", board_id="b1", task_key="WEB-RW", task_version=1,
+                    status="merged", branch="repair/web-rw-v1", repos={"web": sha},
+                    pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/50"},
+                )
+                store._conn.execute("UPDATE runs SET updated_at = '2026-12-31T00:00:00Z' WHERE run_id = 'r-rw-1'")
+                store._conn.commit()
+                store.upsert_run(
+                    run_id="r-rw-2", project_id="web", board_id="b1", task_key="WEB-RW", task_version=2,
+                    status="published", branch="repair/web-rw-v2", repos={"web": sha},
+                    pr_urls={"web": "https://bitbucket.org/org/web/pull-requests/51"},
+                )
+
+                closed_urls: list[str] = []
+
+                class _FakeHosting:
+                    def close_pr(self, *, repo_cfg, pr_url: str, reason: str = "") -> dict:
+                        closed_urls.append(pr_url)
+                        return {"provider": "bitbucket", "closed": True, "state": "declined"}
+
+                sup = SupervisorEngine(
+                    store=store,
+                    journal=journal,
+                    budgets=budgets,
+                    profiles=[profile],
+                    trackers_by_board={"b1": tracker},
+                    hosting_factory=lambda _p: _FakeHosting(),
+                    disk_check_fn=lambda: {"ok": True},
+                )
+                rep1 = sup.sweep(apply=True)
+                self.assertEqual(
+                    sorted(closed_urls),
+                    [
+                        "https://bitbucket.org/org/web/pull-requests/10",
+                        "https://bitbucket.org/org/web/pull-requests/30",
+                    ],
+                )
+                self.assertEqual(len(rep1["closed_superseded_prs"]), 2)
+
+                # Idempotent on second sweep
+                rep2 = sup.sweep(apply=True)
+                self.assertEqual(rep2["closed_superseded_prs"], [])
+                self.assertEqual(len(closed_urls), 2)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

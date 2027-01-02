@@ -31,6 +31,7 @@ from ..observability.store import StateStore
 from ..trackers.base import TrackerAdapter
 from ..trackers.outbox import flush_tracker_outbox, safe_transition
 from ..vcs.merge import (
+    close_superseded_prs_for_task,
     create_revert_pr_chain,
     evaluate_auto_merge_eligibility,
     execute_run_merge_chain,
@@ -522,6 +523,7 @@ class SupervisorEngine:
             "auto_merges": [],
             "merged_prs": [],
             "pr_conflicts": [],
+            "closed_superseded_prs": [],
             "post_merge_checks": [],
             "ui_post_merge_checks": [],
             "pending_reverts": [],
@@ -1236,6 +1238,44 @@ class SupervisorEngine:
                     "branch": run["branch"],
                     "pr_urls": pr_map,
                 })
+
+        # 2c. Close superseded PRs from strictly older non-merged runs for tasks with a newer published/merged run.
+        if self.hosting_factory is not None:
+            latest_active_by_task: dict[tuple[str, str], dict[str, Any]] = {}
+            for active_status in ("published", "merged"):
+                for active_run in self.store.list_runs(status=active_status, limit=200):
+                    a_pid = str(active_run.get("project_id") or "")
+                    a_tk = str(active_run.get("task_key") or "")
+                    if not a_pid or not a_tk:
+                        continue
+                    prev = latest_active_by_task.get((a_pid, a_tk))
+                    if prev is None or str(active_run.get("updated_at") or "") > str(prev.get("updated_at") or ""):
+                        latest_active_by_task[(a_pid, a_tk)] = active_run
+            for (a_pid, a_tk), active_run in latest_active_by_task.items():
+                a_prof = self.profiles.get(a_pid)
+                if a_prof is None:
+                    continue
+                raw_keep = active_run.get("pr_urls")
+                keep_set = {str(u).strip() for u in (raw_keep.values() if isinstance(raw_keep, dict) else ()) if str(u).strip()}
+                a_status = str(active_run.get("status") or "")
+                closed_res = close_superseded_prs_for_task(
+                    store=self.store,
+                    journal=self.journal,
+                    profile=a_prof,
+                    task_key=a_tk,
+                    keep_pr_urls=keep_set,
+                    hosting_factory=self.hosting_factory,
+                    reason=f"Superseded by {a_status} run {str(active_run.get('branch') or active_run.get('run_id') or '')}",
+                    apply=apply,
+                    active_run_id=str(active_run.get("run_id") or ""),
+                )
+                for item in closed_res:
+                    if item.get("status") == "error":
+                        report["errors"].append(
+                            f"close_superseded_pr:{a_pid}/{a_tk}/{item.get('repo')}: {item.get('error', '')}"
+                        )
+                    else:
+                        report["closed_superseded_prs"].append(item)
 
         # 3b. Post-merge production verification, trust telemetry, circuit breaker, and auto-revert.
         for run in self.store.list_runs(status="merged", limit=200):
@@ -1986,6 +2026,21 @@ class SupervisorEngine:
                 self.store.sync_task_board_state(pid, tk, board_status=done_col)
         if hasattr(self.store, "delete_task_context"):
             cleanup_task_workspace_dir(self.store.delete_task_context(pid, tk))
+        if self.hosting_factory is not None:
+            closed_after_merge = close_superseded_prs_for_task(
+                store=self.store,
+                journal=self.journal,
+                profile=prof,
+                task_key=tk,
+                keep_pr_urls=set(pr_map.values()),
+                hosting_factory=self.hosting_factory,
+                reason=f"Superseded by merged branch {run['branch']}",
+                apply=True,
+                active_run_id=str(run["run_id"]),
+            )
+            for item in closed_after_merge:
+                if item.get("status") != "error":
+                    report["closed_superseded_prs"].append(item)
         if (
             prof.mode == "self_repair"
             and self.runtime_deploy_hook is not None
